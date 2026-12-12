@@ -1,0 +1,20 @@
+node_modules
+dist
+dist-ssr
+*.local
+
+# Tauri & Rust
+src-tauri/target
+src-tauri/gen/android/build
+src-tauri/gen/android/app/build
+src-tauri/gen/android/app/src/main/jniLibs
+src-tauri/gen/android/app/src/main/assets
+src-tauri/gen/android/.gradle
+src-tauri/gen/android/.idea
+src-tauri/gen/android/local.properties
+crates/*/android/build
+crates/*/android/.gradle
+*.apk
+*.aab
+
+.DS_Store

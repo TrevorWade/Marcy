@@ -1,0 +1,27 @@
+@import "tailwindcss";
+
+@theme {
+  --color-canvas: #000000;
+  --color-surface: #110C0D;
+  --color-surface-elevated: #161012;
+  --color-surface-border: #2A1619;
+  --color-crimson: #991B1B;
+  --color-crimson-bright: #B91C1C;
+  --color-rose-highlight: #EF4444;
+  --color-rose-soft: #F87171;
+  --color-text-primary: #FFFFFF;
+  --color-text-muted: #A1A1AA;
+}
+
+:root {
+  color-scheme: dark;
+  background-color: #000000;
+  color: #ffffff;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  background-color: #000000;
+}

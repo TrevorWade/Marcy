@@ -1,0 +1,741 @@
+use std::collections::VecDeque;
+use std::fs::File;
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{SampleFormat, Stream, StreamConfig};
+use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::probe::Probe;
+use lofty::tag::Accessor;
+use souvlaki::{MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, PlatformConfig};
+use symphonia::core::audio::SampleBuffer;
+use symphonia::core::codecs::{Decoder, DecoderOptions};
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::probe::Hint;
+use symphonia::core::units::Time;
+use tauri::{AppHandle, Manager, Runtime};
+use walkdir::WalkDir;
+
+use super::{
+    AudioBackend, AudioEvent, AudioTrackItem, EqConfig, MediaType, PermissionStatus,
+    PlaybackStatus, PlayerController, RemoteCommand,
+};
+
+enum DesktopCmd {
+    LoadAndPlay {
+        track: AudioTrackItem,
+        start_pos_ms: u64,
+    },
+    Play,
+    Pause,
+    Seek(u64),
+    SetVolume(f32),
+    SetSpeed(f32),
+}
+
+struct SharedAudioBuffer {
+    samples: VecDeque<f32>,
+    volume: f32,
+    paused: bool,
+    eof_reached: bool,
+}
+
+impl Default for SharedAudioBuffer {
+    fn default() -> Self {
+        Self {
+            samples: VecDeque::with_capacity(48_000 * 2),
+            volume: 1.0,
+            paused: true,
+            eof_reached: false,
+        }
+    }
+}
+
+pub struct DesktopAudioEngine {
+    tx: Sender<DesktopCmd>,
+    smtc: Arc<Mutex<Option<MediaControls>>>,
+}
+
+impl DesktopAudioEngine {
+    pub fn new<R: Runtime>(app: AppHandle<R>) -> Self {
+        let (tx, rx) = mpsc::channel::<DesktopCmd>();
+        let smtc = Arc::new(Mutex::new(init_smtc(&app)));
+
+        let smtc_worker = smtc.clone();
+        let app_worker = app.clone();
+        thread::spawn(move || {
+            run_audio_worker(rx, app_worker, smtc_worker);
+        });
+
+        Self { tx, smtc }
+    }
+}
+
+impl AudioBackend for DesktopAudioEngine {
+    fn load_and_play(&self, track: AudioTrackItem, start_pos_ms: u64) -> Result<(), String> {
+        if let Ok(mut guard) = self.smtc.lock() {
+            if let Some(controls) = guard.as_mut() {
+                let dur = if track.duration_ms > 0 {
+                    Some(Duration::from_millis(track.duration_ms))
+                } else {
+                    None
+                };
+                let _ = controls.set_metadata(MediaMetadata {
+                    title: Some(&track.title),
+                    artist: Some(&track.artist),
+                    album: Some(&track.album),
+                    duration: dur,
+                    cover_url: None,
+                });
+                let _ = controls.set_playback(MediaPlayback::Playing {
+                    progress: Some(souvlaki::MediaPosition(Duration::from_millis(start_pos_ms))),
+                });
+            }
+        }
+        self.tx
+            .send(DesktopCmd::LoadAndPlay {
+                track,
+                start_pos_ms,
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    fn stage_next(&self, _track: Option<AudioTrackItem>) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn play(&self) -> Result<(), String> {
+        if let Ok(mut guard) = self.smtc.lock() {
+            if let Some(controls) = guard.as_mut() {
+                let _ = controls.set_playback(MediaPlayback::Playing { progress: None });
+            }
+        }
+        self.tx.send(DesktopCmd::Play).map_err(|e| e.to_string())
+    }
+
+    fn pause(&self) -> Result<(), String> {
+        if let Ok(mut guard) = self.smtc.lock() {
+            if let Some(controls) = guard.as_mut() {
+                let _ = controls.set_playback(MediaPlayback::Paused { progress: None });
+            }
+        }
+        self.tx.send(DesktopCmd::Pause).map_err(|e| e.to_string())
+    }
+
+    fn seek(&self, pos_ms: u64) -> Result<(), String> {
+        self.tx
+            .send(DesktopCmd::Seek(pos_ms))
+            .map_err(|e| e.to_string())
+    }
+
+    fn set_volume(&self, gain: f32) -> Result<(), String> {
+        self.tx
+            .send(DesktopCmd::SetVolume(gain))
+            .map_err(|e| e.to_string())
+    }
+
+    fn set_speed(&self, rate: f32) -> Result<(), String> {
+        self.tx
+            .send(DesktopCmd::SetSpeed(rate))
+            .map_err(|e| e.to_string())
+    }
+
+    fn set_crossfade_ms(&self, _duration_ms: u32) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn set_eq(&self, _config: EqConfig) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn init_smtc<R: Runtime>(app: &AppHandle<R>) -> Option<MediaControls> {
+    #[cfg(target_os = "windows")]
+    let hwnd = app
+        .get_webview_window("main")
+        .and_then(|w| w.hwnd().ok())
+        .map(|h| h.0 as *mut std::ffi::c_void);
+    #[cfg(not(target_os = "windows"))]
+    let hwnd = None;
+
+    let config = PlatformConfig {
+        dbus_name: "marcy",
+        display_name: "Marcy",
+        hwnd,
+    };
+
+    let mut controls = match MediaControls::new(config) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[Marcy] Warning: SMTC MediaControls init failed: {e:?}");
+            return None;
+        }
+    };
+
+    let app_handle = app.clone();
+    if let Err(e) = controls.attach(move |event: MediaControlEvent| {
+        let cmd = match event {
+            MediaControlEvent::Play => Some(RemoteCommand::Play),
+            MediaControlEvent::Pause => Some(RemoteCommand::Pause),
+            MediaControlEvent::Toggle => Some(RemoteCommand::Toggle),
+            MediaControlEvent::Next => Some(RemoteCommand::Next),
+            MediaControlEvent::Previous => Some(RemoteCommand::Previous),
+            MediaControlEvent::SetPosition(pos) => {
+                Some(RemoteCommand::Seek(pos.0.as_millis() as u64))
+            }
+            _ => None,
+        };
+        if let Some(command) = cmd {
+            if let Some(ctrl) = app_handle.try_state::<Arc<PlayerController<R>>>() {
+                ctrl.handle_backend_event(AudioEvent::RemoteCommand { command });
+            }
+        }
+    }) {
+        eprintln!("[Marcy] Warning: SMTC attach failed: {e:?}");
+        return None;
+    }
+
+    Some(controls)
+}
+
+struct ActiveDecoder {
+    format: Box<dyn FormatReader>,
+    decoder: Box<dyn Decoder>,
+    track_id: u32,
+    duration_ms: u64,
+    position_ms: u64,
+    src_sample_rate: u32,
+    src_channels: usize,
+    resample_pos: f64,
+    pending_interleaved: Vec<f32>,
+}
+
+fn open_decoder(path: &str, fallback_dur_ms: u64) -> Result<ActiveDecoder, String> {
+    let file = File::open(path).map_err(|e| format!("Failed to open audio file: {e}"))?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+    let mut hint = Hint::new();
+    if let Some(ext) = Path::new(path).extension().and_then(|s| s.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| format!("Unsupported audio format: {e}"))?;
+
+    let format = probed.format;
+    let track = format
+        .default_track()
+        .ok_or_else(|| "No default audio track found".to_string())?;
+    let track_id = track.id;
+    let codec_params = track.codec_params.clone();
+
+    let src_sample_rate = codec_params.sample_rate.unwrap_or(44_100);
+    let src_channels = codec_params.channels.map(|c| c.count()).unwrap_or(2);
+    let duration_ms = match (codec_params.n_frames, codec_params.sample_rate) {
+        (Some(n), Some(sr)) if sr > 0 => (n * 1000) / sr as u64,
+        _ => fallback_dur_ms,
+    };
+
+    let decoder = symphonia::default::get_codecs()
+        .make(&codec_params, &DecoderOptions::default())
+        .map_err(|e| format!("Failed to initialize decoder: {e}"))?;
+
+    Ok(ActiveDecoder {
+        format,
+        decoder,
+        track_id,
+        duration_ms,
+        position_ms: 0,
+        src_sample_rate,
+        src_channels,
+        resample_pos: 0.0,
+        pending_interleaved: Vec::new(),
+    })
+}
+
+fn setup_cpal_output(shared: Arc<Mutex<SharedAudioBuffer>>) -> Result<(Stream, u32), String> {
+    let host = cpal::default_host();
+    let device = host
+        .default_output_device()
+        .ok_or_else(|| "No audio output device available".to_string())?;
+    let supported = device
+        .default_output_config()
+        .map_err(|e| format!("Failed to get default output config: {e}"))?;
+
+    let sample_rate = supported.sample_rate().0;
+    let channels = supported.channels() as usize;
+    let sample_format = supported.sample_format();
+    let config: StreamConfig = supported.into();
+
+    let err_fn = |err| eprintln!("[Marcy] Audio output stream error: {err}");
+
+    let stream = match sample_format {
+        SampleFormat::F32 => device.build_output_stream(
+            &config,
+            move |data: &mut [f32], _| {
+                fill_stereo_frames(data, channels, &shared, |s| s);
+            },
+            err_fn,
+            None,
+        ),
+        SampleFormat::I16 => device.build_output_stream(
+            &config,
+            move |data: &mut [i16], _| {
+                fill_stereo_frames(data, channels, &shared, |s| {
+                    (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
+                });
+            },
+            err_fn,
+            None,
+        ),
+        SampleFormat::U16 => device.build_output_stream(
+            &config,
+            move |data: &mut [u16], _| {
+                fill_stereo_frames(data, channels, &shared, |s| {
+                    ((s.clamp(-1.0, 1.0) * 0.5 + 0.5) * u16::MAX as f32) as u16
+                });
+            },
+            err_fn,
+            None,
+        ),
+        other => return Err(format!("Unsupported output sample format: {other:?}")),
+    }
+    .map_err(|e| format!("Failed to build output stream: {e}"))?;
+
+    stream
+        .play()
+        .map_err(|e| format!("Failed to start output stream: {e}"))?;
+
+    Ok((stream, sample_rate))
+}
+
+fn fill_stereo_frames<T: Copy>(
+    out: &mut [T],
+    out_channels: usize,
+    shared: &Arc<Mutex<SharedAudioBuffer>>,
+    convert: impl Fn(f32) -> T,
+) {
+    let Ok(mut guard) = shared.try_lock() else {
+        for sample in out.iter_mut() {
+            *sample = convert(0.0);
+        }
+        return;
+    };
+
+    if guard.paused {
+        for sample in out.iter_mut() {
+            *sample = convert(0.0);
+        }
+        return;
+    }
+
+    let vol = guard.volume;
+    for frame in out.chunks_mut(out_channels) {
+        let l = guard.samples.pop_front().unwrap_or(0.0) * vol;
+        let r = guard.samples.pop_front().unwrap_or(l / vol.max(0.0001)) * vol;
+        if out_channels >= 2 {
+            frame[0] = convert(l);
+            frame[1] = convert(r);
+            for ch in frame.iter_mut().skip(2) {
+                *ch = convert(0.0);
+            }
+        } else if out_channels == 1 {
+            frame[0] = convert((l + r) * 0.5);
+        }
+    }
+}
+
+fn emit_to_controller<R: Runtime>(app: &AppHandle<R>, event: AudioEvent) {
+    if let Some(ctrl) = app.try_state::<Arc<PlayerController<R>>>() {
+        ctrl.handle_backend_event(event);
+    }
+}
+
+fn run_audio_worker<R: Runtime>(
+    rx: Receiver<DesktopCmd>,
+    app: AppHandle<R>,
+    _smtc: Arc<Mutex<Option<MediaControls>>>,
+) {
+    let shared = Arc::new(Mutex::new(SharedAudioBuffer::default()));
+    let (_stream, dst_sample_rate) = match setup_cpal_output(shared.clone()) {
+        Ok(res) => res,
+        Err(e) => {
+            emit_to_controller(&app, AudioEvent::Error { message: e });
+            return;
+        }
+    };
+
+    let mut active: Option<ActiveDecoder> = None;
+    let mut speed: f32 = 1.0;
+    let mut last_tick = Instant::now();
+    let mut completed_emitted = false;
+    let target_queue_samples = (dst_sample_rate as usize) * 2 / 4; // ~250ms stereo buffer
+
+    loop {
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                DesktopCmd::LoadAndPlay {
+                    track,
+                    start_pos_ms,
+                } => match open_decoder(&track.uri, track.duration_ms) {
+                    Ok(mut dec) => {
+                        if start_pos_ms > 0 {
+                            let _ = seek_decoder(&mut dec, start_pos_ms);
+                        }
+                        {
+                            let mut g = shared.lock().unwrap();
+                            g.samples.clear();
+                            g.paused = false;
+                            g.eof_reached = false;
+                        }
+                        completed_emitted = false;
+                        emit_to_controller(
+                            &app,
+                            AudioEvent::PlaybackStateChanged {
+                                status: PlaybackStatus::Playing,
+                                position_ms: dec.position_ms,
+                                duration_ms: dec.duration_ms,
+                            },
+                        );
+                        active = Some(dec);
+                    }
+                    Err(e) => {
+                        active = None;
+                        emit_to_controller(&app, AudioEvent::Error { message: e });
+                    }
+                },
+                DesktopCmd::Play => {
+                    let mut g = shared.lock().unwrap();
+                    g.paused = false;
+                    drop(g);
+                    if let Some(dec) = active.as_ref() {
+                        emit_to_controller(
+                            &app,
+                            AudioEvent::PlaybackStateChanged {
+                                status: PlaybackStatus::Playing,
+                                position_ms: dec.position_ms,
+                                duration_ms: dec.duration_ms,
+                            },
+                        );
+                    }
+                }
+                DesktopCmd::Pause => {
+                    let mut g = shared.lock().unwrap();
+                    g.paused = true;
+                    drop(g);
+                    if let Some(dec) = active.as_ref() {
+                        emit_to_controller(
+                            &app,
+                            AudioEvent::PlaybackStateChanged {
+                                status: PlaybackStatus::Paused,
+                                position_ms: dec.position_ms,
+                                duration_ms: dec.duration_ms,
+                            },
+                        );
+                    }
+                }
+                DesktopCmd::Seek(pos_ms) => {
+                    if let Some(dec) = active.as_mut() {
+                        let _ = seek_decoder(dec, pos_ms);
+                        let mut g = shared.lock().unwrap();
+                        g.samples.clear();
+                        g.eof_reached = false;
+                        completed_emitted = false;
+                        drop(g);
+                        emit_to_controller(
+                            &app,
+                            AudioEvent::PositionTick {
+                                position_ms: dec.position_ms,
+                                duration_ms: dec.duration_ms,
+                            },
+                        );
+                    }
+                }
+                DesktopCmd::SetVolume(vol) => {
+                    shared.lock().unwrap().volume = vol.clamp(0.0, 1.0);
+                }
+                DesktopCmd::SetSpeed(rate) => {
+                    speed = rate.clamp(0.5, 3.0);
+                }
+            }
+        }
+
+        let (is_paused, queued_len, eof_reached) = {
+            let g = shared.lock().unwrap();
+            (g.paused, g.samples.len(), g.eof_reached)
+        };
+
+        if let Some(dec) = active.as_mut() {
+            if !is_paused && !eof_reached && queued_len < target_queue_samples {
+                match decode_next_chunk(dec, dst_sample_rate, speed) {
+                    Ok(Some(stereo_samples)) => {
+                        shared.lock().unwrap().samples.extend(stereo_samples);
+                    }
+                    Ok(None) => {
+                        shared.lock().unwrap().eof_reached = true;
+                    }
+                    Err(e) => {
+                        shared.lock().unwrap().eof_reached = true;
+                        emit_to_controller(&app, AudioEvent::Error { message: e });
+                    }
+                }
+            } else if !is_paused && eof_reached && queued_len == 0 && !completed_emitted {
+                completed_emitted = true;
+                emit_to_controller(&app, AudioEvent::TrackCompleted);
+            }
+
+            if !is_paused && last_tick.elapsed() >= Duration::from_millis(250) {
+                last_tick = Instant::now();
+                emit_to_controller(
+                    &app,
+                    AudioEvent::PositionTick {
+                        position_ms: dec.position_ms,
+                        duration_ms: dec.duration_ms,
+                    },
+                );
+            }
+        }
+
+        thread::sleep(Duration::from_millis(8));
+    }
+}
+
+fn seek_decoder(dec: &mut ActiveDecoder, pos_ms: u64) -> Result<(), String> {
+    let secs = pos_ms / 1000;
+    let frac = (pos_ms % 1000) as f64 / 1000.0;
+    dec.format
+        .seek(
+            SeekMode::Coarse,
+            SeekTo::Time {
+                time: Time::new(secs, frac),
+                track_id: Some(dec.track_id),
+            },
+        )
+        .map_err(|e| format!("Seek failed: {e}"))?;
+    dec.decoder.reset();
+    dec.pending_interleaved.clear();
+    dec.resample_pos = 0.0;
+    dec.position_ms = pos_ms;
+    Ok(())
+}
+
+fn decode_next_chunk(
+    dec: &mut ActiveDecoder,
+    dst_sample_rate: u32,
+    speed: f32,
+) -> Result<Option<Vec<f32>>, String> {
+    loop {
+        let packet = match dec.format.next_packet() {
+            Ok(pkt) => pkt,
+            Err(SymphoniaError::IoError(err))
+                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                return Ok(None);
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                dec.decoder.reset();
+                continue;
+            }
+            Err(e) => return Err(format!("Demux error: {e}")),
+        };
+
+        if packet.track_id() != dec.track_id {
+            continue;
+        }
+
+        let decoded = match dec.decoder.decode(&packet) {
+            Ok(d) => d,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(e) => return Err(format!("Decode error: {e}")),
+        };
+
+        let spec = *decoded.spec();
+        dec.src_sample_rate = spec.rate;
+        dec.src_channels = spec.channels.count().max(1);
+
+        if let Some(tb) = dec
+            .format
+            .tracks()
+            .iter()
+            .find(|t| t.id == dec.track_id)
+            .and_then(|t| t.codec_params.time_base)
+        {
+            let time = tb.calc_time(packet.ts());
+            dec.position_ms = (time.seconds * 1000) + ((time.frac * 1000.0) as u64);
+        }
+
+        let mut sample_buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+        sample_buf.copy_interleaved_ref(decoded);
+        let src = sample_buf.samples();
+        if src.is_empty() {
+            continue;
+        }
+
+        // Convert to stereo interleaved
+        let frames = src.len() / dec.src_channels;
+        let mut stereo = Vec::with_capacity(frames * 2);
+        for f in 0..frames {
+            let base = f * dec.src_channels;
+            let l = src[base];
+            let r = if dec.src_channels >= 2 {
+                src[base + 1]
+            } else {
+                l
+            };
+            stereo.push(l);
+            stereo.push(r);
+        }
+
+        // Resample + speed scale to dst_sample_rate
+        let step = (dec.src_sample_rate as f64 / dst_sample_rate as f64) * (speed as f64);
+        if (step - 1.0).abs() < 1e-4 {
+            return Ok(Some(stereo));
+        }
+
+        let mut combined = std::mem::take(&mut dec.pending_interleaved);
+        combined.extend_from_slice(&stereo);
+        let total_frames = combined.len() / 2;
+        if total_frames < 2 {
+            dec.pending_interleaved = combined;
+            continue;
+        }
+
+        let mut out = Vec::with_capacity(((total_frames as f64 / step) as usize + 2) * 2);
+        let mut pos = dec.resample_pos;
+        while (pos as usize) + 1 < total_frames {
+            let i0 = pos as usize;
+            let frac = (pos - i0 as f64) as f32;
+            let l0 = combined[i0 * 2];
+            let r0 = combined[i0 * 2 + 1];
+            let l1 = combined[(i0 + 1) * 2];
+            let r1 = combined[(i0 + 1) * 2 + 1];
+            out.push(l0 + (l1 - l0) * frac);
+            out.push(r0 + (r1 - r0) * frac);
+            pos += step;
+        }
+
+        let consumed = pos.floor() as usize;
+        let remain_start = consumed.min(total_frames) * 2;
+        dec.pending_interleaved = combined[remain_start..].to_vec();
+        dec.resample_pos = pos - consumed as f64;
+        return Ok(Some(out));
+    }
+}
+
+pub fn check_permissions() -> PermissionStatus {
+    PermissionStatus {
+        audio_granted: true,
+        notifications_granted: true,
+        persisted_folders: Vec::new(),
+    }
+}
+
+pub fn pick_folder() -> Option<super::PersistedFolder> {
+    rfd::FileDialog::new()
+        .set_title("Select Music or Audiobook Folder")
+        .pick_folder()
+        .map(|path| super::PersistedFolder {
+            uri: path.to_string_lossy().to_string(),
+            name: path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.to_string_lossy().to_string()),
+        })
+}
+
+pub fn list_folder_audio(folder_path: &str) -> Result<Vec<AudioTrackItem>, String> {
+    let root = Path::new(folder_path);
+    if !root.exists() {
+        return Err(format!("Folder does not exist: {folder_path}"));
+    }
+
+    let exts = ["mp3", "flac", "ogg", "wav", "m4a", "m4b"];
+    let mut items = Vec::new();
+
+    for entry in WalkDir::new(root)
+        .max_depth(8)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !exts.contains(&ext.as_str()) {
+            continue;
+        }
+
+        let file_name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        let fallback_title = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| file_name.clone());
+        let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let media_type = if ext == "m4b" {
+            MediaType::Audiobook
+        } else {
+            MediaType::Music
+        };
+
+        let (title, artist, album, duration_ms) = match Probe::open(path).and_then(|p| p.read()) {
+            Ok(tagged) => {
+                let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
+                let title = tag
+                    .and_then(|t| t.title().map(|s| s.to_string()))
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| fallback_title.clone());
+                let artist = tag
+                    .and_then(|t| t.artist().map(|s| s.to_string()))
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "Unknown Artist".to_string());
+                let album = tag
+                    .and_then(|t| t.album().map(|s| s.to_string()))
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "Unknown Album".to_string());
+                let dur = tagged.properties().duration().as_millis() as u64;
+                (title, artist, album, dur)
+            }
+            Err(_) => (
+                fallback_title,
+                "Unknown Artist".to_string(),
+                "Unknown Album".to_string(),
+                0,
+            ),
+        };
+
+        items.push(AudioTrackItem {
+            uri: path.to_string_lossy().to_string(),
+            file_name,
+            title,
+            artist,
+            album,
+            duration_ms,
+            media_type,
+            size_bytes,
+        });
+    }
+
+    items.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+    Ok(items)
+}
