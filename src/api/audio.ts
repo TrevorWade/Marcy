@@ -5,6 +5,8 @@ export type MediaType = "music" | "audiobook";
 
 export type PlaybackStatus = "stopped" | "buffering" | "playing" | "paused";
 
+export type RepeatMode = "off" | "all" | "one";
+
 export interface AppInfo {
   name: string;
   version: string;
@@ -34,6 +36,21 @@ export interface AudioTrackItem {
   sizeBytes: number;
 }
 
+export const EQ_BAND_FREQUENCIES_HZ = [
+  31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000,
+] as const;
+
+export const EQ_BAND_LABELS = [
+  "31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k",
+] as const;
+
+export interface EqPreset {
+  name: string;
+  preampDb: number;
+  bandsDb: number[];
+  isBuiltin: boolean;
+}
+
 export interface EqConfig {
   enabled: boolean;
   preampDb: number;
@@ -50,7 +67,11 @@ export interface PlaybackSnapshot {
   volume: number;
   speed: number;
   crossfadeMs: number;
+  requestedCrossfadeMs: number;
+  shuffleEnabled: boolean;
+  repeatMode: RepeatMode;
   eq: EqConfig;
+  activeEqPreset: string | null;
 }
 
 export type AudioEventPayload =
@@ -70,6 +91,12 @@ export type AudioEventPayload =
       durationMs?: number;
     }
   | { kind: "trackCompleted" }
+  | {
+      kind: "trackTransitioned";
+      uri: string;
+      positionMs: number;
+      durationMs: number;
+    }
   | { kind: "remoteCommand"; command: string | { seek: number } }
   | { kind: "error"; message: string };
 
@@ -80,6 +107,12 @@ export const checkStoragePermissions = () =>
 
 export const requestStoragePermissions = () =>
   invoke<PermissionStatus>("request_storage_permissions");
+
+export const checkBatteryOptimization = () =>
+  invoke<boolean>("check_battery_optimization");
+
+export const openBatteryOptimizationSettings = () =>
+  invoke<void>("open_battery_optimization_settings");
 
 export const pickFolder = () => invoke<PersistedFolder | null>("pick_folder");
 
@@ -113,6 +146,29 @@ export const playerSetVolume = (volume: number) =>
 
 export const playerSetSpeed = (speed: number) =>
   invoke<PlaybackSnapshot>("player_set_speed", { speed });
+
+export const playerSetCrossfade = (durationMs: number) =>
+  invoke<PlaybackSnapshot>("player_set_crossfade", { durationMs });
+
+export const playerSetEq = (
+  config: EqConfig,
+  presetName?: string | null
+) =>
+  invoke<PlaybackSnapshot>("player_set_eq", {
+    config,
+    presetName: presetName ?? null,
+  });
+
+export const listEqPresets = () => invoke<EqPreset[]>("list_eq_presets");
+
+export const saveEqPreset = (
+  name: string,
+  preampDb: number,
+  bandsDb: number[]
+) => invoke<EqPreset[]>("save_eq_preset", { name, preampDb, bandsDb });
+
+export const deleteEqPreset = (name: string) =>
+  invoke<EqPreset[]>("delete_eq_preset", { name });
 
 export const getPlaybackState = () =>
   invoke<PlaybackSnapshot>("get_playback_state");

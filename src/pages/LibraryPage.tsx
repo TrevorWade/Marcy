@@ -1,0 +1,1328 @@
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import {
+  Activity,
+  ArrowLeft,
+  ArrowLeftRight,
+  BatteryCharging,
+  BookOpen,
+  Camera,
+  CheckCircle2,
+  FolderPlus,
+  ListEnd,
+  ListPlus,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  ShieldAlert,
+  Shuffle,
+  Smartphone,
+  Trash2,
+} from "lucide-react";
+import { PlaylistCoverGrid } from "../components/common/PlaylistCoverGrid";
+import { TrackArtwork } from "../components/common/TrackArtwork";
+import { type LibraryTab, useMarcyStore } from "../store/useMarcyStore";
+import { formatChapterNum, pluralize } from "../utils/chapters";
+import {
+  formatLongDuration,
+  formatRelativeDate,
+  formatSpeed,
+  formatTime,
+} from "../utils/format";
+import { deriveFolderPlaylists } from "../utils/playlists";
+import { prepareSquareCoverJpeg } from "../utils/image";
+
+const CHIPS: { id: LibraryTab; label: string }[] = [
+  { id: "playlists", label: "Playlists" },
+  { id: "songs", label: "Songs" },
+  { id: "albums", label: "Albums" },
+  { id: "artists", label: "Artists" },
+  { id: "audiobooks", label: "Audiobooks" },
+  { id: "folders", label: "Folders" },
+];
+
+export function LibraryPage() {
+  const libraryTab = useMarcyStore((s) => s.libraryTab);
+  const selectedAlbum = useMarcyStore((s) => s.selectedAlbum);
+  const selectedArtist = useMarcyStore((s) => s.selectedArtist);
+  const selectedPlaylistFolderId = useMarcyStore(
+    (s) => s.selectedPlaylistFolderId
+  );
+
+  const tracks = useMarcyStore((s) => s.tracks);
+  const albums = useMarcyStore((s) => s.albums);
+  const artists = useMarcyStore((s) => s.artists);
+  const folders = useMarcyStore((s) => s.folders);
+  const recentBooks = useMarcyStore((s) => s.recentBooks);
+  const permissions = useMarcyStore((s) => s.permissions);
+  const isAndroid = useMarcyStore((s) => s.isAndroid);
+  const scanning = useMarcyStore((s) => s.scanning);
+  const currentUri = useMarcyStore(
+    (s) => s.playback?.currentTrack?.uri ?? null
+  );
+
+  const setLibraryTab = useMarcyStore((s) => s.setLibraryTab);
+  const openAlbum = useMarcyStore((s) => s.openAlbum);
+  const openArtist = useMarcyStore((s) => s.openArtist);
+  const openPlaylist = useMarcyStore((s) => s.openPlaylist);
+  const clearDrilldown = useMarcyStore((s) => s.clearDrilldown);
+  const playContext = useMarcyStore((s) => s.playContext);
+  const shuffleContext = useMarcyStore((s) => s.shuffleContext);
+  const playAudiobook = useMarcyStore((s) => s.playAudiobook);
+  const enqueueNext = useMarcyStore((s) => s.enqueueNext);
+  const enqueueEnd = useMarcyStore((s) => s.enqueueEnd);
+  const openChaptersForTrack = useMarcyStore((s) => s.openChaptersForTrack);
+
+  const addFolder = useMarcyStore((s) => s.addFolder);
+  const toggleFolderKind = useMarcyStore((s) => s.toggleFolderKind);
+  const rescanAll = useMarcyStore((s) => s.rescanAll);
+  const importMediaStore = useMarcyStore((s) => s.importMediaStore);
+  const removeFolderById = useMarcyStore((s) => s.removeFolderById);
+  const requestPermissions = useMarcyStore((s) => s.requestPermissions);
+  const batteryOptimizationIgnored = useMarcyStore(
+    (s) => s.batteryOptimizationIgnored
+  );
+  const openBatterySettings = useMarcyStore((s) => s.openBatterySettings);
+  const setDiagnosticsOpen = useMarcyStore((s) => s.setDiagnosticsOpen);
+  const setPlaylistCustomCover = useMarcyStore(
+    (s) => s.setPlaylistCustomCover
+  );
+  const setError = useMarcyStore((s) => s.setError);
+  const coverInputRef = useRef<HTMLInputElement | null>(null);
+  const [updatingCover, setUpdatingCover] = useState(false);
+  const queueSwipeRightEnabled = useMarcyStore(
+    (s) => s.queueSwipeRightEnabled
+  );
+  const queueSwipeLeftEnabled = useMarcyStore((s) => s.queueSwipeLeftEnabled);
+  const setQueueSwipeRightEnabled = useMarcyStore(
+    (s) => s.setQueueSwipeRightEnabled
+  );
+  const setQueueSwipeLeftEnabled = useMarcyStore(
+    (s) => s.setQueueSwipeLeftEnabled
+  );
+
+  const musicSongs = useMemo(
+    () => tracks.filter((t) => t.mediaType === "music"),
+    [tracks]
+  );
+
+  const audiobooks = useMemo(
+    () => tracks.filter((t) => t.mediaType === "audiobook"),
+    [tracks]
+  );
+
+  const folderPlaylists = useMemo(
+    () => deriveFolderPlaylists(folders, tracks),
+    [folders, tracks]
+  );
+
+  const selectedPlaylist = useMemo(() => {
+    if (selectedPlaylistFolderId === null) return null;
+    return (
+      folderPlaylists.find((p) => p.folder.id === selectedPlaylistFolderId) ??
+      null
+    );
+  }, [folderPlaylists, selectedPlaylistFolderId]);
+
+  const progressByBookId = useMemo(() => {
+    const map = new Map<number, (typeof recentBooks)[number]["progress"]>();
+    for (const item of recentBooks) {
+      map.set(item.track.id, item.progress);
+    }
+    return map;
+  }, [recentBooks]);
+
+  const albumTracks = useMemo(() => {
+    if (!selectedAlbum) return [];
+    return musicSongs
+      .filter(
+        (t) =>
+          t.album === selectedAlbum.album &&
+          t.albumArtist === selectedAlbum.albumArtist
+      )
+      .sort(
+        (a, b) =>
+          (a.discNo ?? 1) - (b.discNo ?? 1) ||
+          (a.trackNo ?? 9999) - (b.trackNo ?? 9999) ||
+          a.title.localeCompare(b.title)
+      );
+  }, [musicSongs, selectedAlbum]);
+
+  const artistAlbums = useMemo(() => {
+    if (!selectedArtist) return [];
+    return albums.filter(
+      (a) =>
+        a.albumArtist === selectedArtist ||
+        musicSongs.some(
+          (t) => t.artist === selectedArtist && t.album === a.album
+        )
+    );
+  }, [albums, musicSongs, selectedArtist]);
+
+  const artistTracks = useMemo(() => {
+    if (!selectedArtist) return [];
+    return musicSongs.filter(
+      (t) => t.artist === selectedArtist || t.albumArtist === selectedArtist
+    );
+  }, [musicSongs, selectedArtist]);
+
+  // Virtualizer for large Songs and Playlist lists
+  const songsScrollRef = useRef<HTMLDivElement | null>(null);
+  const songVirtualizer = useVirtualizer({
+    count: musicSongs.length,
+    getScrollElement: () => songsScrollRef.current,
+    estimateSize: () => 68,
+    overscan: 10,
+  });
+
+  const playlistTracks = selectedPlaylist?.tracks ?? [];
+  const playlistScrollRef = useRef<HTMLDivElement | null>(null);
+  const playlistHeroRef = useRef<HTMLDivElement | null>(null);
+  const playlistListRef = useRef<HTMLDivElement | null>(null);
+  const [playlistScrollMargin, setPlaylistScrollMargin] = useState(0);
+
+  useLayoutEffect(() => {
+    if (!selectedPlaylist) return;
+    const updateMargin = () => {
+      const top = playlistListRef.current?.offsetTop ?? 0;
+      setPlaylistScrollMargin(top);
+    };
+    updateMargin();
+    const heroEl = playlistHeroRef.current;
+    if (!heroEl || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(updateMargin);
+    ro.observe(heroEl);
+    return () => ro.disconnect();
+  }, [selectedPlaylist?.folder.id, playlistTracks.length]);
+
+  const playlistVirtualizer = useVirtualizer({
+    count: playlistTracks.length,
+    getScrollElement: () => playlistScrollRef.current,
+    estimateSize: () => 68,
+    overscan: 10,
+    scrollMargin: playlistScrollMargin,
+  });
+
+  const permissionsMissing =
+    isAndroid &&
+    permissions &&
+    (!permissions.audioGranted || !permissions.notificationsGranted);
+
+  const isDrilldown = Boolean(
+    selectedPlaylist || selectedAlbum || selectedArtist
+  );
+
+  return (
+    <div className="flex h-full min-h-0 flex-col overflow-hidden">
+      {/* Header & Filter Chips (hidden inside drill-down views like Spotify) */}
+      {!isDrilldown && (
+        <header className="shrink-0 border-b border-[#2A1619] bg-black px-4 pt-4 pb-3 md:px-8 md:pt-6">
+          <div className="flex items-center justify-between gap-3">
+            <h1 className="text-2xl font-bold tracking-tight text-white">
+              Your Library
+            </h1>
+            <button
+              type="button"
+              disabled={scanning}
+              onClick={() => void rescanAll()}
+              className="flex min-h-[42px] items-center gap-1.5 rounded-full border border-[#2A1619] bg-[#110C0D] px-3.5 text-xs font-semibold text-white transition hover:bg-[#161012] disabled:opacity-50"
+            >
+              <RefreshCw
+                size={14}
+                className={scanning ? "animate-spin text-[#EF4444]" : ""}
+              />
+              <span>{scanning ? "Scanning..." : "Rescan"}</span>
+            </button>
+          </div>
+
+          <div className="mt-3 flex gap-2 overflow-x-auto pb-0.5 no-scrollbar">
+            {CHIPS.map((chip) => {
+              const active = libraryTab === chip.id;
+              return (
+                <button
+                  key={chip.id}
+                  type="button"
+                  onClick={() => setLibraryTab(chip.id)}
+                  className={`min-h-[42px] shrink-0 rounded-full px-4 text-xs font-bold transition ${
+                    active
+                      ? "bg-[#B91C1C] text-white shadow-[0_4px_16px_rgba(185,28,28,0.4)]"
+                      : "border border-[#2A1619] bg-[#110C0D] text-[#A1A1AA] hover:bg-[#161012] hover:text-white"
+                  }`}
+                >
+                  {chip.label}
+                </button>
+              );
+            })}
+          </div>
+        </header>
+      )}
+
+      {/* Folder Playlist Detail Drill-down (Spotify-Faithful Full-Screen + Virtualized) */}
+      {selectedPlaylist ? (
+        <div
+          ref={playlistScrollRef}
+          className="relative min-h-0 flex-1 overflow-y-auto bg-black marcy-scroll"
+        >
+          {/* Slim Sticky Top Back Bar */}
+          <div className="sticky top-0 z-10 flex items-center gap-2 bg-[#1D070B]/90 px-3 py-2 backdrop-blur-md">
+            <button
+              type="button"
+              onClick={clearDrilldown}
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-white transition hover:bg-white/10"
+              aria-label="Back"
+            >
+              <ArrowLeft size={20} />
+            </button>
+            <span className="truncate text-sm font-semibold text-white/90">
+              {selectedPlaylist.folder.name}
+            </span>
+          </div>
+
+          {/* Centered Art Top (tap to pick cover) + Left-Aligned Full Title + Spotify Play/Shuffle Row */}
+          <div
+            ref={playlistHeroRef}
+            className="bg-gradient-to-b from-[#2E0B11] via-[#120608] to-black px-5 pt-2 pb-4 md:px-8"
+          >
+            <input
+              ref={coverInputRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={async (e) => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                if (!file || !selectedPlaylist) return;
+                setUpdatingCover(true);
+                try {
+                  const bytes = await prepareSquareCoverJpeg(file, 512);
+                  await setPlaylistCustomCover(
+                    selectedPlaylist.folder.id,
+                    bytes
+                  );
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : String(err));
+                } finally {
+                  setUpdatingCover(false);
+                }
+              }}
+            />
+
+            <div className="relative mx-auto w-fit">
+              <button
+                type="button"
+                disabled={updatingCover}
+                onClick={() => coverInputRef.current?.click()}
+                className="group relative block rounded-xl focus:outline-none disabled:opacity-60"
+                title="Choose custom playlist cover art"
+                aria-label="Choose custom playlist cover art"
+              >
+                <PlaylistCoverGrid
+                  artHashes={selectedPlaylist.artHashes}
+                  customArtHash={selectedPlaylist.customArtHash}
+                  className="h-48 w-48 sm:h-52 sm:w-52 shadow-[0_20px_50px_rgba(0,0,0,0.75)]"
+                  iconSize={48}
+                  rounded="xl"
+                />
+                <span className="absolute bottom-2.5 right-2.5 flex h-9 items-center gap-1.5 rounded-full border border-white/20 bg-black/75 px-3 text-[11px] font-semibold text-white backdrop-blur-md transition group-hover:bg-[#B91C1C]">
+                  <Camera size={14} />
+                  <span>{updatingCover ? "Saving..." : "Cover"}</span>
+                </span>
+              </button>
+            </div>
+
+            <h2 className="mt-5 text-2xl font-bold leading-tight tracking-tight text-white sm:text-3xl">
+              {selectedPlaylist.folder.name}
+            </h2>
+
+            <div className="mt-2 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-semibold text-[#F87171]">
+                    Folder Playlist
+                  </span>
+                  {selectedPlaylist.customArtHash && (
+                    <button
+                      type="button"
+                      disabled={updatingCover}
+                      onClick={() =>
+                        void setPlaylistCustomCover(
+                          selectedPlaylist.folder.id,
+                          null
+                        )
+                      }
+                      className="flex items-center gap-1 rounded-full border border-[#2A1619] bg-[#161012] px-2 py-0.5 text-[10px] font-semibold text-[#A1A1AA] hover:text-white disabled:opacity-40"
+                      title="Revert to album mosaic cover"
+                    >
+                      <RotateCcw size={10} />
+                      <span>Reset cover</span>
+                    </button>
+                  )}
+                </div>
+                <div className="mt-0.5 text-xs text-[#A1A1AA]">
+                  {pluralize(selectedPlaylist.tracks.length, "song")} ·{" "}
+                  {formatLongDuration(selectedPlaylist.totalDurationMs)}
+                </div>
+              </div>
+
+              <div className="flex shrink-0 items-center gap-3">
+                <button
+                  type="button"
+                  disabled={selectedPlaylist.tracks.length === 0}
+                  onClick={() =>
+                    void shuffleContext(
+                      selectedPlaylist.tracks,
+                      selectedPlaylist.folder.name
+                    )
+                  }
+                  className="flex h-11 w-11 items-center justify-center rounded-full bg-white/10 text-[#F87171] transition hover:bg-white/15 active:scale-95 disabled:opacity-40"
+                  title="True Shuffle"
+                  aria-label={`True Shuffle ${selectedPlaylist.folder.name}`}
+                >
+                  <Shuffle size={19} />
+                </button>
+
+                <button
+                  type="button"
+                  disabled={selectedPlaylist.tracks.length === 0}
+                  onClick={() =>
+                    void playContext(
+                      selectedPlaylist.tracks,
+                      0,
+                      false,
+                      selectedPlaylist.folder.name
+                    )
+                  }
+                  className="flex h-[52px] w-[52px] items-center justify-center rounded-full bg-[#B91C1C] text-white shadow-[0_6px_22px_rgba(185,28,28,0.55)] transition hover:bg-[#991B1B] active:scale-95 disabled:opacity-40"
+                  title="Play"
+                  aria-label={`Play ${selectedPlaylist.folder.name}`}
+                >
+                  <Play size={22} className="ml-0.5 fill-white" />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {selectedPlaylist.tracks.length === 0 ? (
+            <div className="px-5 py-10 text-center text-sm text-[#A1A1AA]">
+              No songs indexed in "{selectedPlaylist.folder.name}" yet.
+            </div>
+          ) : (
+            <div ref={playlistListRef} className="px-2 pb-6 md:px-6">
+              <div
+                style={{
+                  height: `${playlistVirtualizer.getTotalSize()}px`,
+                  position: "relative",
+                  width: "100%",
+                }}
+              >
+                {playlistVirtualizer.getVirtualItems().map((vRow) => {
+                  const song = playlistTracks[vRow.index];
+                  const isCurrent = currentUri === song.uri;
+                  return (
+                    <div
+                      key={song.id}
+                      style={{
+                        position: "absolute",
+                        top: 0,
+                        left: 0,
+                        width: "100%",
+                        height: `${vRow.size}px`,
+                        transform: `translateY(${vRow.start - playlistVirtualizer.options.scrollMargin}px)`,
+                      }}
+                      className="flex items-center gap-2 rounded-xl px-2 transition hover:bg-[#110C0D]"
+                    >
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void playContext(
+                            playlistTracks,
+                            vRow.index,
+                            false,
+                            selectedPlaylist.folder.name
+                          )
+                        }
+                        className="flex min-w-0 flex-1 items-center gap-3 text-left"
+                      >
+                        <TrackArtwork
+                          artHash={song.artHash}
+                          className="h-12 w-12"
+                          rounded="lg"
+                          isPlaying={isCurrent}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div
+                            className={`truncate text-sm font-semibold ${
+                              isCurrent ? "text-[#F87171]" : "text-white"
+                            }`}
+                          >
+                            {song.title}
+                          </div>
+                          <div className="truncate text-xs text-[#A1A1AA]">
+                            {song.artist} · {song.album}
+                          </div>
+                        </div>
+                      </button>
+
+                      <span className="hidden sm:inline text-xs tabular-nums text-[#A1A1AA]">
+                        {formatTime(song.durationMs)}
+                      </span>
+
+                      <button
+                        type="button"
+                        onClick={() => void enqueueEnd(song)}
+                        className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-[#A1A1AA] hover:bg-[#161012] hover:text-white"
+                        title="Add to queue"
+                        aria-label={`Add ${song.title} to queue`}
+                      >
+                        <ListPlus size={18} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      ) : selectedAlbum ? (
+        <div className="flex-1 overflow-y-auto px-4 pt-4 pb-8 md:px-8 marcy-scroll">
+          <button
+            type="button"
+            onClick={clearDrilldown}
+            className="mb-4 flex min-h-[44px] items-center gap-2 rounded-xl px-2 text-sm font-semibold text-[#A1A1AA] hover:bg-[#110C0D] hover:text-white"
+          >
+            <ArrowLeft size={18} />
+            <span>Back to Albums</span>
+          </button>
+
+          <div className="flex flex-col gap-5 sm:flex-row sm:items-end">
+            <TrackArtwork
+              artHash={selectedAlbum.artHash}
+              className="h-40 w-40 sm:h-48 sm:w-48"
+              iconSize={48}
+              rounded="2xl"
+            />
+            <div className="min-w-0 flex-1">
+              <div className="text-xs font-semibold uppercase tracking-wider text-[#F87171]">
+                Album
+              </div>
+              <h2 className="mt-1 text-2xl font-bold text-white sm:text-3xl">
+                {selectedAlbum.album}
+              </h2>
+              <p className="mt-1 text-sm text-[#A1A1AA]">
+                {selectedAlbum.albumArtist} · {albumTracks.length} songs ·{" "}
+                {formatLongDuration(selectedAlbum.totalDurationMs)}
+              </p>
+
+              <div className="mt-4 flex flex-wrap gap-2.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void playContext(
+                      albumTracks,
+                      0,
+                      false,
+                      selectedAlbum.album
+                    )
+                  }
+                  className="flex min-h-[48px] items-center gap-2 rounded-full bg-[#B91C1C] px-6 text-sm font-bold text-white transition hover:bg-[#991B1B]"
+                >
+                  <Play size={17} className="fill-white" />
+                  <span>Play</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void shuffleContext(albumTracks, selectedAlbum.album)
+                  }
+                  className="flex min-h-[48px] items-center gap-2 rounded-full border border-[#2A1619] bg-[#110C0D] px-5 text-sm font-semibold text-white transition hover:bg-[#161012]"
+                >
+                  <Shuffle size={17} className="text-[#F87171]" />
+                  <span>Shuffle</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="mt-6 space-y-1">
+            {albumTracks.map((track, idx) => {
+              const isCurrent = currentUri === track.uri;
+              return (
+                <div
+                  key={track.id}
+                  className="flex min-h-[60px] items-center gap-3 rounded-xl px-3 py-1.5 transition hover:bg-[#110C0D]"
+                >
+                  <span className="w-6 shrink-0 text-center text-xs tabular-nums text-[#A1A1AA]">
+                    {track.trackNo ?? idx + 1}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void playContext(
+                        albumTracks,
+                        idx,
+                        false,
+                        selectedAlbum.album
+                      )
+                    }
+                    className="min-w-0 flex-1 text-left"
+                  >
+                    <div
+                      className={`truncate text-sm font-semibold ${
+                        isCurrent ? "text-[#F87171]" : "text-white"
+                      }`}
+                    >
+                      {track.title}
+                    </div>
+                    <div className="truncate text-xs text-[#A1A1AA]">
+                      {track.artist}
+                    </div>
+                  </button>
+                  <span className="text-xs tabular-nums text-[#A1A1AA]">
+                    {formatTime(track.durationMs)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void enqueueNext(track)}
+                    className="flex h-11 w-11 items-center justify-center rounded-xl text-[#A1A1AA] hover:bg-[#161012] hover:text-white"
+                    title="Play next"
+                  >
+                    <ListPlus size={17} />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : selectedArtist ? (
+        /* Artist Detail Drill-down */
+        <div className="flex-1 overflow-y-auto px-4 pt-4 pb-8 md:px-8 marcy-scroll">
+          <button
+            type="button"
+            onClick={clearDrilldown}
+            className="mb-4 flex min-h-[44px] items-center gap-2 rounded-xl px-2 text-sm font-semibold text-[#A1A1AA] hover:bg-[#110C0D] hover:text-white"
+          >
+            <ArrowLeft size={18} />
+            <span>Back to Artists</span>
+          </button>
+
+          <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-[#2A1619] bg-[#110C0D] p-5">
+            <div>
+              <div className="text-xs font-semibold uppercase tracking-wider text-[#F87171]">
+                Artist
+              </div>
+              <h2 className="mt-1 text-2xl font-bold text-white md:text-3xl">
+                {selectedArtist}
+              </h2>
+              <p className="mt-1 text-xs text-[#A1A1AA]">
+                {pluralize(artistTracks.length, "song")} ·{" "}
+                {pluralize(artistAlbums.length, "album")}
+              </p>
+            </div>
+            <div className="flex gap-2.5">
+              <button
+                type="button"
+                onClick={() =>
+                  void playContext(artistTracks, 0, false, selectedArtist)
+                }
+                className="flex min-h-[48px] items-center gap-2 rounded-full bg-[#B91C1C] px-5 text-sm font-bold text-white hover:bg-[#991B1B]"
+              >
+                <Play size={17} className="fill-white" />
+                <span>Play</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  void shuffleContext(artistTracks, selectedArtist)
+                }
+                className="flex min-h-[48px] items-center gap-2 rounded-full border border-[#2A1619] bg-[#161012] px-5 text-sm font-semibold text-white hover:bg-[#22171B]"
+              >
+                <Shuffle size={17} className="text-[#F87171]" />
+                <span>Shuffle</span>
+              </button>
+            </div>
+          </div>
+
+          {artistAlbums.length > 0 && (
+            <section className="mt-6">
+              <h3 className="mb-3 text-base font-bold text-white">Albums</h3>
+              <div className="flex gap-3.5 overflow-x-auto pb-2 no-scrollbar">
+                {artistAlbums.map((album) => (
+                  <button
+                    key={`${album.album}-${album.albumArtist}`}
+                    type="button"
+                    onClick={() => openAlbum(album)}
+                    className="w-[144px] shrink-0 rounded-2xl border border-[#2A1619] bg-[#110C0D] p-3 text-left transition hover:bg-[#161012]"
+                  >
+                    <TrackArtwork
+                      artHash={album.artHash}
+                      className="aspect-square w-full"
+                      rounded="xl"
+                    />
+                    <div className="mt-2 truncate text-sm font-semibold text-white">
+                      {album.album}
+                    </div>
+                    <div className="text-xs text-[#A1A1AA]">
+                      {pluralize(album.trackCount, "song")}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
+
+          <section className="mt-6">
+            <h3 className="mb-2 text-base font-bold text-white">Songs</h3>
+            <div className="space-y-1">
+              {artistTracks.map((track, idx) => {
+                const isCurrent = currentUri === track.uri;
+                return (
+                  <div
+                    key={track.id}
+                    className="flex min-h-[60px] items-center gap-3 rounded-xl px-2.5 py-1.5 hover:bg-[#110C0D]"
+                  >
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void playContext(
+                          artistTracks,
+                          idx,
+                          false,
+                          selectedArtist
+                        )
+                      }
+                      className="flex min-w-0 flex-1 items-center gap-3 text-left"
+                    >
+                      <TrackArtwork
+                        artHash={track.artHash}
+                        className="h-11 w-11"
+                        rounded="lg"
+                        isPlaying={isCurrent}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div
+                          className={`truncate text-sm font-semibold ${
+                            isCurrent ? "text-[#F87171]" : "text-white"
+                          }`}
+                        >
+                          {track.title}
+                        </div>
+                        <div className="truncate text-xs text-[#A1A1AA]">
+                          {track.album}
+                        </div>
+                      </div>
+                    </button>
+                    <span className="text-xs tabular-nums text-[#A1A1AA]">
+                      {formatTime(track.durationMs)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void enqueueEnd(track)}
+                      className="flex h-11 w-11 items-center justify-center rounded-xl text-[#A1A1AA] hover:bg-[#161012] hover:text-white"
+                      title="Add to queue"
+                    >
+                      <ListEnd size={17} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        </div>
+      ) : libraryTab === "playlists" ? (
+        /* Folder Playlists Grid */
+        <div className="flex-1 overflow-y-auto px-4 pt-4 pb-8 md:px-8 marcy-scroll">
+          {folderPlaylists.length === 0 ? (
+            <div className="rounded-2xl border border-[#2A1619] bg-[#110C0D] p-6 text-center">
+              <div className="text-sm font-semibold text-white">
+                No music folder playlists yet
+              </div>
+              <p className="mt-1 text-xs text-[#A1A1AA]">
+                Each music folder you add in{" "}
+                <button
+                  type="button"
+                  onClick={() => setLibraryTab("folders")}
+                  className="font-semibold text-[#F87171] underline"
+                >
+                  Folders
+                </button>{" "}
+                becomes a playlist automatically.
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 lg:grid-cols-5">
+              {folderPlaylists.map((pl) => (
+                <div
+                  key={pl.folder.id}
+                  className="rounded-2xl border border-[#2A1619] bg-[#110C0D] p-3 transition hover:bg-[#161012]"
+                >
+                  <div className="relative">
+                    <button
+                      type="button"
+                      onClick={() => openPlaylist(pl.folder.id)}
+                      className="block w-full text-left"
+                    >
+                      <PlaylistCoverGrid
+                        artHashes={pl.artHashes}
+                        customArtHash={pl.customArtHash}
+                        className="aspect-square w-full"
+                        iconSize={34}
+                        rounded="xl"
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={pl.tracks.length === 0}
+                      onClick={() =>
+                        void shuffleContext(pl.tracks, pl.folder.name)
+                      }
+                      className="absolute bottom-2 right-2 flex h-10 w-10 items-center justify-center rounded-full bg-[#B91C1C] text-white shadow-lg transition hover:bg-[#991B1B] active:scale-95 disabled:opacity-40"
+                      title={`True Shuffle ${pl.folder.name}`}
+                      aria-label={`Shuffle ${pl.folder.name}`}
+                    >
+                      <Shuffle size={16} />
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openPlaylist(pl.folder.id)}
+                    className="mt-2.5 block w-full text-left"
+                  >
+                    <div className="truncate text-sm font-bold text-white">
+                      {pl.folder.name}
+                    </div>
+                    <div className="truncate text-xs text-[#A1A1AA]">
+                      {pluralize(pl.tracks.length, "song")} ·{" "}
+                      {formatLongDuration(pl.totalDurationMs)}
+                    </div>
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : libraryTab === "songs" ? (
+        /* Songs Tab (Virtualized) */
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          <div className="flex shrink-0 items-center justify-between gap-3 px-4 py-3 md:px-8">
+            <span className="text-xs font-semibold text-[#A1A1AA]">
+              {pluralize(musicSongs.length, "song")}
+            </span>
+            {musicSongs.length > 0 && (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void playContext(musicSongs, 0, false, "All Songs")
+                  }
+                  className="flex min-h-[40px] items-center gap-1.5 rounded-full border border-[#2A1619] bg-[#110C0D] px-3.5 text-xs font-semibold text-white hover:bg-[#161012]"
+                >
+                  <Play size={14} className="fill-white" />
+                  <span>Play All</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void shuffleContext(musicSongs, "All Songs")}
+                  className="flex min-h-[40px] items-center gap-1.5 rounded-full bg-[#B91C1C] px-4 text-xs font-bold text-white hover:bg-[#991B1B]"
+                >
+                  <Shuffle size={14} />
+                  <span>Shuffle</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          {musicSongs.length === 0 ? (
+            <div className="px-4 py-10 text-center text-sm text-[#A1A1AA]">
+              No music tracks indexed yet. Open the{" "}
+              <button
+                type="button"
+                onClick={() => setLibraryTab("folders")}
+                className="font-semibold text-[#F87171] underline"
+              >
+                Folders
+              </button>{" "}
+              tab to add a music folder.
+            </div>
+          ) : (
+            <div
+              ref={songsScrollRef}
+              className="min-h-0 flex-1 overflow-y-auto px-2 pb-6 md:px-6 marcy-scroll"
+            >
+              <div
+                style={{
+                  height: `${songVirtualizer.getTotalSize()}px`,
+                  position: "relative",
+                  width: "100%",
+                }}
+              >
+                {songVirtualizer.getVirtualItems().map((vRow) => {
+                  const song = musicSongs[vRow.index];
+                  const isCurrent = currentUri === song.uri;
+                  return (
+                    <div
+                      key={song.id}
+                      style={{
+                        position: "absolute",
+                        top: 0,
+                        left: 0,
+                        width: "100%",
+                        height: `${vRow.size}px`,
+                        transform: `translateY(${vRow.start}px)`,
+                      }}
+                      className="flex items-center gap-2 rounded-xl px-2 transition hover:bg-[#110C0D]"
+                    >
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void playContext(
+                            musicSongs,
+                            vRow.index,
+                            false,
+                            "All Songs"
+                          )
+                        }
+                        className="flex min-w-0 flex-1 items-center gap-3 text-left"
+                      >
+                        <TrackArtwork
+                          artHash={song.artHash}
+                          className="h-12 w-12"
+                          rounded="lg"
+                          isPlaying={isCurrent}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div
+                            className={`truncate text-sm font-semibold ${
+                              isCurrent ? "text-[#F87171]" : "text-white"
+                            }`}
+                          >
+                            {song.title}
+                          </div>
+                          <div className="truncate text-xs text-[#A1A1AA]">
+                            {song.artist} · {song.album}
+                          </div>
+                        </div>
+                      </button>
+
+                      <span className="hidden sm:inline text-xs tabular-nums text-[#A1A1AA]">
+                        {formatTime(song.durationMs)}
+                      </span>
+
+                      <button
+                        type="button"
+                        onClick={() => void enqueueNext(song)}
+                        className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-[#A1A1AA] hover:bg-[#161012] hover:text-white"
+                        title="Play Next"
+                        aria-label={`Play ${song.title} next`}
+                      >
+                        <ListPlus size={18} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      ) : libraryTab === "albums" ? (
+        /* Albums Grid */
+        <div className="flex-1 overflow-y-auto px-4 pt-4 pb-8 md:px-8 marcy-scroll">
+          {albums.length === 0 ? (
+            <div className="py-10 text-center text-sm text-[#A1A1AA]">
+              No albums indexed yet.
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 lg:grid-cols-5">
+              {albums.map((album) => (
+                <button
+                  key={`${album.album}-${album.albumArtist}`}
+                  type="button"
+                  onClick={() => openAlbum(album)}
+                  className="rounded-2xl border border-[#2A1619] bg-[#110C0D] p-3 text-left transition hover:bg-[#161012]"
+                >
+                  <TrackArtwork
+                    artHash={album.artHash}
+                    className="aspect-square w-full"
+                    iconSize={30}
+                    rounded="xl"
+                  />
+                  <div className="mt-2.5 truncate text-sm font-semibold text-white">
+                    {album.album}
+                  </div>
+                  <div className="truncate text-xs text-[#A1A1AA]">
+                    {album.albumArtist} · {album.trackCount}
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : libraryTab === "artists" ? (
+        /* Artists Grid */
+        <div className="flex-1 overflow-y-auto px-4 pt-4 pb-8 md:px-8 marcy-scroll">
+          {artists.length === 0 ? (
+            <div className="py-10 text-center text-sm text-[#A1A1AA]">
+              No artists indexed yet.
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 lg:grid-cols-5">
+              {artists.map((artist) => (
+                <button
+                  key={artist.name}
+                  type="button"
+                  onClick={() => openArtist(artist.name)}
+                  className="rounded-2xl border border-[#2A1619] bg-[#110C0D] p-4 text-center transition hover:bg-[#161012]"
+                >
+                  <TrackArtwork
+                    artHash={artist.artHash}
+                    className="mx-auto h-24 w-24"
+                    iconSize={28}
+                    rounded="full"
+                  />
+                  <div className="mt-3 truncate text-sm font-semibold text-white">
+                    {artist.name}
+                  </div>
+                  <div className="text-xs text-[#A1A1AA]">
+                    {pluralize(artist.albumCount, "album")} ·{" "}
+                    {pluralize(artist.trackCount, "song")}
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : libraryTab === "audiobooks" ? (
+        /* Audiobooks List */
+        <div className="flex-1 overflow-y-auto px-4 pt-4 pb-8 md:px-8 marcy-scroll">
+          {audiobooks.length === 0 ? (
+            <div className="rounded-2xl border border-[#2A1619] bg-[#110C0D] p-6 text-center">
+              <div className="text-sm font-semibold text-white">
+                No audiobooks yet
+              </div>
+              <p className="mt-1 text-xs text-[#A1A1AA]">
+                Add an Audiobook folder in the Folders tab to scan `.m4b` /
+                `.m4a` books and chapters.
+              </p>
+            </div>
+          ) : (
+            <div className="grid gap-3.5 md:grid-cols-2">
+              {audiobooks.map((book) => {
+                const prog = progressByBookId.get(book.id);
+                const pct =
+                  prog && book.durationMs > 0
+                    ? Math.min(
+                        100,
+                        Math.round((prog.positionMs / book.durationMs) * 100)
+                      )
+                    : 0;
+                const isCurrent = currentUri === book.uri;
+                return (
+                  <div
+                    key={book.id}
+                    className="rounded-2xl border border-[#2A1619] bg-[#110C0D] p-4 transition hover:bg-[#161012]"
+                  >
+                    <div className="flex items-start gap-3.5">
+                      <TrackArtwork
+                        artHash={book.artHash}
+                        mediaType="audiobook"
+                        className="h-20 w-20"
+                        iconSize={28}
+                        rounded="xl"
+                        isPlaying={isCurrent}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="line-clamp-2 text-base font-bold text-white leading-snug">
+                          {book.title}
+                        </div>
+                        <div className="mt-0.5 truncate text-xs text-[#A1A1AA]">
+                          {book.artist}
+                        </div>
+                        <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-[#A1A1AA]">
+                          <span>{pluralize(book.chapterCount, "chapter")}</span>
+                          <span>·</span>
+                          <span>{formatLongDuration(book.durationMs)}</span>
+                          {prog && (
+                            <span className="rounded bg-[#991B1B]/30 px-1.5 py-0.5 font-semibold text-[#F87171]">
+                              {formatSpeed(prog.playbackSpeed)}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {prog && (
+                      <div className="mt-3">
+                        <div className="mb-1 flex justify-between text-[11px] text-[#A1A1AA]">
+                          <span>Ch. {formatChapterNum(prog.chapterIndex)}</span>
+                          <span>{pct}%</span>
+                        </div>
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                          <div
+                            className="h-full rounded-full bg-gradient-to-r from-[#991B1B] to-[#EF4444]"
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="mt-3.5 flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void playAudiobook(book, prog?.positionMs)
+                        }
+                        className="flex min-h-[46px] flex-1 items-center justify-center gap-2 rounded-xl bg-[#B91C1C] px-4 text-xs font-bold text-white transition hover:bg-[#991B1B]"
+                      >
+                        <Play size={15} className="fill-white" />
+                        <span>
+                          {prog
+                            ? `Resume (${formatTime(prog.positionMs)})`
+                            : "Listen"}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openChaptersForTrack(book)}
+                        className="flex min-h-[46px] items-center gap-1.5 rounded-xl border border-[#2A1619] bg-[#161012] px-3.5 text-xs font-semibold text-white transition hover:bg-[#24181B]"
+                      >
+                        <BookOpen size={15} className="text-[#F87171]" />
+                        <span>Chapters</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      ) : (
+        /* Folders & Storage Management */
+        <div className="flex-1 overflow-y-auto px-4 pt-4 pb-8 md:px-8 marcy-scroll space-y-5">
+          {permissionsMissing && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#EF4444]/50 bg-[#220E11] p-4">
+              <div className="flex items-start gap-3">
+                <ShieldAlert
+                  size={20}
+                  className="mt-0.5 shrink-0 text-[#F87171]"
+                />
+                <div>
+                  <div className="text-sm font-bold text-white">
+                    Android Permissions Needed
+                  </div>
+                  <p className="text-xs text-[#A1A1AA]">
+                    Grant audio storage & foreground notification access for car
+                    playback.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void requestPermissions()}
+                className="min-h-[44px] rounded-xl bg-[#B91C1C] px-4 text-xs font-bold text-white hover:bg-[#991B1B]"
+              >
+                Grant Permissions
+              </button>
+            </div>
+          )}
+
+          <div className="flex flex-wrap gap-2.5">
+            <button
+              type="button"
+              onClick={() => void addFolder("music")}
+              className="flex min-h-[48px] items-center gap-2 rounded-xl bg-[#B91C1C] px-4 text-sm font-bold text-white transition hover:bg-[#991B1B]"
+            >
+              <FolderPlus size={17} />
+              <span>Add Music Folder</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void addFolder("audiobook")}
+              className="flex min-h-[48px] items-center gap-2 rounded-xl border border-[#2A1619] bg-[#110C0D] px-4 text-sm font-semibold text-white transition hover:bg-[#161012]"
+            >
+              <BookOpen size={17} className="text-[#F87171]" />
+              <span>Add Audiobook Folder</span>
+            </button>
+            {isAndroid && (
+              <button
+                type="button"
+                onClick={() => void importMediaStore()}
+                className="flex min-h-[48px] items-center gap-2 rounded-xl border border-[#2A1619] bg-[#110C0D] px-4 text-sm font-semibold text-white transition hover:bg-[#161012]"
+              >
+                <Smartphone size={17} className="text-[#F87171]" />
+                <span>Import MediaStore</span>
+              </button>
+            )}
+          </div>
+
+          <section className="space-y-2.5">
+            <h2 className="text-sm font-semibold uppercase tracking-wider text-[#A1A1AA]">
+              Indexed Folders ({folders.length})
+            </h2>
+            {folders.length === 0 ? (
+              <div className="rounded-2xl border border-[#2A1619] bg-[#110C0D] p-5 text-sm text-[#A1A1AA]">
+                No folders added yet. Pick a music or audiobook folder above.
+              </div>
+            ) : (
+              folders.map((folder) => (
+                <div
+                  key={folder.id}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#2A1619] bg-[#110C0D] p-4"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-sm font-bold text-white">
+                      {folder.name}
+                    </div>
+                    <div className="mt-0.5 truncate text-xs text-[#A1A1AA]">
+                      {folder.uriOrPath}
+                    </div>
+                    <div className="mt-1 text-[11px] text-[#A1A1AA]">
+                      Last scanned: {formatRelativeDate(folder.lastScannedAt)}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void toggleFolderKind(folder)}
+                      className="flex min-h-[42px] items-center gap-1.5 rounded-xl border border-[#2A1619] bg-[#161012] px-3 text-xs font-bold text-[#F87171] hover:bg-[#231519]"
+                      title="Tap to swap between Music and Audiobook classification"
+                    >
+                      <ArrowLeftRight size={14} />
+                      <span className="uppercase">{folder.kind}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void removeFolderById(folder.id)}
+                      className="flex h-11 w-11 items-center justify-center rounded-xl border border-[#2A1619] bg-[#161012] text-[#A1A1AA] hover:border-[#EF4444]/60 hover:text-[#F87171]"
+                      aria-label={`Remove ${folder.name}`}
+                      title="Remove folder"
+                    >
+                      <Trash2 size={16} />
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </section>
+
+          {isAndroid && (
+            <section className="rounded-2xl border border-[#2A1619] bg-[#110C0D] p-4 space-y-3">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                  {batteryOptimizationIgnored ? (
+                    <CheckCircle2
+                      size={18}
+                      className="mt-0.5 shrink-0 text-emerald-400"
+                    />
+                  ) : (
+                    <BatteryCharging
+                      size={18}
+                      className="mt-0.5 shrink-0 text-[#F87171]"
+                    />
+                  )}
+                  <div className="min-w-0">
+                    <h2 className="text-sm font-bold text-white">
+                      Car &amp; Background Reliability
+                    </h2>
+                    <p className="mt-0.5 text-xs text-[#A1A1AA]">
+                      {batteryOptimizationIgnored
+                        ? "Unrestricted battery access active for uninterrupted screen-off & Bluetooth car playback."
+                        : "Disable battery optimization so Android never pauses Marcy during screen-off driving."}
+                    </p>
+                  </div>
+                </div>
+                <span
+                  className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
+                    batteryOptimizationIgnored
+                      ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                      : "bg-[#B91C1C]/20 text-[#F87171] border border-[#EF4444]/40"
+                  }`}
+                >
+                  {batteryOptimizationIgnored ? "Unrestricted" : "Optimized"}
+                </span>
+              </div>
+              {!batteryOptimizationIgnored && (
+                <button
+                  type="button"
+                  onClick={() => void openBatterySettings()}
+                  className="flex min-h-[44px] items-center gap-2 rounded-xl bg-[#B91C1C] px-4 text-xs font-bold text-white hover:bg-[#991B1B]"
+                >
+                  <BatteryCharging size={15} />
+                  <span>Allow Unrestricted Battery</span>
+                </button>
+              )}
+            </section>
+          )}
+
+          <section className="rounded-2xl border border-[#2A1619] bg-[#110C0D] p-4 space-y-3">
+            <h2 className="text-sm font-bold text-white">Queue Gestures</h2>
+            <div className="flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-white">
+                  Swipe right to queue next
+                </div>
+                <div className="text-[11px] text-[#A1A1AA]">
+                  Stacks songs underneath each other in Up Next
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={queueSwipeRightEnabled}
+                onClick={() =>
+                  setQueueSwipeRightEnabled(!queueSwipeRightEnabled)
+                }
+                className={`relative h-7 w-12 shrink-0 rounded-full transition ${
+                  queueSwipeRightEnabled ? "bg-[#B91C1C]" : "bg-white/15"
+                }`}
+              >
+                <span
+                  className={`block h-5 w-5 rounded-full bg-white transition-transform ${
+                    queueSwipeRightEnabled ? "translate-x-6" : "translate-x-1"
+                  }`}
+                />
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between gap-3 border-t border-[#2A1619]/70 pt-3">
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-white">
+                  Swipe left to remove from queue
+                </div>
+                <div className="text-[11px] text-[#A1A1AA]">
+                  Swipe right-to-left on a queued song to delete it
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={queueSwipeLeftEnabled}
+                onClick={() => setQueueSwipeLeftEnabled(!queueSwipeLeftEnabled)}
+                className={`relative h-7 w-12 shrink-0 rounded-full transition ${
+                  queueSwipeLeftEnabled ? "bg-[#B91C1C]" : "bg-white/15"
+                }`}
+              >
+                <span
+                  className={`block h-5 w-5 rounded-full bg-white transition-transform ${
+                    queueSwipeLeftEnabled ? "translate-x-6" : "translate-x-1"
+                  }`}
+                />
+              </button>
+            </div>
+          </section>
+
+          <div className="pt-2">
+            <button
+              type="button"
+              onClick={() => setDiagnosticsOpen(true)}
+              className="flex min-h-[44px] items-center gap-2 rounded-xl border border-[#2A1619] bg-[#110C0D] px-4 text-xs font-semibold text-[#A1A1AA] hover:bg-[#161012] hover:text-white"
+            >
+              <Activity size={15} className="text-[#EF4444]" />
+              <span>View Audio & Car Control Event Log</span>
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

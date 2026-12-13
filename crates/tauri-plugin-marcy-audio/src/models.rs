@@ -26,6 +26,36 @@ pub struct AudioFileEntry {
     pub duration_ms: u64,
     pub media_type: String,
     pub size_bytes: u64,
+    #[serde(default)]
+    pub last_modified_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawFileEntry {
+    pub uri: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub last_modified_ms: i64,
+    pub lrc_uri: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawFileListResponse {
+    pub files: Vec<RawFileEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenFdRequest {
+    pub uri: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenFdResponse {
+    pub fd: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,9 +125,16 @@ pub struct EqRequest {
 pub struct NativeAudioEvent {
     pub kind: String,
     pub status: Option<String>,
+    pub uri: Option<String>,
     pub position_ms: Option<u64>,
     pub duration_ms: Option<u64>,
     pub command: Option<String>,
     pub seek_ms: Option<u64>,
     pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatteryOptimizationStatus {
+    pub ignoring: bool,
 }

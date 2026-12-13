@@ -23,6 +23,7 @@ use symphonia::core::units::Time;
 use tauri::{AppHandle, Manager, Runtime};
 use walkdir::WalkDir;
 
+use super::dsp::{equal_power_gains, EqualizerDsp, WsolaTimeStretch};
 use super::{
     AudioBackend, AudioEvent, AudioTrackItem, EqConfig, MediaType, PermissionStatus,
     PlaybackStatus, PlayerController, RemoteCommand,
@@ -33,11 +34,14 @@ enum DesktopCmd {
         track: AudioTrackItem,
         start_pos_ms: u64,
     },
+    StageNext(Option<AudioTrackItem>),
     Play,
     Pause,
     Seek(u64),
     SetVolume(f32),
     SetSpeed(f32),
+    SetCrossfadeMs(u32),
+    SetEq(EqConfig),
 }
 
 struct SharedAudioBuffer {
@@ -78,27 +82,35 @@ impl DesktopAudioEngine {
     }
 }
 
+fn update_smtc_track(
+    smtc: &Arc<Mutex<Option<MediaControls>>>,
+    track: &AudioTrackItem,
+    position_ms: u64,
+) {
+    if let Ok(mut guard) = smtc.lock() {
+        if let Some(controls) = guard.as_mut() {
+            let dur = if track.duration_ms > 0 {
+                Some(Duration::from_millis(track.duration_ms))
+            } else {
+                None
+            };
+            let _ = controls.set_metadata(MediaMetadata {
+                title: Some(&track.title),
+                artist: Some(&track.artist),
+                album: Some(&track.album),
+                duration: dur,
+                cover_url: None,
+            });
+            let _ = controls.set_playback(MediaPlayback::Playing {
+                progress: Some(souvlaki::MediaPosition(Duration::from_millis(position_ms))),
+            });
+        }
+    }
+}
+
 impl AudioBackend for DesktopAudioEngine {
     fn load_and_play(&self, track: AudioTrackItem, start_pos_ms: u64) -> Result<(), String> {
-        if let Ok(mut guard) = self.smtc.lock() {
-            if let Some(controls) = guard.as_mut() {
-                let dur = if track.duration_ms > 0 {
-                    Some(Duration::from_millis(track.duration_ms))
-                } else {
-                    None
-                };
-                let _ = controls.set_metadata(MediaMetadata {
-                    title: Some(&track.title),
-                    artist: Some(&track.artist),
-                    album: Some(&track.album),
-                    duration: dur,
-                    cover_url: None,
-                });
-                let _ = controls.set_playback(MediaPlayback::Playing {
-                    progress: Some(souvlaki::MediaPosition(Duration::from_millis(start_pos_ms))),
-                });
-            }
-        }
+        update_smtc_track(&self.smtc, &track, start_pos_ms);
         self.tx
             .send(DesktopCmd::LoadAndPlay {
                 track,
@@ -107,8 +119,10 @@ impl AudioBackend for DesktopAudioEngine {
             .map_err(|e| e.to_string())
     }
 
-    fn stage_next(&self, _track: Option<AudioTrackItem>) -> Result<(), String> {
-        Ok(())
+    fn stage_next(&self, track: Option<AudioTrackItem>) -> Result<(), String> {
+        self.tx
+            .send(DesktopCmd::StageNext(track))
+            .map_err(|e| e.to_string())
     }
 
     fn play(&self) -> Result<(), String> {
@@ -147,12 +161,16 @@ impl AudioBackend for DesktopAudioEngine {
             .map_err(|e| e.to_string())
     }
 
-    fn set_crossfade_ms(&self, _duration_ms: u32) -> Result<(), String> {
-        Ok(())
+    fn set_crossfade_ms(&self, duration_ms: u32) -> Result<(), String> {
+        self.tx
+            .send(DesktopCmd::SetCrossfadeMs(duration_ms))
+            .map_err(|e| e.to_string())
     }
 
-    fn set_eq(&self, _config: EqConfig) -> Result<(), String> {
-        Ok(())
+    fn set_eq(&self, config: EqConfig) -> Result<(), String> {
+        self.tx
+            .send(DesktopCmd::SetEq(config))
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -206,6 +224,7 @@ fn init_smtc<R: Runtime>(app: &AppHandle<R>) -> Option<MediaControls> {
 }
 
 struct ActiveDecoder {
+    track: AudioTrackItem,
     format: Box<dyn FormatReader>,
     decoder: Box<dyn Decoder>,
     track_id: u32,
@@ -215,9 +234,19 @@ struct ActiveDecoder {
     src_channels: usize,
     resample_pos: f64,
     pending_interleaved: Vec<f32>,
+    stretch: WsolaTimeStretch,
+    eof: bool,
+    ready_samples: VecDeque<f32>,
 }
 
-fn open_decoder(path: &str, fallback_dur_ms: u64) -> Result<ActiveDecoder, String> {
+struct CrossfadeMix {
+    outgoing: ActiveDecoder,
+    frames_done: usize,
+    total_frames: usize,
+}
+
+fn open_decoder(track: &AudioTrackItem, dst_sample_rate: u32) -> Result<ActiveDecoder, String> {
+    let path = &track.uri;
     let file = File::open(path).map_err(|e| format!("Failed to open audio file: {e}"))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
@@ -236,17 +265,17 @@ fn open_decoder(path: &str, fallback_dur_ms: u64) -> Result<ActiveDecoder, Strin
         .map_err(|e| format!("Unsupported audio format: {e}"))?;
 
     let format = probed.format;
-    let track = format
+    let sym_track = format
         .default_track()
         .ok_or_else(|| "No default audio track found".to_string())?;
-    let track_id = track.id;
-    let codec_params = track.codec_params.clone();
+    let track_id = sym_track.id;
+    let codec_params = sym_track.codec_params.clone();
 
     let src_sample_rate = codec_params.sample_rate.unwrap_or(44_100);
     let src_channels = codec_params.channels.map(|c| c.count()).unwrap_or(2);
     let duration_ms = match (codec_params.n_frames, codec_params.sample_rate) {
         (Some(n), Some(sr)) if sr > 0 => (n * 1000) / sr as u64,
-        _ => fallback_dur_ms,
+        _ => track.duration_ms,
     };
 
     let decoder = symphonia::default::get_codecs()
@@ -254,6 +283,7 @@ fn open_decoder(path: &str, fallback_dur_ms: u64) -> Result<ActiveDecoder, Strin
         .map_err(|e| format!("Failed to initialize decoder: {e}"))?;
 
     Ok(ActiveDecoder {
+        track: track.clone(),
         format,
         decoder,
         track_id,
@@ -263,6 +293,9 @@ fn open_decoder(path: &str, fallback_dur_ms: u64) -> Result<ActiveDecoder, Strin
         src_channels,
         resample_pos: 0.0,
         pending_interleaved: Vec::new(),
+        stretch: WsolaTimeStretch::new(dst_sample_rate),
+        eof: false,
+        ready_samples: VecDeque::new(),
     })
 }
 
@@ -367,7 +400,7 @@ fn emit_to_controller<R: Runtime>(app: &AppHandle<R>, event: AudioEvent) {
 fn run_audio_worker<R: Runtime>(
     rx: Receiver<DesktopCmd>,
     app: AppHandle<R>,
-    _smtc: Arc<Mutex<Option<MediaControls>>>,
+    smtc: Arc<Mutex<Option<MediaControls>>>,
 ) {
     let shared = Arc::new(Mutex::new(SharedAudioBuffer::default()));
     let (_stream, dst_sample_rate) = match setup_cpal_output(shared.clone()) {
@@ -379,7 +412,11 @@ fn run_audio_worker<R: Runtime>(
     };
 
     let mut active: Option<ActiveDecoder> = None;
+    let mut staged_next: Option<AudioTrackItem> = None;
+    let mut crossfade: Option<CrossfadeMix> = None;
+    let mut crossfade_ms: u32 = 0;
     let mut speed: f32 = 1.0;
+    let mut eq_dsp = EqualizerDsp::new(dst_sample_rate, 2);
     let mut last_tick = Instant::now();
     let mut completed_emitted = false;
     let target_queue_samples = (dst_sample_rate as usize) * 2 / 4; // ~250ms stereo buffer
@@ -390,7 +427,7 @@ fn run_audio_worker<R: Runtime>(
                 DesktopCmd::LoadAndPlay {
                     track,
                     start_pos_ms,
-                } => match open_decoder(&track.uri, track.duration_ms) {
+                } => match open_decoder(&track, dst_sample_rate) {
                     Ok(mut dec) => {
                         if start_pos_ms > 0 {
                             let _ = seek_decoder(&mut dec, start_pos_ms);
@@ -401,6 +438,8 @@ fn run_audio_worker<R: Runtime>(
                             g.paused = false;
                             g.eof_reached = false;
                         }
+                        crossfade = None;
+                        eq_dsp.reset_state();
                         completed_emitted = false;
                         emit_to_controller(
                             &app,
@@ -414,9 +453,13 @@ fn run_audio_worker<R: Runtime>(
                     }
                     Err(e) => {
                         active = None;
+                        crossfade = None;
                         emit_to_controller(&app, AudioEvent::Error { message: e });
                     }
                 },
+                DesktopCmd::StageNext(next) => {
+                    staged_next = next;
+                }
                 DesktopCmd::Play => {
                     let mut g = shared.lock().unwrap();
                     g.paused = false;
@@ -449,6 +492,8 @@ fn run_audio_worker<R: Runtime>(
                 }
                 DesktopCmd::Seek(pos_ms) => {
                     if let Some(dec) = active.as_mut() {
+                        crossfade = None;
+                        eq_dsp.reset_state();
                         let _ = seek_decoder(dec, pos_ms);
                         let mut g = shared.lock().unwrap();
                         g.samples.clear();
@@ -470,6 +515,12 @@ fn run_audio_worker<R: Runtime>(
                 DesktopCmd::SetSpeed(rate) => {
                     speed = rate.clamp(0.5, 3.0);
                 }
+                DesktopCmd::SetCrossfadeMs(ms) => {
+                    crossfade_ms = ms.min(12_000);
+                }
+                DesktopCmd::SetEq(config) => {
+                    eq_dsp.set_config(config);
+                }
             }
         }
 
@@ -478,18 +529,109 @@ fn run_audio_worker<R: Runtime>(
             (g.paused, g.samples.len(), g.eof_reached)
         };
 
+        // Check dual-deck crossfade trigger cleanly before hitting end of track
+        if !is_paused && crossfade.is_none() && crossfade_ms >= 200 {
+            if let (Some(dec), Some(next_track)) = (active.as_ref(), staged_next.as_ref()) {
+                let allows_cf = dec.track.media_type != MediaType::Audiobook
+                    && next_track.media_type != MediaType::Audiobook
+                    && dec.duration_ms > 1_000;
+                if allows_cf {
+                    let max_cf_ms = dec.duration_ms / 2;
+                    let max_next_ms = if next_track.duration_ms > 1_000 {
+                        next_track.duration_ms / 2
+                    } else {
+                        12_000
+                    };
+                    let eff_cf_ms = (crossfade_ms as u64).min(max_cf_ms).min(max_next_ms);
+                    let remaining_ms = dec.duration_ms.saturating_sub(dec.position_ms);
+                    if eff_cf_ms >= 200 && remaining_ms <= eff_cf_ms {
+                        let next_item = staged_next.take().unwrap();
+                        if let Ok(incoming_dec) = open_decoder(&next_item, dst_sample_rate) {
+                            let outgoing_dec = active.take().unwrap();
+                            let total_fade_frames =
+                                ((dst_sample_rate as u64 * eff_cf_ms) / 1000).max(1) as usize;
+                            let incoming_dur = incoming_dec.duration_ms;
+                            let incoming_uri = next_item.uri.clone();
+                            update_smtc_track(&smtc, &next_item, 0);
+                            crossfade = Some(CrossfadeMix {
+                                outgoing: outgoing_dec,
+                                frames_done: 0,
+                                total_frames: total_fade_frames,
+                            });
+                            active = Some(incoming_dec);
+                            completed_emitted = false;
+                            shared.lock().unwrap().eof_reached = false;
+                            emit_to_controller(
+                                &app,
+                                AudioEvent::TrackTransitioned {
+                                    uri: incoming_uri,
+                                    position_ms: 0,
+                                    duration_ms: incoming_dur,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         if let Some(dec) = active.as_mut() {
             if !is_paused && !eof_reached && queued_len < target_queue_samples {
-                match decode_next_chunk(dec, dst_sample_rate, speed) {
-                    Ok(Some(stereo_samples)) => {
-                        shared.lock().unwrap().samples.extend(stereo_samples);
+                if let Some(cf) = crossfade.as_mut() {
+                    if ensure_deck_samples(dec, dst_sample_rate, speed, 2048).is_ok()
+                        && ensure_deck_samples(&mut cf.outgoing, dst_sample_rate, speed, 2048).is_ok()
+                    {
+                        let avail_in = dec.ready_samples.len() / 2;
+                        let avail_out = cf.outgoing.ready_samples.len() / 2;
+                        let mix_frames = if avail_in > 0 && avail_out > 0 {
+                            avail_in.min(avail_out).min(2048)
+                        } else if avail_in > 0 && cf.outgoing.eof {
+                            avail_in.min(2048)
+                        } else {
+                            0
+                        };
+
+                        if mix_frames > 0 {
+                            let mut mixed = Vec::with_capacity(mix_frames * 2);
+                            for _ in 0..mix_frames {
+                                let t = (cf.frames_done as f32 / cf.total_frames.max(1) as f32)
+                                    .min(1.0);
+                                let (gain_out, gain_in) = equal_power_gains(t);
+                                let in_l = dec.ready_samples.pop_front().unwrap_or(0.0);
+                                let in_r = dec.ready_samples.pop_front().unwrap_or(0.0);
+                                let out_l = cf.outgoing.ready_samples.pop_front().unwrap_or(0.0);
+                                let out_r = cf.outgoing.ready_samples.pop_front().unwrap_or(0.0);
+                                mixed.push(out_l * gain_out + in_l * gain_in);
+                                mixed.push(out_r * gain_out + in_r * gain_in);
+                                cf.frames_done = (cf.frames_done + 1).min(cf.total_frames);
+                            }
+                            eq_dsp.process_interleaved(&mut mixed);
+                            shared.lock().unwrap().samples.extend(mixed);
+                        }
+
+                        if cf.frames_done >= cf.total_frames
+                            || (cf.outgoing.eof && cf.outgoing.ready_samples.is_empty())
+                        {
+                            crossfade = None;
+                        }
+                    } else {
+                        crossfade = None;
                     }
-                    Ok(None) => {
-                        shared.lock().unwrap().eof_reached = true;
-                    }
-                    Err(e) => {
-                        shared.lock().unwrap().eof_reached = true;
-                        emit_to_controller(&app, AudioEvent::Error { message: e });
+                } else {
+                    match ensure_deck_samples(dec, dst_sample_rate, speed, 1024) {
+                        Ok(()) if !dec.ready_samples.is_empty() => {
+                            let mut chunk: Vec<f32> = dec.ready_samples.drain(..).collect();
+                            eq_dsp.process_interleaved(&mut chunk);
+                            shared.lock().unwrap().samples.extend(chunk);
+                        }
+                        Ok(()) if dec.eof => {
+                            shared.lock().unwrap().eof_reached = true;
+                        }
+                        Ok(()) => {}
+                        Err(e) => {
+                            shared.lock().unwrap().eof_reached = true;
+                            emit_to_controller(&app, AudioEvent::Error { message: e });
+                        }
                     }
                 }
             } else if !is_paused && eof_reached && queued_len == 0 && !completed_emitted {
@@ -513,6 +655,28 @@ fn run_audio_worker<R: Runtime>(
     }
 }
 
+fn ensure_deck_samples(
+    dec: &mut ActiveDecoder,
+    dst_sample_rate: u32,
+    speed: f32,
+    target_frames: usize,
+) -> Result<(), String> {
+    while dec.ready_samples.len() < target_frames * 2 && !dec.eof {
+        match decode_next_chunk(dec, dst_sample_rate)? {
+            Some(resampled_stereo) => {
+                let stretched = dec.stretch.push_stereo(&resampled_stereo, speed);
+                dec.ready_samples.extend(stretched);
+            }
+            None => {
+                dec.eof = true;
+                let tail = dec.stretch.flush();
+                dec.ready_samples.extend(tail);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn seek_decoder(dec: &mut ActiveDecoder, pos_ms: u64) -> Result<(), String> {
     let secs = pos_ms / 1000;
     let frac = (pos_ms % 1000) as f64 / 1000.0;
@@ -527,7 +691,10 @@ fn seek_decoder(dec: &mut ActiveDecoder, pos_ms: u64) -> Result<(), String> {
         .map_err(|e| format!("Seek failed: {e}"))?;
     dec.decoder.reset();
     dec.pending_interleaved.clear();
+    dec.ready_samples.clear();
     dec.resample_pos = 0.0;
+    dec.stretch.reset();
+    dec.eof = false;
     dec.position_ms = pos_ms;
     Ok(())
 }
@@ -535,7 +702,6 @@ fn seek_decoder(dec: &mut ActiveDecoder, pos_ms: u64) -> Result<(), String> {
 fn decode_next_chunk(
     dec: &mut ActiveDecoder,
     dst_sample_rate: u32,
-    speed: f32,
 ) -> Result<Option<Vec<f32>>, String> {
     loop {
         let packet = match dec.format.next_packet() {
@@ -599,8 +765,8 @@ fn decode_next_chunk(
             stereo.push(r);
         }
 
-        // Resample + speed scale to dst_sample_rate
-        let step = (dec.src_sample_rate as f64 / dst_sample_rate as f64) * (speed as f64);
+        // Resample to dst_sample_rate only (pitch-preserving tempo runs in WsolaTimeStretch)
+        let step = dec.src_sample_rate as f64 / dst_sample_rate as f64;
         if (step - 1.0).abs() < 1e-4 {
             return Ok(Some(stereo));
         }
@@ -662,7 +828,7 @@ pub fn list_folder_audio(folder_path: &str) -> Result<Vec<AudioTrackItem>, Strin
         return Err(format!("Folder does not exist: {folder_path}"));
     }
 
-    let exts = ["mp3", "flac", "ogg", "wav", "m4a", "m4b"];
+    let exts = ["mp3", "flac", "ogg", "wav", "m4a", "m4b", "mp4"];
     let mut items = Vec::new();
 
     for entry in WalkDir::new(root)
@@ -692,7 +858,7 @@ pub fn list_folder_audio(folder_path: &str) -> Result<Vec<AudioTrackItem>, Strin
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| file_name.clone());
         let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-        let media_type = if ext == "m4b" {
+        let media_type = if ext == "m4b" || file_name.to_ascii_lowercase().ends_with(".m4b.mp4") {
             MediaType::Audiobook
         } else {
             MediaType::Music

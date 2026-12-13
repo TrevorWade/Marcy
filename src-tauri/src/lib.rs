@@ -1,15 +1,26 @@
 pub mod audio;
+pub mod db;
+pub mod lyrics;
+pub mod queue;
+pub mod scanner;
 
 use std::sync::Arc;
 
 use serde::Serialize;
 #[cfg(target_os = "android")]
 use tauri::RunEvent;
-use tauri::{AppHandle, Manager, State, Wry};
+use tauri::{AppHandle, Emitter, Manager, State, Wry};
 
 use audio::{
-    AudioTrackItem, EqConfig, PermissionStatus, PersistedFolder, PlaybackSnapshot, PlayerController,
+    AudioTrackItem, EqConfig, EqPreset, MediaType, PermissionStatus, PersistedFolder,
+    PlaybackSnapshot, PlayerController, RepeatMode,
 };
+use db::{
+    AlbumSummary, ArtistSummary, AudiobookProgress, BookmarkRecord, ChapterRecord, Database,
+    FolderKind, FolderRecord, GroupedSearchResults, RecentAudiobook, ScanSummary, TrackRecord,
+};
+use queue::QueueSnapshot;
+use scanner::ArtCache;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,7 +45,11 @@ fn get_app_info() -> AppInfo {
 async fn check_storage_permissions(app: AppHandle<Wry>) -> Result<PermissionStatus, String> {
     #[cfg(target_os = "android")]
     {
-        return audio::android::check_permissions(&app);
+        return tauri::async_runtime::spawn_blocking(move || {
+            audio::android::check_permissions(&app)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -47,7 +62,11 @@ async fn check_storage_permissions(app: AppHandle<Wry>) -> Result<PermissionStat
 async fn request_storage_permissions(app: AppHandle<Wry>) -> Result<PermissionStatus, String> {
     #[cfg(target_os = "android")]
     {
-        return audio::android::request_permissions(&app);
+        return tauri::async_runtime::spawn_blocking(move || {
+            audio::android::request_permissions(&app)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -57,10 +76,46 @@ async fn request_storage_permissions(app: AppHandle<Wry>) -> Result<PermissionSt
 }
 
 #[tauri::command]
+async fn check_battery_optimization(app: AppHandle<Wry>) -> Result<bool, String> {
+    #[cfg(target_os = "android")]
+    {
+        return tauri::async_runtime::spawn_blocking(move || {
+            audio::android::check_battery_optimization(&app)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(true)
+    }
+}
+
+#[tauri::command]
+async fn open_battery_optimization_settings(app: AppHandle<Wry>) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        return tauri::async_runtime::spawn_blocking(move || {
+            audio::android::open_battery_optimization_settings(&app)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(())
+    }
+}
+
+#[tauri::command]
 async fn pick_folder(app: AppHandle<Wry>) -> Result<Option<PersistedFolder>, String> {
     #[cfg(target_os = "android")]
     {
-        return audio::android::pick_folder(&app);
+        return tauri::async_runtime::spawn_blocking(move || audio::android::pick_folder(&app))
+            .await
+            .map_err(|e| e.to_string())?;
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -76,7 +131,11 @@ async fn list_folder_audio(
 ) -> Result<Vec<AudioTrackItem>, String> {
     #[cfg(target_os = "android")]
     {
-        return audio::android::list_folder_audio(&app, tree_uri);
+        return tauri::async_runtime::spawn_blocking(move || {
+            audio::android::list_folder_audio(&app, tree_uri)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -89,7 +148,11 @@ async fn list_folder_audio(
 async fn scan_mediastore_audio(app: AppHandle<Wry>) -> Result<Vec<AudioTrackItem>, String> {
     #[cfg(target_os = "android")]
     {
-        return audio::android::scan_mediastore_audio(&app);
+        return tauri::async_runtime::spawn_blocking(move || {
+            audio::android::scan_mediastore_audio(&app)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -99,13 +162,251 @@ async fn scan_mediastore_audio(app: AppHandle<Wry>) -> Result<Vec<AudioTrackItem
 }
 
 #[tauri::command]
+async fn add_and_scan_folder(
+    app: AppHandle<Wry>,
+    db: State<'_, Arc<Database>>,
+    art_cache: State<'_, Arc<ArtCache>>,
+    uri_or_path: String,
+    name: String,
+    kind: FolderKind,
+) -> Result<ScanSummary, String> {
+    let folder = db.upsert_folder(&uri_or_path, &name, kind)?;
+    let _ = app.emit("marcy://library-updated", ());
+    let app_clone = app.clone();
+    let db_clone = db.inner().clone();
+    let art_clone = art_cache.inner().clone();
+    let summary = tauri::async_runtime::spawn_blocking(move || {
+        scanner::scan_folder(&app_clone, &db_clone, &art_clone, folder.id)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let _ = app.emit("marcy://library-updated", ());
+    Ok(summary)
+}
+
+#[tauri::command]
+async fn set_folder_kind(
+    app: AppHandle<Wry>,
+    db: State<'_, Arc<Database>>,
+    folder_id: i64,
+    kind: FolderKind,
+) -> Result<FolderRecord, String> {
+    let updated = db.set_folder_kind(folder_id, kind)?;
+    let _ = app.emit("marcy://library-updated", ());
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn set_folder_custom_art(
+    app: AppHandle<Wry>,
+    db: State<'_, Arc<Database>>,
+    art_cache: State<'_, Arc<ArtCache>>,
+    folder_id: i64,
+    image_bytes: Option<Vec<u8>>,
+) -> Result<FolderRecord, String> {
+    let hash_opt = match image_bytes {
+        Some(bytes) if !bytes.is_empty() => {
+            let art_clone = art_cache.inner().clone();
+            let hash = tauri::async_runtime::spawn_blocking(move || art_clone.store_artwork(&bytes))
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Unsupported or unreadable image format".to_string())?;
+            Some(hash)
+        }
+        _ => None,
+    };
+    let updated = db.set_folder_custom_art(folder_id, hash_opt.as_deref())?;
+    let _ = app.emit("marcy://library-updated", ());
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn scan_folder_cmd(
+    app: AppHandle<Wry>,
+    db: State<'_, Arc<Database>>,
+    art_cache: State<'_, Arc<ArtCache>>,
+    folder_id: i64,
+) -> Result<ScanSummary, String> {
+    let app_clone = app.clone();
+    let db_clone = db.inner().clone();
+    let art_clone = art_cache.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        scanner::scan_folder(&app_clone, &db_clone, &art_clone, folder_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn scan_all_folders(
+    app: AppHandle<Wry>,
+    db: State<'_, Arc<Database>>,
+    art_cache: State<'_, Arc<ArtCache>>,
+) -> Result<Vec<ScanSummary>, String> {
+    let folders = db.list_folders()?;
+    let app_clone = app.clone();
+    let db_clone = db.inner().clone();
+    let art_clone = art_cache.inner().clone();
+    let summaries = tauri::async_runtime::spawn_blocking(move || {
+        let mut summaries = Vec::with_capacity(folders.len());
+        for f in folders {
+            summaries.push(scanner::scan_folder(
+                &app_clone,
+                &db_clone,
+                &art_clone,
+                f.id,
+            )?);
+        }
+        Ok::<Vec<ScanSummary>, String>(summaries)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let _ = app.emit("marcy://library-updated", ());
+    Ok(summaries)
+}
+
+#[tauri::command]
+async fn import_mediastore_to_library(
+    app: AppHandle<Wry>,
+    db: State<'_, Arc<Database>>,
+    art_cache: State<'_, Arc<ArtCache>>,
+) -> Result<ScanSummary, String> {
+    #[cfg(target_os = "android")]
+    {
+        let app_clone = app.clone();
+        let db_clone = db.inner().clone();
+        let art_clone = art_cache.inner().clone();
+        let summary = tauri::async_runtime::spawn_blocking(move || {
+            scanner::import_mediastore_music(&app_clone, &db_clone, &art_clone)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        let _ = app.emit("marcy://library-updated", ());
+        return Ok(summary);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, db, art_cache);
+        Err("MediaStore import is only available on Android".to_string())
+    }
+}
+
+#[tauri::command]
+async fn list_folders(db: State<'_, Arc<Database>>) -> Result<Vec<FolderRecord>, String> {
+    db.list_folders()
+}
+
+#[tauri::command]
+async fn remove_folder(
+    app: AppHandle<Wry>,
+    db: State<'_, Arc<Database>>,
+    folder_id: i64,
+) -> Result<(), String> {
+    db.remove_folder(folder_id)?;
+    let _ = app.emit("marcy://library-updated", ());
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_library_tracks(
+    db: State<'_, Arc<Database>>,
+    media_type: Option<MediaType>,
+) -> Result<Vec<TrackRecord>, String> {
+    db.list_tracks(media_type)
+}
+
+#[tauri::command]
+async fn get_library_artists(db: State<'_, Arc<Database>>) -> Result<Vec<ArtistSummary>, String> {
+    db.list_artists()
+}
+
+#[tauri::command]
+async fn get_library_albums(db: State<'_, Arc<Database>>) -> Result<Vec<AlbumSummary>, String> {
+    db.list_albums()
+}
+
+#[tauri::command]
+fn list_recently_played(
+    db: State<'_, Arc<Database>>,
+    limit: Option<usize>,
+) -> Result<Vec<TrackRecord>, String> {
+    db.list_recently_played(limit.unwrap_or(16))
+}
+
+#[tauri::command]
+async fn get_track_chapters(
+    db: State<'_, Arc<Database>>,
+    track_id: i64,
+) -> Result<Vec<ChapterRecord>, String> {
+    db.get_chapters(track_id)
+}
+
+#[tauri::command]
+async fn search_library(
+    db: State<'_, Arc<Database>>,
+    query: String,
+) -> Result<GroupedSearchResults, String> {
+    db.search_grouped(&query)
+}
+
+#[tauri::command]
+async fn get_audiobook_progress(
+    db: State<'_, Arc<Database>>,
+    track_id: i64,
+) -> Result<Option<AudiobookProgress>, String> {
+    db.get_audiobook_progress(track_id)
+}
+
+#[tauri::command]
+async fn save_audiobook_progress(
+    db: State<'_, Arc<Database>>,
+    track_id: i64,
+    position_ms: u64,
+    chapter_index: u32,
+    playback_speed: f32,
+) -> Result<AudiobookProgress, String> {
+    db.save_audiobook_progress(track_id, position_ms, chapter_index, playback_speed)
+}
+
+#[tauri::command]
+async fn list_recent_audiobooks(
+    db: State<'_, Arc<Database>>,
+    limit: Option<usize>,
+) -> Result<Vec<RecentAudiobook>, String> {
+    Ok(db.list_recent_audiobooks(limit.unwrap_or(10))?)
+}
+
+#[tauri::command]
+async fn add_bookmark(
+    db: State<'_, Arc<Database>>,
+    track_id: i64,
+    position_ms: u64,
+    note: String,
+) -> Result<BookmarkRecord, String> {
+    db.add_bookmark(track_id, position_ms, &note)
+}
+
+#[tauri::command]
+async fn list_bookmarks(
+    db: State<'_, Arc<Database>>,
+    track_id: i64,
+) -> Result<Vec<BookmarkRecord>, String> {
+    db.list_bookmarks(track_id)
+}
+
+#[tauri::command]
+async fn delete_bookmark(db: State<'_, Arc<Database>>, bookmark_id: i64) -> Result<(), String> {
+    db.delete_bookmark(bookmark_id)
+}
+
+#[tauri::command]
 async fn play_track_at(
     controller: State<'_, Arc<PlayerController<Wry>>>,
     tracks: Vec<AudioTrackItem>,
     index: usize,
     start_pos_ms: Option<u64>,
 ) -> Result<PlaybackSnapshot, String> {
-    controller.set_tracks_and_play(tracks, index, start_pos_ms.unwrap_or(0))
+    controller.set_tracks_and_play(tracks, index, start_pos_ms)
 }
 
 #[tauri::command]
@@ -172,21 +473,195 @@ async fn player_set_crossfade(
 async fn player_set_eq(
     controller: State<'_, Arc<PlayerController<Wry>>>,
     config: EqConfig,
+    preset_name: Option<String>,
 ) -> Result<PlaybackSnapshot, String> {
-    controller.set_eq(config)
+    controller.set_eq_with_preset(config, preset_name)
 }
 
 #[tauri::command]
-fn get_playback_state(
-    controller: State<'_, Arc<PlayerController<Wry>>>,
-) -> PlaybackSnapshot {
+fn list_eq_presets(db: State<'_, Arc<Database>>) -> Result<Vec<EqPreset>, String> {
+    db.list_eq_presets()
+}
+
+#[tauri::command]
+fn save_eq_preset(
+    db: State<'_, Arc<Database>>,
+    name: String,
+    preamp_db: f32,
+    bands_db: [f32; 10],
+) -> Result<Vec<EqPreset>, String> {
+    db.save_eq_preset(&name, preamp_db, bands_db)
+}
+
+#[tauri::command]
+fn delete_eq_preset(
+    db: State<'_, Arc<Database>>,
+    name: String,
+) -> Result<Vec<EqPreset>, String> {
+    db.delete_eq_preset(&name)
+}
+
+#[tauri::command]
+async fn get_track_lyrics(
+    app: AppHandle<Wry>,
+    db: State<'_, Arc<Database>>,
+    track_uri: String,
+    title: String,
+    artist: String,
+    album: String,
+    duration_ms: u64,
+    media_type: MediaType,
+    force_refresh: Option<bool>,
+) -> Result<lyrics::LyricsResult, String> {
+    lyrics::resolve_lyrics(
+        &app,
+        db.inner(),
+        track_uri,
+        title,
+        artist,
+        album,
+        duration_ms,
+        media_type,
+        force_refresh.unwrap_or(false),
+    )
+    .await
+}
+
+#[tauri::command]
+fn clear_track_lyrics_cache(
+    db: State<'_, Arc<Database>>,
+    track_uri: String,
+) -> Result<(), String> {
+    db.delete_cached_lyrics(&track_uri)
+}
+
+#[tauri::command]
+fn get_playback_state(controller: State<'_, Arc<PlayerController<Wry>>>) -> PlaybackSnapshot {
     controller.get_snapshot()
+}
+
+#[tauri::command]
+async fn queue_play_context(
+    controller: State<'_, Arc<PlayerController<Wry>>>,
+    tracks: Vec<AudioTrackItem>,
+    index: usize,
+    shuffle: bool,
+    context_label: String,
+    start_pos_ms: Option<u64>,
+) -> Result<PlaybackSnapshot, String> {
+    controller.play_context(tracks, index, shuffle, context_label, start_pos_ms)
+}
+
+#[tauri::command]
+async fn queue_shuffle_all(
+    controller: State<'_, Arc<PlayerController<Wry>>>,
+    tracks: Vec<AudioTrackItem>,
+    context_label: String,
+) -> Result<PlaybackSnapshot, String> {
+    controller.shuffle_all(tracks, context_label)
+}
+
+#[tauri::command]
+fn queue_get_state(controller: State<'_, Arc<PlayerController<Wry>>>) -> QueueSnapshot {
+    controller.get_queue_snapshot()
+}
+
+#[tauri::command]
+fn queue_add_next(
+    controller: State<'_, Arc<PlayerController<Wry>>>,
+    track: AudioTrackItem,
+) -> Result<QueueSnapshot, String> {
+    controller.enqueue_next(track)
+}
+
+#[tauri::command]
+fn queue_add_end(
+    controller: State<'_, Arc<PlayerController<Wry>>>,
+    track: AudioTrackItem,
+) -> Result<QueueSnapshot, String> {
+    controller.enqueue_end(track)
+}
+
+#[tauri::command]
+fn queue_reorder(
+    controller: State<'_, Arc<PlayerController<Wry>>>,
+    from_idx: usize,
+    to_idx: usize,
+) -> Result<QueueSnapshot, String> {
+    controller.reorder_up_next(from_idx, to_idx)
+}
+
+#[tauri::command]
+fn queue_remove(
+    controller: State<'_, Arc<PlayerController<Wry>>>,
+    index: usize,
+) -> Result<QueueSnapshot, String> {
+    controller.remove_up_next(index)
+}
+
+#[tauri::command]
+fn queue_promote_to_user_queue(
+    controller: State<'_, Arc<PlayerController<Wry>>>,
+    index: usize,
+) -> Result<QueueSnapshot, String> {
+    controller.promote_to_user_queue(index)
+}
+
+#[tauri::command]
+fn queue_clear_user_queue(controller: State<'_, Arc<PlayerController<Wry>>>) -> QueueSnapshot {
+    controller.clear_user_queue()
+}
+
+#[tauri::command]
+async fn queue_jump_to(
+    controller: State<'_, Arc<PlayerController<Wry>>>,
+    index: usize,
+) -> Result<PlaybackSnapshot, String> {
+    controller.jump_to_up_next(index)
+}
+
+#[tauri::command]
+fn queue_set_shuffle(
+    controller: State<'_, Arc<PlayerController<Wry>>>,
+    enabled: bool,
+) -> QueueSnapshot {
+    controller.set_shuffle(enabled)
+}
+
+#[tauri::command]
+fn queue_set_repeat(
+    controller: State<'_, Arc<PlayerController<Wry>>>,
+    mode: RepeatMode,
+) -> QueueSnapshot {
+    controller.set_repeat(mode)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_marcy_audio::init())
+        .register_uri_scheme_protocol("marcy-art", |ctx, request| {
+            let app = ctx.app_handle();
+            let raw_path = request.uri().path().trim_start_matches('/');
+            if let Some(cache) = app.try_state::<Arc<ArtCache>>() {
+                if let Some(file_path) = cache.resolve_path(raw_path) {
+                    if let Ok(bytes) = std::fs::read(file_path) {
+                        return tauri::http::Response::builder()
+                            .status(200)
+                            .header("Content-Type", "image/jpeg")
+                            .header("Access-Control-Allow-Origin", "*")
+                            .header("Cache-Control", "public, max-age=31536000, immutable")
+                            .body(bytes)
+                            .unwrap();
+                    }
+                }
+            }
+            tauri::http::Response::builder()
+                .status(404)
+                .header("Access-Control-Allow-Origin", "*")
+                .body(Vec::new())
+                .unwrap()
+        })
         .setup(|app| {
             #[cfg(desktop)]
             if let Some(window) = app.get_webview_window("main") {
@@ -197,6 +672,21 @@ pub fn run() {
             }
 
             let app_handle = app.handle().clone();
+
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|e| format!("Failed to resolve app_data_dir: {e}"))?;
+            let cache_dir = app
+                .path()
+                .app_cache_dir()
+                .map_err(|e| format!("Failed to resolve app_cache_dir: {e}"))?;
+
+            let db = Arc::new(Database::open(&data_dir.join("marcy.db"))?);
+            let art_cache = Arc::new(ArtCache::new(cache_dir.join("art"))?);
+
+            app.manage(db.clone());
+            app.manage(art_cache);
 
             #[cfg(target_os = "android")]
             let backend: Arc<dyn audio::AudioBackend> = {
@@ -211,7 +701,8 @@ pub fn run() {
             let backend: Arc<dyn audio::AudioBackend> =
                 Arc::new(audio::desktop::DesktopAudioEngine::new(app_handle.clone()));
 
-            let controller = Arc::new(PlayerController::new(backend, Some(app_handle)));
+            let controller =
+                Arc::new(PlayerController::new(backend, Some(app_handle)).with_db(db));
             app.manage(controller);
 
             Ok(())
@@ -220,9 +711,31 @@ pub fn run() {
             get_app_info,
             check_storage_permissions,
             request_storage_permissions,
+            check_battery_optimization,
+            open_battery_optimization_settings,
             pick_folder,
             list_folder_audio,
             scan_mediastore_audio,
+            add_and_scan_folder,
+            set_folder_kind,
+            set_folder_custom_art,
+            scan_folder_cmd,
+            scan_all_folders,
+            import_mediastore_to_library,
+            list_folders,
+            remove_folder,
+            get_library_tracks,
+            get_library_artists,
+            get_library_albums,
+            list_recently_played,
+            get_track_chapters,
+            search_library,
+            get_audiobook_progress,
+            save_audiobook_progress,
+            list_recent_audiobooks,
+            add_bookmark,
+            list_bookmarks,
+            delete_bookmark,
             play_track_at,
             player_play,
             player_pause,
@@ -233,7 +746,24 @@ pub fn run() {
             player_set_speed,
             player_set_crossfade,
             player_set_eq,
+            list_eq_presets,
+            save_eq_preset,
+            delete_eq_preset,
+            get_track_lyrics,
+            clear_track_lyrics_cache,
             get_playback_state,
+            queue_play_context,
+            queue_shuffle_all,
+            queue_get_state,
+            queue_add_next,
+            queue_add_end,
+            queue_reorder,
+            queue_remove,
+            queue_promote_to_user_queue,
+            queue_clear_user_queue,
+            queue_jump_to,
+            queue_set_shuffle,
+            queue_set_repeat,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

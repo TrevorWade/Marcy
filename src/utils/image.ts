@@ -1,0 +1,47 @@
+export async function prepareSquareCoverJpeg(
+  file: File,
+  size = 512
+): Promise<number[]> {
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("Failed to decode selected image"));
+      el.src = objectUrl;
+    });
+
+    const w = img.naturalWidth || img.width;
+    const h = img.naturalHeight || img.height;
+    if (w <= 0 || h <= 0) {
+      throw new Error("Selected image has invalid dimensions");
+    }
+
+    const side = Math.min(w, h);
+    const sx = Math.floor((w - side) / 2);
+    const sy = Math.floor((h - side) / 2);
+
+    const canvas = document.createElement("canvas");
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      throw new Error("Canvas context unavailable");
+    }
+
+    ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, "image/jpeg", 0.9)
+    );
+    if (!blob) {
+      throw new Error("Failed to encode JPEG cover");
+    }
+    const buf = await blob.arrayBuffer();
+    return Array.from(new Uint8Array(buf));
+  } catch {
+    const buf = await file.arrayBuffer();
+    return Array.from(new Uint8Array(buf));
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}

@@ -1,0 +1,929 @@
+pub mod art;
+
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::path::Path;
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use lofty::config::ParseOptions;
+use lofty::file::{AudioFile, FileType, TaggedFileExt};
+use lofty::picture::PictureType;
+use lofty::probe::Probe;
+use lofty::tag::{Accessor, ItemKey};
+use tauri::{Emitter, Runtime};
+use walkdir::WalkDir;
+
+use crate::audio::MediaType;
+use crate::db::{
+    classify_media_type, Database, FolderKind, NewChapterInput, NewTrackInput, ScanProgressEvent,
+    ScanSummary,
+};
+
+pub use art::ArtCache;
+
+const SUPPORTED_EXTS: &[&str] = &["mp3", "flac", "ogg", "wav", "m4a", "m4b", "mp4"];
+
+fn clean_fallback_title(file_name: &str) -> String {
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name);
+    if file_name.to_ascii_lowercase().ends_with(".m4b.mp4") {
+        stem.strip_suffix(".m4b")
+            .or_else(|| stem.strip_suffix(".M4B"))
+            .unwrap_or(stem)
+            .to_string()
+    } else {
+        stem.to_string()
+    }
+}
+
+pub struct ParsedAudioMeta {
+    pub media_type: MediaType,
+    pub title: String,
+    pub artist: String,
+    pub album_artist: String,
+    pub album: String,
+    pub track_no: Option<u32>,
+    pub disc_no: Option<u32>,
+    pub duration_ms: u64,
+    pub art_hash: Option<String>,
+    pub chapters: Vec<NewChapterInput>,
+}
+
+pub fn parse_audio_stream<R: Read + Seek>(
+    mut reader: R,
+    file_name: &str,
+    folder_kind: FolderKind,
+    art_cache: &ArtCache,
+) -> ParsedAudioMeta {
+    let ext = Path::new(file_name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let fallback_title = clean_fallback_title(file_name);
+    let media_type = classify_media_type(file_name, folder_kind);
+
+    let mut title = fallback_title.clone();
+    let mut artist = "Unknown Artist".to_string();
+    let mut album_artist = String::new();
+    let mut album = "Unknown Album".to_string();
+    let mut track_no: Option<u32> = None;
+    let mut disc_no: Option<u32> = None;
+    let mut duration_ms: u64 = 0;
+    let mut art_hash: Option<String> = None;
+
+    let _ = reader.seek(SeekFrom::Start(0));
+    let probed = match Probe::new(&mut reader).guess_file_type() {
+        Ok(p) if p.file_type().is_some() => Some(p),
+        _ => FileType::from_ext(&ext).map(|ft| {
+            let _ = reader.seek(SeekFrom::Start(0));
+            Probe::with_file_type(reader.by_ref(), ft)
+        }),
+    };
+
+    if let Some(probe) = probed {
+        if let Ok(tagged) = probe.options(ParseOptions::new()).read() {
+            duration_ms = tagged.properties().duration().as_millis() as u64;
+            if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+                if let Some(t) = tag.title().filter(|s| !s.trim().is_empty()) {
+                    title = t.trim().to_string();
+                }
+                if let Some(a) = tag.artist().filter(|s| !s.trim().is_empty()) {
+                    artist = a.trim().to_string();
+                }
+                if let Some(aa) = tag
+                    .get_string(&ItemKey::AlbumArtist)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    album_artist = aa.trim().to_string();
+                }
+                if let Some(al) = tag.album().filter(|s| !s.trim().is_empty()) {
+                    album = al.trim().to_string();
+                }
+                track_no = tag.track();
+                disc_no = tag.disk();
+
+                let pic = tag
+                    .pictures()
+                    .iter()
+                    .find(|p| p.pic_type() == PictureType::CoverFront)
+                    .or_else(|| tag.pictures().first());
+                if let Some(picture) = pic {
+                    art_hash = art_cache.store_artwork(picture.data());
+                }
+            }
+        }
+    }
+
+    let mut chapters = Vec::new();
+    if ext == "m4b" || ext == "m4a" || ext == "mp4" {
+        let _ = reader.seek(SeekFrom::Start(0));
+        if let Ok(mp4_tag) = mp4ameta::Tag::read_from(&mut reader) {
+            if duration_ms == 0 {
+                let d = mp4_tag.duration();
+                if !d.is_zero() {
+                    duration_ms = d.as_millis() as u64;
+                }
+            }
+            if let Some(t) = mp4_tag.title().filter(|s| !s.trim().is_empty()) {
+                if title == file_name || title == fallback_title {
+                    title = t.trim().to_string();
+                }
+            }
+            if artist == "Unknown Artist" {
+                if let Some(a) = mp4_tag.artist().filter(|s| !s.trim().is_empty()) {
+                    artist = a.trim().to_string();
+                }
+            }
+            if album == "Unknown Album" {
+                if let Some(al) = mp4_tag.album().filter(|s| !s.trim().is_empty()) {
+                    album = al.trim().to_string();
+                }
+            }
+
+            let mut raw_chapters: Vec<(u64, String)> = mp4_tag
+                .chapter_track()
+                .iter()
+                .map(|c| (c.start.as_millis() as u64, c.title.trim().to_string()))
+                .collect();
+
+            if raw_chapters.is_empty() {
+                raw_chapters = mp4_tag
+                    .chapter_list()
+                    .iter()
+                    .map(|c| (c.start.as_millis() as u64, c.title.trim().to_string()))
+                    .collect();
+            }
+
+            chapters = build_chapter_records(raw_chapters, duration_ms);
+        }
+    }
+
+    if album_artist.is_empty() {
+        album_artist = artist.clone();
+    }
+
+    ParsedAudioMeta {
+        media_type,
+        title,
+        artist,
+        album_artist,
+        album,
+        track_no,
+        disc_no,
+        duration_ms,
+        art_hash,
+        chapters,
+    }
+}
+
+pub fn build_chapter_records(
+    mut raw: Vec<(u64, String)>,
+    total_duration_ms: u64,
+) -> Vec<NewChapterInput> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    raw.sort_by_key(|(start, _)| *start);
+    let len = raw.len();
+    let mut out = Vec::with_capacity(len);
+    for (idx, (start_ms, title)) in raw.iter().enumerate() {
+        let end_ms = if idx + 1 < len {
+            raw[idx + 1].0.max(*start_ms)
+        } else {
+            total_duration_ms.max(*start_ms)
+        };
+        let clean_title = if title.is_empty() {
+            format!("Chapter {:02}", idx)
+        } else {
+            title.clone()
+        };
+        out.push(NewChapterInput {
+            index: idx as u32,
+            title: clean_title,
+            start_ms: *start_ms,
+            end_ms,
+        });
+    }
+    out
+}
+
+#[cfg(target_os = "android")]
+fn emit_scan_progress<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    folder_id: i64,
+    folder_name: &str,
+    folder_kind: FolderKind,
+    phase: &str,
+    scanned: usize,
+    total: usize,
+) {
+    let _ = app.emit(
+        "marcy://scan-progress",
+        ScanProgressEvent {
+            folder_id,
+            folder_name: folder_name.to_string(),
+            folder_kind,
+            phase: phase.to_string(),
+            scanned,
+            total,
+        },
+    );
+}
+
+pub fn scan_desktop_directory(
+    db: &Database,
+    art_cache: &ArtCache,
+    folder_id: i64,
+    root_path: &Path,
+    folder_kind: FolderKind,
+) -> Result<ScanSummary, String> {
+    scan_desktop_directory_inner(
+        db,
+        art_cache,
+        folder_id,
+        "Folder",
+        root_path,
+        folder_kind,
+        |_| {},
+        || {},
+    )
+}
+
+fn scan_desktop_directory_inner<FP, FB>(
+    db: &Database,
+    art_cache: &ArtCache,
+    folder_id: i64,
+    folder_name: &str,
+    root_path: &Path,
+    folder_kind: FolderKind,
+    mut on_progress: FP,
+    mut on_batch_updated: FB,
+) -> Result<ScanSummary, String>
+where
+    FP: FnMut(ScanProgressEvent),
+    FB: FnMut(),
+{
+    if !root_path.exists() {
+        return Err(format!("Folder does not exist: {}", root_path.display()));
+    }
+
+    let started = Instant::now();
+    on_progress(ScanProgressEvent {
+        folder_id,
+        folder_name: folder_name.to_string(),
+        folder_kind,
+        phase: "listing".to_string(),
+        scanned: 0,
+        total: 0,
+    });
+
+    let existing = db.get_folder_file_fingerprints(folder_id)?;
+    let mut active_uris = HashSet::new();
+    let mut summary = ScanSummary {
+        folder_id,
+        ..Default::default()
+    };
+
+    let mut lrc_by_dir_stem: HashMap<(String, String), String> = HashMap::new();
+    let mut audio_entries = Vec::new();
+
+    for entry in WalkDir::new(root_path)
+        .max_depth(8)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+
+        let dir_key = path
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+
+        if ext == "lrc" {
+            lrc_by_dir_stem.insert((dir_key, stem), path.to_string_lossy().to_string());
+        } else if SUPPORTED_EXTS.contains(&ext.as_str()) {
+            audio_entries.push((entry, dir_key, stem));
+        }
+    }
+
+    let total = audio_entries.len();
+    on_progress(ScanProgressEvent {
+        folder_id,
+        folder_name: folder_name.to_string(),
+        folder_kind,
+        phase: "scanning".to_string(),
+        scanned: 0,
+        total,
+    });
+    let mut last_emit = Instant::now();
+
+    for (idx, (entry, dir_key, stem)) in audio_entries.into_iter().enumerate() {
+        let path = entry.path();
+        let uri = path.to_string_lossy().to_string();
+        active_uris.insert(uri.clone());
+
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let expected_media_type = classify_media_type(&file_name, folder_kind);
+
+        let meta = entry.metadata().map_err(|e| e.to_string())?;
+        let size_bytes = meta.len();
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+
+        let processed = idx + 1;
+        if let Some(&(prev_mtime, prev_size, prev_media_type)) = existing.get(&uri) {
+            if prev_mtime == mtime && prev_size == size_bytes && prev_media_type == expected_media_type {
+                summary.skipped_unchanged += 1;
+                if idx == 0 || processed == total || last_emit.elapsed() >= Duration::from_millis(200) {
+                    on_progress(ScanProgressEvent {
+                        folder_id,
+                        folder_name: folder_name.to_string(),
+                        folder_kind,
+                        phase: "scanning".to_string(),
+                        scanned: processed,
+                        total,
+                    });
+                    last_emit = Instant::now();
+                }
+                continue;
+            }
+        }
+
+        let lrc_uri = lrc_by_dir_stem.get(&(dir_key, stem)).cloned();
+
+        let file = File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+        let parsed = parse_audio_stream(BufReader::new(file), &file_name, folder_kind, art_cache);
+
+        summary.chapters_extracted += parsed.chapters.len();
+        summary.scanned_files += 1;
+
+        db.upsert_track_with_chapters(
+            &NewTrackInput {
+                folder_id,
+                uri,
+                file_name,
+                media_type: parsed.media_type,
+                title: parsed.title,
+                artist: parsed.artist,
+                album_artist: parsed.album_artist,
+                album: parsed.album,
+                track_no: parsed.track_no,
+                disc_no: parsed.disc_no,
+                duration_ms: parsed.duration_ms,
+                art_hash: parsed.art_hash,
+                mtime,
+                size_bytes,
+                lrc_uri,
+            },
+            &parsed.chapters,
+        )?;
+
+        if idx == 0 || processed == total || last_emit.elapsed() >= Duration::from_millis(200) {
+            on_progress(ScanProgressEvent {
+                folder_id,
+                folder_name: folder_name.to_string(),
+                folder_kind,
+                phase: "scanning".to_string(),
+                scanned: processed,
+                total,
+            });
+            last_emit = Instant::now();
+        }
+        if summary.scanned_files % 20 == 0 {
+            on_batch_updated();
+        }
+    }
+
+    on_progress(ScanProgressEvent {
+        folder_id,
+        folder_name: folder_name.to_string(),
+        folder_kind,
+        phase: "indexing".to_string(),
+        scanned: total,
+        total,
+    });
+    summary.removed_files = db.delete_missing_folder_tracks(folder_id, &active_uris)?;
+    db.touch_folder_scanned(folder_id)?;
+    db.rebuild_search_index()?;
+    on_batch_updated();
+    on_progress(ScanProgressEvent {
+        folder_id,
+        folder_name: folder_name.to_string(),
+        folder_kind,
+        phase: "done".to_string(),
+        scanned: total,
+        total,
+    });
+    summary.elapsed_ms = started.elapsed().as_millis() as u64;
+    Ok(summary)
+}
+
+pub fn scan_folder<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    db: &Database,
+    art_cache: &ArtCache,
+    folder_id: i64,
+) -> Result<ScanSummary, String> {
+    let folder = db
+        .get_folder(folder_id)?
+        .ok_or_else(|| format!("Folder {folder_id} not found"))?;
+
+    #[cfg(not(target_os = "android"))]
+    {
+        scan_desktop_directory_inner(
+            db,
+            art_cache,
+            folder.id,
+            &folder.name,
+            Path::new(&folder.uri_or_path),
+            folder.kind,
+            |evt| {
+                let _ = app.emit("marcy://scan-progress", evt);
+            },
+            || {
+                let _ = app.emit("marcy://library-updated", ());
+            },
+        )
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        if folder.uri_or_path == "mediastore://audio" {
+            return import_mediastore_music(app, db, art_cache);
+        }
+        scan_android_saf_folder(
+            app,
+            db,
+            art_cache,
+            folder.id,
+            &folder.name,
+            &folder.uri_or_path,
+            folder.kind,
+        )
+    }
+}
+
+#[cfg(target_os = "android")]
+fn scan_android_saf_folder<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    db: &Database,
+    art_cache: &ArtCache,
+    folder_id: i64,
+    folder_name: &str,
+    tree_uri: &str,
+    folder_kind: FolderKind,
+) -> Result<ScanSummary, String> {
+    use std::os::unix::io::FromRawFd;
+    use tauri_plugin_marcy_audio::MarcyAudioExt;
+
+    let started = Instant::now();
+    emit_scan_progress(app, folder_id, folder_name, folder_kind, "listing", 0, 0);
+
+    let entries = app
+        .marcy_audio()
+        .list_folder_entries(tree_uri.to_string())
+        .map_err(|e| e.to_string())?;
+    let total = entries.len();
+    emit_scan_progress(app, folder_id, folder_name, folder_kind, "scanning", 0, total);
+
+    let existing = db.get_folder_file_fingerprints(folder_id)?;
+    let mut active_uris = HashSet::new();
+    let mut summary = ScanSummary {
+        folder_id,
+        ..Default::default()
+    };
+    let mut last_emit = Instant::now();
+
+    for (idx, entry) in entries.into_iter().enumerate() {
+        active_uris.insert(entry.uri.clone());
+        let expected_media_type = classify_media_type(&entry.file_name, folder_kind);
+        let processed = idx + 1;
+
+        if let Some(&(prev_mtime, prev_size, prev_media_type)) = existing.get(&entry.uri) {
+            if prev_mtime == entry.last_modified_ms
+                && prev_size == entry.size_bytes
+                && prev_media_type == expected_media_type
+            {
+                summary.skipped_unchanged += 1;
+                if idx == 0 || processed == total || last_emit.elapsed() >= Duration::from_millis(200) {
+                    emit_scan_progress(
+                        app,
+                        folder_id,
+                        folder_name,
+                        folder_kind,
+                        "scanning",
+                        processed,
+                        total,
+                    );
+                    last_emit = Instant::now();
+                }
+                continue;
+            }
+        }
+
+        let parsed = match app.marcy_audio().open_file_fd(entry.uri.clone()) {
+            Ok(fd) if fd >= 0 => {
+                let file = unsafe { File::from_raw_fd(fd) };
+                parse_audio_stream(BufReader::new(file), &entry.file_name, folder_kind, art_cache)
+            }
+            _ => fallback_meta(&entry.file_name, folder_kind),
+        };
+
+        summary.chapters_extracted += parsed.chapters.len();
+        summary.scanned_files += 1;
+
+        db.upsert_track_with_chapters(
+            &NewTrackInput {
+                folder_id,
+                uri: entry.uri,
+                file_name: entry.file_name,
+                media_type: parsed.media_type,
+                title: parsed.title,
+                artist: parsed.artist,
+                album_artist: parsed.album_artist,
+                album: parsed.album,
+                track_no: parsed.track_no,
+                disc_no: parsed.disc_no,
+                duration_ms: parsed.duration_ms,
+                art_hash: parsed.art_hash,
+                mtime: entry.last_modified_ms,
+                size_bytes: entry.size_bytes,
+                lrc_uri: entry.lrc_uri,
+            },
+            &parsed.chapters,
+        )?;
+
+        if idx == 0 || processed == total || last_emit.elapsed() >= Duration::from_millis(200) {
+            emit_scan_progress(
+                app,
+                folder_id,
+                folder_name,
+                folder_kind,
+                "scanning",
+                processed,
+                total,
+            );
+            last_emit = Instant::now();
+        }
+        if summary.scanned_files % 20 == 0 {
+            let _ = app.emit("marcy://library-updated", ());
+        }
+    }
+
+    emit_scan_progress(app, folder_id, folder_name, folder_kind, "indexing", total, total);
+    summary.removed_files = db.delete_missing_folder_tracks(folder_id, &active_uris)?;
+    db.touch_folder_scanned(folder_id)?;
+    db.rebuild_search_index()?;
+    let _ = app.emit("marcy://library-updated", ());
+    emit_scan_progress(app, folder_id, folder_name, folder_kind, "done", total, total);
+    summary.elapsed_ms = started.elapsed().as_millis() as u64;
+    Ok(summary)
+}
+
+#[cfg(target_os = "android")]
+pub fn import_mediastore_music<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    db: &Database,
+    art_cache: &ArtCache,
+) -> Result<ScanSummary, String> {
+    use std::os::unix::io::FromRawFd;
+    use tauri_plugin_marcy_audio::MarcyAudioExt;
+
+    let started = Instant::now();
+    let folder = db.upsert_folder("mediastore://audio", "Android MediaStore", FolderKind::Music)?;
+    emit_scan_progress(app, folder.id, &folder.name, FolderKind::Music, "listing", 0, 0);
+
+    let entries = app
+        .marcy_audio()
+        .scan_mediastore_audio()
+        .map_err(|e| e.to_string())?;
+    let total = entries.len();
+    emit_scan_progress(app, folder.id, &folder.name, FolderKind::Music, "scanning", 0, total);
+
+    let existing = db.get_folder_file_fingerprints(folder.id)?;
+    let mut active_uris = HashSet::new();
+    let mut summary = ScanSummary {
+        folder_id: folder.id,
+        ..Default::default()
+    };
+    let mut last_emit = Instant::now();
+
+    for (idx, entry) in entries.into_iter().enumerate() {
+        active_uris.insert(entry.uri.clone());
+        let expected_media_type = classify_media_type(&entry.file_name, FolderKind::Music);
+        let processed = idx + 1;
+
+        if let Some(&(prev_mtime, prev_size, prev_media_type)) = existing.get(&entry.uri) {
+            if prev_mtime == entry.last_modified_ms
+                && prev_size == entry.size_bytes
+                && prev_media_type == expected_media_type
+            {
+                summary.skipped_unchanged += 1;
+                if idx == 0 || processed == total || last_emit.elapsed() >= Duration::from_millis(200) {
+                    emit_scan_progress(
+                        app,
+                        folder.id,
+                        &folder.name,
+                        FolderKind::Music,
+                        "scanning",
+                        processed,
+                        total,
+                    );
+                    last_emit = Instant::now();
+                }
+                continue;
+            }
+        }
+
+        let mut parsed = match app.marcy_audio().open_file_fd(entry.uri.clone()) {
+            Ok(fd) if fd >= 0 => {
+                let file = unsafe { File::from_raw_fd(fd) };
+                parse_audio_stream(BufReader::new(file), &entry.file_name, FolderKind::Music, art_cache)
+            }
+            _ => ParsedAudioMeta {
+                media_type: expected_media_type,
+                title: entry.title.clone(),
+                artist: entry.artist.clone(),
+                album_artist: entry.artist.clone(),
+                album: entry.album.clone(),
+                track_no: None,
+                disc_no: None,
+                duration_ms: entry.duration_ms,
+                art_hash: None,
+                chapters: Vec::new(),
+            },
+        };
+
+        if parsed.duration_ms == 0 {
+            parsed.duration_ms = entry.duration_ms;
+        }
+
+        summary.chapters_extracted += parsed.chapters.len();
+        summary.scanned_files += 1;
+
+        db.upsert_track_with_chapters(
+            &NewTrackInput {
+                folder_id: folder.id,
+                uri: entry.uri,
+                file_name: entry.file_name,
+                media_type: parsed.media_type,
+                title: parsed.title,
+                artist: parsed.artist,
+                album_artist: parsed.album_artist,
+                album: parsed.album,
+                track_no: parsed.track_no,
+                disc_no: parsed.disc_no,
+                duration_ms: parsed.duration_ms,
+                art_hash: parsed.art_hash,
+                mtime: entry.last_modified_ms,
+                size_bytes: entry.size_bytes,
+                lrc_uri: None,
+            },
+            &parsed.chapters,
+        )?;
+
+        if idx == 0 || processed == total || last_emit.elapsed() >= Duration::from_millis(200) {
+            emit_scan_progress(
+                app,
+                folder.id,
+                &folder.name,
+                FolderKind::Music,
+                "scanning",
+                processed,
+                total,
+            );
+            last_emit = Instant::now();
+        }
+        if summary.scanned_files % 20 == 0 {
+            let _ = app.emit("marcy://library-updated", ());
+        }
+    }
+
+    emit_scan_progress(app, folder.id, &folder.name, FolderKind::Music, "indexing", total, total);
+    summary.removed_files = db.delete_missing_folder_tracks(folder.id, &active_uris)?;
+    db.touch_folder_scanned(folder.id)?;
+    db.rebuild_search_index()?;
+    let _ = app.emit("marcy://library-updated", ());
+    emit_scan_progress(app, folder.id, &folder.name, FolderKind::Music, "done", total, total);
+    summary.elapsed_ms = started.elapsed().as_millis() as u64;
+    Ok(summary)
+}
+
+#[cfg(target_os = "android")]
+fn fallback_meta(file_name: &str, folder_kind: FolderKind) -> ParsedAudioMeta {
+    let title = clean_fallback_title(file_name);
+    ParsedAudioMeta {
+        media_type: classify_media_type(file_name, folder_kind),
+        title,
+        artist: "Unknown Artist".to_string(),
+        album_artist: "Unknown Artist".to_string(),
+        album: "Unknown Album".to_string(),
+        track_no: None,
+        disc_no: None,
+        duration_ms: 0,
+        art_hash: None,
+        chapters: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::tempdir;
+
+    fn write_minimal_wav(path: &Path, duration_samples: u32) {
+        let mut f = File::create(path).unwrap();
+        let data_size = duration_samples * 2;
+        let riff_size = 36 + data_size;
+        f.write_all(b"RIFF").unwrap();
+        f.write_all(&riff_size.to_le_bytes()).unwrap();
+        f.write_all(b"WAVE").unwrap();
+        f.write_all(b"fmt ").unwrap();
+        f.write_all(&16u32.to_le_bytes()).unwrap();
+        f.write_all(&1u16.to_le_bytes()).unwrap(); // PCM
+        f.write_all(&1u16.to_le_bytes()).unwrap(); // mono
+        f.write_all(&44100u32.to_le_bytes()).unwrap();
+        f.write_all(&88200u32.to_le_bytes()).unwrap();
+        f.write_all(&2u16.to_le_bytes()).unwrap();
+        f.write_all(&16u16.to_le_bytes()).unwrap();
+        f.write_all(b"data").unwrap();
+        f.write_all(&data_size.to_le_bytes()).unwrap();
+        let zeros = vec![0u8; data_size as usize];
+        f.write_all(&zeros).unwrap();
+    }
+
+    #[test]
+    fn incremental_scan_skips_unchanged_and_removes_deleted() {
+        let dir = tempdir().unwrap();
+        let music_dir = dir.path().join("music");
+        let art_dir = dir.path().join("art");
+        std::fs::create_dir_all(&music_dir).unwrap();
+
+        let song1 = music_dir.join("vampire_queen.wav");
+        let song2 = music_dir.join("nightosphere.wav");
+        let lrc1 = music_dir.join("vampire_queen.lrc");
+        write_minimal_wav(&song1, 44100);
+        write_minimal_wav(&song2, 44100);
+        std::fs::write(&lrc1, "[00:00.00]Everything stays\n").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let art_cache = ArtCache::new(art_dir).unwrap();
+        let folder = db
+            .upsert_folder(&music_dir.to_string_lossy(), "Music", FolderKind::Music)
+            .unwrap();
+
+        let first = scan_desktop_directory(&db, &art_cache, folder.id, &music_dir, FolderKind::Music)
+            .unwrap();
+        assert_eq!(first.scanned_files, 2);
+        assert_eq!(first.skipped_unchanged, 0);
+        assert_eq!(first.removed_files, 0);
+
+        let tracks = db.list_tracks(Some(MediaType::Music)).unwrap();
+        assert_eq!(tracks.len(), 2);
+        let vq = tracks.iter().find(|t| t.file_name == "vampire_queen.wav").unwrap();
+        assert!(vq.lrc_uri.is_some());
+
+        // Rescan with no edits -> skips both
+        let second =
+            scan_desktop_directory(&db, &art_cache, folder.id, &music_dir, FolderKind::Music)
+                .unwrap();
+        assert_eq!(second.scanned_files, 0);
+        assert_eq!(second.skipped_unchanged, 2);
+
+        // Delete song2 -> removes missing row
+        std::fs::remove_file(&song2).unwrap();
+        let third =
+            scan_desktop_directory(&db, &art_cache, folder.id, &music_dir, FolderKind::Music)
+                .unwrap();
+        assert_eq!(third.removed_files, 1);
+        assert_eq!(db.list_tracks(Some(MediaType::Music)).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn chapter_end_timestamps_and_sorting() {
+        let chapters = build_chapter_records(
+            vec![
+                (120_000, "Chapter Two".to_string()),
+                (0, "Prologue".to_string()),
+                (300_000, "".to_string()),
+            ],
+            600_000,
+        );
+        assert_eq!(chapters.len(), 3);
+        assert_eq!(chapters[0].title, "Prologue");
+        assert_eq!(chapters[0].start_ms, 0);
+        assert_eq!(chapters[0].end_ms, 120_000);
+        assert_eq!(chapters[1].title, "Chapter Two");
+        assert_eq!(chapters[1].end_ms, 300_000);
+        assert_eq!(chapters[2].title, "Chapter 02");
+        assert_eq!(chapters[2].end_ms, 600_000);
+    }
+
+    #[test]
+    fn scans_m4b_mp4_audiobook_with_clean_title() {
+        let dir = tempdir().unwrap();
+        let book_dir = dir.path().join("books");
+        let art_dir = dir.path().join("art");
+        std::fs::create_dir_all(&book_dir).unwrap();
+
+        let book_path = book_dir.join("Dune.m4b.mp4");
+        std::fs::write(&book_path, b"not-a-valid-mp4-container").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let art_cache = ArtCache::new(art_dir).unwrap();
+        let folder = db
+            .upsert_folder(&book_dir.to_string_lossy(), "Audiobooks", FolderKind::Audiobook)
+            .unwrap();
+
+        let summary =
+            scan_desktop_directory(&db, &art_cache, folder.id, &book_dir, FolderKind::Audiobook)
+                .unwrap();
+        assert_eq!(summary.scanned_files, 1);
+
+        let books = db.list_tracks(Some(MediaType::Audiobook)).unwrap();
+        assert_eq!(books.len(), 1);
+        assert_eq!(books[0].title, "Dune");
+        assert_eq!(books[0].media_type, MediaType::Audiobook);
+    }
+
+    #[test]
+    fn reclassifies_unchanged_tracks_when_folder_kind_changes() {
+        let dir = tempdir().unwrap();
+        let folder_dir = dir.path().join("Chill");
+        let art_dir = dir.path().join("art");
+        std::fs::create_dir_all(&folder_dir).unwrap();
+
+        let song_path = folder_dir.join("Marcy Song.wav");
+        let m4b_path = folder_dir.join("Bonus Book.m4b.mp4");
+        write_minimal_wav(&song_path, 44100);
+        std::fs::write(&m4b_path, b"not-a-valid-mp4-container").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let art_cache = ArtCache::new(art_dir).unwrap();
+
+        // Initially added under Audiobook -> both indexed as audiobook
+        let folder = db
+            .upsert_folder(&folder_dir.to_string_lossy(), "Chill", FolderKind::Audiobook)
+            .unwrap();
+        scan_desktop_directory(&db, &art_cache, folder.id, &folder_dir, FolderKind::Audiobook)
+            .unwrap();
+        assert_eq!(db.list_tracks(Some(MediaType::Audiobook)).unwrap().len(), 2);
+        assert!(db.list_tracks(Some(MediaType::Music)).unwrap().is_empty());
+
+        // Switching folder kind to Music immediately reclassifies songs & keeps .m4b.mp4 as Audiobook
+        let updated_folder = db.set_folder_kind(folder.id, FolderKind::Music).unwrap();
+        assert_eq!(updated_folder.kind, FolderKind::Music);
+        let music = db.list_tracks(Some(MediaType::Music)).unwrap();
+        let books = db.list_tracks(Some(MediaType::Audiobook)).unwrap();
+        assert_eq!(music.len(), 1);
+        assert_eq!(music[0].file_name, "Marcy Song.wav");
+        assert_eq!(books.len(), 1);
+        assert_eq!(books[0].file_name, "Bonus Book.m4b.mp4");
+
+        // FTS5 index reflects updated classification too
+        let search = db.search_grouped("Marcy").unwrap();
+        assert_eq!(search.songs.len(), 1);
+        assert!(search.audiobooks.is_empty());
+
+        // Re-adding via upsert_folder back to Audiobook + rescan with unchanged mtime/size updates back
+        let reverted = db
+            .upsert_folder(&folder_dir.to_string_lossy(), "Chill", FolderKind::Audiobook)
+            .unwrap();
+        assert_eq!(reverted.kind, FolderKind::Audiobook);
+        let fp = db.get_folder_file_fingerprints(folder.id).unwrap();
+        assert_eq!(fp.len(), 2);
+        assert!(fp.values().all(|(_, _, mt)| *mt == MediaType::Audiobook));
+
+        // Fingerprints also force rescan instead of skipping if expected media_type disagrees
+        scan_desktop_directory(&db, &art_cache, folder.id, &folder_dir, FolderKind::Music)
+            .unwrap();
+        assert_eq!(db.list_tracks(Some(MediaType::Music)).unwrap().len(), 1);
+    }
+}

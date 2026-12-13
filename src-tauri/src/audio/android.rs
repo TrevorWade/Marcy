@@ -20,13 +20,28 @@ impl<R: Runtime> AndroidAudioEngine<R> {
 
     pub fn bind_events(&self) -> Result<(), String> {
         let app_handle = self.app.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<AudioEvent>();
+
+        // Native Kotlin plugin triggers callbacks synchronously on Android's Main/UI thread.
+        // Dispatching onto a dedicated FIFO worker thread prevents self-deadlock when
+        // PlayerController calls back into run_mobile_plugin (e.g. during crossfade transitions,
+        // track completion, or Bluetooth remote commands).
+        std::thread::Builder::new()
+            .name("marcy-android-events".to_string())
+            .spawn(move || {
+                while let Ok(mapped) = rx.recv() {
+                    if let Some(controller) = app_handle.try_state::<Arc<PlayerController<R>>>() {
+                        controller.handle_backend_event(mapped);
+                    }
+                }
+            })
+            .map_err(|e| format!("Failed to spawn Android audio event thread: {e}"))?;
+
         self.app
             .marcy_audio()
             .register_event_listener(move |evt: NativeAudioEvent| {
                 if let Some(mapped) = map_native_event(evt) {
-                    if let Some(controller) = app_handle.try_state::<Arc<PlayerController<R>>>() {
-                        controller.handle_backend_event(mapped);
-                    }
+                    let _ = tx.send(mapped);
                 }
             })
             .map_err(|e| e.to_string())
@@ -158,6 +173,20 @@ pub fn scan_mediastore_audio<R: Runtime>(app: &AppHandle<R>) -> Result<Vec<Audio
     Ok(files.into_iter().map(map_file_entry).collect())
 }
 
+pub fn check_battery_optimization<R: Runtime>(app: &AppHandle<R>) -> Result<bool, String> {
+    let res = app
+        .marcy_audio()
+        .check_battery_optimization()
+        .map_err(|e| e.to_string())?;
+    Ok(res.ignoring)
+}
+
+pub fn open_battery_optimization_settings<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    app.marcy_audio()
+        .open_battery_optimization_settings()
+        .map_err(|e| e.to_string())
+}
+
 fn map_file_entry(f: AudioFileEntry) -> AudioTrackItem {
     AudioTrackItem {
         uri: f.uri,
@@ -210,6 +239,11 @@ fn map_native_event(evt: NativeAudioEvent) -> Option<AudioEvent> {
             duration_ms: evt.duration_ms.unwrap_or(0),
         }),
         "completed" => Some(AudioEvent::TrackCompleted),
+        "transitioned" => Some(AudioEvent::TrackTransitioned {
+            uri: evt.uri.unwrap_or_default(),
+            position_ms: evt.position_ms.unwrap_or(0),
+            duration_ms: evt.duration_ms.unwrap_or(0),
+        }),
         "remote" => {
             let command = match evt.command.as_deref() {
                 Some("play") => RemoteCommand::Play,

@@ -32,6 +32,15 @@ pub struct AudioTrackItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct EqPreset {
+    pub name: String,
+    pub preamp_db: f32,
+    pub bands_db: [f32; 10],
+    pub is_builtin: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EqConfig {
     pub enabled: bool,
     pub preamp_db: f32,
@@ -63,6 +72,38 @@ impl Default for PlaybackStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RepeatMode {
+    Off,
+    All,
+    One,
+}
+
+impl Default for RepeatMode {
+    fn default() -> Self {
+        Self::Off
+    }
+}
+
+impl RepeatMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::All => "all",
+            Self::One => "one",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() {
+            "all" => Self::All,
+            "one" => Self::One,
+            _ => Self::Off,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackSnapshot {
@@ -75,7 +116,11 @@ pub struct PlaybackSnapshot {
     pub volume: f32,
     pub speed: f32,
     pub crossfade_ms: u32,
+    pub requested_crossfade_ms: u32,
+    pub shuffle_enabled: bool,
+    pub repeat_mode: RepeatMode,
     pub eq: EqConfig,
+    pub active_eq_preset: Option<String>,
 }
 
 impl Default for PlaybackSnapshot {
@@ -90,7 +135,11 @@ impl Default for PlaybackSnapshot {
             volume: 1.0,
             speed: 1.0,
             crossfade_ms: 0,
+            requested_crossfade_ms: 0,
+            shuffle_enabled: false,
+            repeat_mode: RepeatMode::Off,
             eq: EqConfig::default(),
+            active_eq_preset: Some("Flat".to_string()),
         }
     }
 }
@@ -119,6 +168,11 @@ pub enum AudioEvent {
         duration_ms: u64,
     },
     TrackCompleted,
+    TrackTransitioned {
+        uri: String,
+        position_ms: u64,
+        duration_ms: u64,
+    },
     RemoteCommand {
         command: RemoteCommand,
     },

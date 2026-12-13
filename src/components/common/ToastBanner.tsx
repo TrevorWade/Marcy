@@ -1,0 +1,93 @@
+import { useEffect } from "react";
+import { AlertCircle, CheckCircle2, Loader2, X } from "lucide-react";
+import { useMarcyStore } from "../../store/useMarcyStore";
+
+export function ToastBanner() {
+  const scanProgress = useMarcyStore((s) => s.scanProgress);
+  const notice = useMarcyStore((s) => s.notice);
+  const error = useMarcyStore((s) => s.error);
+  const clearBanner = useMarcyStore((s) => s.clearBanner);
+
+  useEffect(() => {
+    if (!notice || error || scanProgress) return;
+    const t = window.setTimeout(() => {
+      clearBanner();
+    }, 4500);
+    return () => window.clearTimeout(t);
+  }, [notice, error, scanProgress, clearBanner]);
+
+  if (!scanProgress && !notice && !error) return null;
+
+  const pct =
+    scanProgress && scanProgress.total > 0
+      ? Math.min(
+          100,
+          Math.round((scanProgress.scanned / scanProgress.total) * 100)
+        )
+      : 0;
+
+  return (
+    <div className="pointer-events-none fixed inset-x-3 bottom-[152px] z-40 flex flex-col gap-2 md:inset-x-auto md:right-6 md:bottom-[104px] md:w-[380px]">
+      {scanProgress && (
+        <div className="pointer-events-auto rounded-xl border border-[#2A1619] bg-[#161012]/95 px-3.5 py-2.5 shadow-2xl backdrop-blur-md">
+          <div className="flex items-center justify-between gap-2 text-xs font-medium text-white">
+            <span className="flex items-center gap-2 truncate">
+              <Loader2 size={14} className="shrink-0 animate-spin text-[#EF4444]" />
+              <span className="truncate">
+                Scanning {scanProgress.folderName} ({scanProgress.phase})
+              </span>
+            </span>
+            <span className="shrink-0 tabular-nums text-[#F87171]">
+              {scanProgress.total > 0
+                ? `${scanProgress.scanned}/${scanProgress.total}`
+                : "..."}
+            </span>
+          </div>
+          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+            <div
+              className="h-full rounded-full bg-gradient-to-r from-[#991B1B] to-[#EF4444] transition-all duration-150"
+              style={{ width: `${scanProgress.total > 0 ? pct : 30}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {error && (
+        <div className="pointer-events-auto flex items-start justify-between gap-2 rounded-xl border border-[#EF4444]/60 bg-[#1F0C0E]/95 px-3.5 py-2.5 text-xs text-white shadow-2xl backdrop-blur-md">
+          <div className="flex items-start gap-2">
+            <AlertCircle
+              size={16}
+              className="mt-0.5 shrink-0 text-[#F87171]"
+            />
+            <span className="leading-snug">{error}</span>
+          </div>
+          <button
+            type="button"
+            onClick={clearBanner}
+            className="shrink-0 rounded-lg p-1 text-[#A1A1AA] hover:bg-white/10 hover:text-white"
+            aria-label="Dismiss error"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
+      {!error && notice && !scanProgress && (
+        <div className="pointer-events-auto flex items-center justify-between gap-2 rounded-xl border border-[#2A1619] bg-[#161012]/95 px-3.5 py-2.5 text-xs text-white shadow-2xl backdrop-blur-md">
+          <div className="flex items-center gap-2 truncate">
+            <CheckCircle2 size={15} className="shrink-0 text-[#F87171]" />
+            <span className="truncate">{notice}</span>
+          </div>
+          <button
+            type="button"
+            onClick={clearBanner}
+            className="shrink-0 rounded-lg p-1 text-[#A1A1AA] hover:bg-white/10 hover:text-white"
+            aria-label="Dismiss notice"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}

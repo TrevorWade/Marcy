@@ -1,0 +1,1615 @@
+pub mod models;
+pub mod schema;
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use rusqlite::{params, Connection, OptionalExtension, Row};
+
+use crate::audio::dsp::builtin_eq_presets;
+use crate::audio::{AudioTrackItem, EqConfig, EqPreset, MediaType};
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedAudioSettings {
+    pub eq: EqConfig,
+    pub active_eq_preset: Option<String>,
+    pub crossfade_ms: u32,
+    pub music_speed: f32,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CachedLyricsRecord {
+    pub track_uri: String,
+    pub source: String,
+    pub synced_lrc: Option<String>,
+    pub plain_lyrics: Option<String>,
+    pub instrumental: bool,
+    pub offset_ms: i64,
+    pub fetched_at: i64,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedQueueState {
+    pub current_track: Option<AudioTrackItem>,
+    pub current_position_ms: u64,
+    pub shuffle_enabled: bool,
+    pub repeat_mode: String,
+    pub context_label: String,
+    pub history: Vec<AudioTrackItem>,
+    pub user_queue: Vec<AudioTrackItem>,
+    pub context_queue: Vec<AudioTrackItem>,
+    pub original_order: Vec<AudioTrackItem>,
+}
+
+pub use models::{
+    classify_media_type, AlbumSummary, ArtistSummary, AudiobookProgress, BookmarkRecord,
+    ChapterRecord, FolderKind, FolderRecord, GroupedSearchResults, NewChapterInput, NewTrackInput,
+    RecentAudiobook, ScanProgressEvent, ScanSummary, TopSearchResult, TrackRecord,
+};
+
+pub struct Database {
+    conn: Mutex<Connection>,
+}
+
+fn unix_now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn media_type_str(mt: MediaType) -> &'static str {
+    match mt {
+        MediaType::Audiobook => "audiobook",
+        MediaType::Music => "music",
+    }
+}
+
+fn parse_media_type(s: &str) -> MediaType {
+    if s.eq_ignore_ascii_case("audiobook") {
+        MediaType::Audiobook
+    } else {
+        MediaType::Music
+    }
+}
+
+fn row_to_track(row: &Row<'_>) -> rusqlite::Result<TrackRecord> {
+    let mt_raw: String = row.get("media_type")?;
+    Ok(TrackRecord {
+        id: row.get("id")?,
+        folder_id: row.get("folder_id")?,
+        uri: row.get("uri")?,
+        file_name: row.get("file_name")?,
+        media_type: parse_media_type(&mt_raw),
+        title: row.get("title")?,
+        artist: row.get("artist")?,
+        album_artist: row.get("album_artist")?,
+        album: row.get("album")?,
+        track_no: row.get::<_, Option<i64>>("track_no")?.map(|v| v as u32),
+        disc_no: row.get::<_, Option<i64>>("disc_no")?.map(|v| v as u32),
+        duration_ms: row.get::<_, i64>("duration_ms")?.max(0) as u64,
+        art_hash: row.get("art_hash")?,
+        mtime: row.get("mtime")?,
+        size_bytes: row.get::<_, i64>("size_bytes")?.max(0) as u64,
+        lrc_uri: row.get("lrc_uri")?,
+        chapter_count: row.get::<_, Option<i64>>("chapter_count")?.unwrap_or(0).max(0) as u32,
+    })
+}
+
+const TRACK_SELECT_SQL: &str = "
+    SELECT t.id, t.folder_id, t.uri, t.file_name, t.media_type, t.title, t.artist,
+           t.album_artist, t.album, t.track_no, t.disc_no, t.duration_ms, t.art_hash,
+           t.mtime, t.size_bytes, t.lrc_uri,
+           (SELECT COUNT(*) FROM chapters c WHERE c.track_id = t.id) AS chapter_count
+    FROM tracks t
+";
+
+impl Database {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create DB directory: {e}"))?;
+        }
+        let conn = Connection::open(path).map_err(|e| format!("Failed to open SQLite: {e}"))?;
+        schema::initialize_schema(&conn)
+            .map_err(|e| format!("Failed to initialize SQLite schema: {e}"))?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn open_in_memory() -> Result<Self, String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        schema::initialize_schema(&conn).map_err(|e| e.to_string())?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn upsert_folder(
+        &self,
+        uri_or_path: &str,
+        name: &str,
+        kind: FolderKind,
+    ) -> Result<FolderRecord, String> {
+        let folder = {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO folders (uri_or_path, name, kind)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(uri_or_path) DO UPDATE SET name = excluded.name, kind = excluded.kind",
+                params![uri_or_path, name, kind.as_str()],
+            )
+            .map_err(|e| e.to_string())?;
+
+            conn.query_row(
+                "SELECT id, uri_or_path, name, kind, last_scanned_at, custom_art_hash FROM folders WHERE uri_or_path = ?1",
+                params![uri_or_path],
+                |row| {
+                    let kind_raw: String = row.get(3)?;
+                    Ok(FolderRecord {
+                        id: row.get(0)?,
+                        uri_or_path: row.get(1)?,
+                        name: row.get(2)?,
+                        kind: FolderKind::from_str(&kind_raw),
+                        last_scanned_at: row.get(4)?,
+                        custom_art_hash: row.get(5)?,
+                    })
+                },
+            )
+            .map_err(|e| e.to_string())?
+        };
+
+        self.reclassify_folder_tracks(folder.id, kind)?;
+        Ok(folder)
+    }
+
+    pub fn reclassify_folder_tracks(
+        &self,
+        folder_id: i64,
+        folder_kind: FolderKind,
+    ) -> Result<usize, String> {
+        let updates: Vec<(i64, &'static str)> = {
+            let mut conn = self.conn.lock().unwrap();
+            let rows: Vec<(i64, String, String)> = {
+                let mut stmt = conn
+                    .prepare("SELECT id, file_name, media_type FROM tracks WHERE folder_id = ?1")
+                    .map_err(|e| e.to_string())?;
+                let mapped = stmt
+                    .query_map(params![folder_id], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })
+                    .map_err(|e| e.to_string())?;
+                mapped.collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?
+            };
+
+            let pending: Vec<(i64, &'static str)> = rows
+                .into_iter()
+                .filter_map(|(id, file_name, mt_raw)| {
+                    let expected = classify_media_type(&file_name, folder_kind);
+                    (parse_media_type(&mt_raw) != expected)
+                        .then_some((id, media_type_str(expected)))
+                })
+                .collect();
+
+            if !pending.is_empty() {
+                let tx = conn.transaction().map_err(|e| e.to_string())?;
+                {
+                    let mut upd = tx
+                        .prepare("UPDATE tracks SET media_type = ?1 WHERE id = ?2")
+                        .map_err(|e| e.to_string())?;
+                    for &(id, mt_str) in &pending {
+                        upd.execute(params![mt_str, id]).map_err(|e| e.to_string())?;
+                    }
+                }
+                tx.commit().map_err(|e| e.to_string())?;
+            }
+
+            pending
+        };
+
+        let updated = updates.len();
+        if updated > 0 {
+            self.rebuild_search_index()?;
+        }
+        Ok(updated)
+    }
+
+    pub fn set_folder_kind(
+        &self,
+        folder_id: i64,
+        kind: FolderKind,
+    ) -> Result<FolderRecord, String> {
+        let changed = {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE folders SET kind = ?1 WHERE id = ?2",
+                params![kind.as_str(), folder_id],
+            )
+            .map_err(|e| e.to_string())?
+        };
+        if changed == 0 {
+            return Err(format!("Folder {folder_id} not found"));
+        }
+        self.reclassify_folder_tracks(folder_id, kind)?;
+        self.get_folder(folder_id)?
+            .ok_or_else(|| format!("Folder {folder_id} not found"))
+    }
+
+    pub fn list_folders(&self) -> Result<Vec<FolderRecord>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id, uri_or_path, name, kind, last_scanned_at, custom_art_hash FROM folders ORDER BY kind, name COLLATE NOCASE")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                let kind_raw: String = row.get(3)?;
+                Ok(FolderRecord {
+                    id: row.get(0)?,
+                    uri_or_path: row.get(1)?,
+                    name: row.get(2)?,
+                    kind: FolderKind::from_str(&kind_raw),
+                    last_scanned_at: row.get(4)?,
+                    custom_art_hash: row.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn get_folder(&self, folder_id: i64) -> Result<Option<FolderRecord>, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, uri_or_path, name, kind, last_scanned_at, custom_art_hash FROM folders WHERE id = ?1",
+            params![folder_id],
+            |row| {
+                let kind_raw: String = row.get(3)?;
+                Ok(FolderRecord {
+                    id: row.get(0)?,
+                    uri_or_path: row.get(1)?,
+                    name: row.get(2)?,
+                    kind: FolderKind::from_str(&kind_raw),
+                    last_scanned_at: row.get(4)?,
+                    custom_art_hash: row.get(5)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn set_folder_custom_art(
+        &self,
+        folder_id: i64,
+        art_hash: Option<&str>,
+    ) -> Result<FolderRecord, String> {
+        let changed = {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE folders SET custom_art_hash = ?1 WHERE id = ?2",
+                params![art_hash, folder_id],
+            )
+            .map_err(|e| e.to_string())?
+        };
+        if changed == 0 {
+            return Err(format!("Folder {folder_id} not found"));
+        }
+        self.get_folder(folder_id)?
+            .ok_or_else(|| format!("Folder {folder_id} not found"))
+    }
+
+    pub fn remove_folder(&self, folder_id: i64) -> Result<(), String> {
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute("DELETE FROM folders WHERE id = ?1", params![folder_id])
+                .map_err(|e| e.to_string())?;
+        }
+        self.rebuild_search_index()
+    }
+
+    pub fn touch_folder_scanned(&self, folder_id: i64) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE folders SET last_scanned_at = ?1 WHERE id = ?2",
+            params![unix_now_secs(), folder_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn get_folder_file_fingerprints(
+        &self,
+        folder_id: i64,
+    ) -> Result<HashMap<String, (i64, u64, MediaType)>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT uri, mtime, size_bytes, media_type FROM tracks WHERE folder_id = ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![folder_id], |row| {
+                let mt_raw: String = row.get(3)?;
+                Ok((
+                    row.get::<_, String>(0)?,
+                    (
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?.max(0) as u64,
+                        parse_media_type(&mt_raw),
+                    ),
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut map = HashMap::new();
+        for item in rows {
+            let (uri, fp) = item.map_err(|e| e.to_string())?;
+            map.insert(uri, fp);
+        }
+        Ok(map)
+    }
+
+    pub fn upsert_track_with_chapters(
+        &self,
+        input: &NewTrackInput,
+        chapters: &[NewChapterInput],
+    ) -> Result<i64, String> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+        tx.execute(
+            "INSERT INTO tracks (
+                folder_id, uri, file_name, media_type, title, artist, album_artist,
+                album, track_no, disc_no, duration_ms, art_hash, mtime, size_bytes, lrc_uri
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            ON CONFLICT(uri) DO UPDATE SET
+                folder_id = excluded.folder_id,
+                file_name = excluded.file_name,
+                media_type = excluded.media_type,
+                title = excluded.title,
+                artist = excluded.artist,
+                album_artist = excluded.album_artist,
+                album = excluded.album,
+                track_no = excluded.track_no,
+                disc_no = excluded.disc_no,
+                duration_ms = excluded.duration_ms,
+                art_hash = excluded.art_hash,
+                mtime = excluded.mtime,
+                size_bytes = excluded.size_bytes,
+                lrc_uri = excluded.lrc_uri",
+            params![
+                input.folder_id,
+                input.uri,
+                input.file_name,
+                media_type_str(input.media_type),
+                input.title,
+                input.artist,
+                input.album_artist,
+                input.album,
+                input.track_no.map(|v| v as i64),
+                input.disc_no.map(|v| v as i64),
+                input.duration_ms as i64,
+                input.art_hash,
+                input.mtime,
+                input.size_bytes as i64,
+                input.lrc_uri,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        let track_id: i64 = tx
+            .query_row(
+                "SELECT id FROM tracks WHERE uri = ?1",
+                params![input.uri],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+
+        tx.execute("DELETE FROM chapters WHERE track_id = ?1", params![track_id])
+            .map_err(|e| e.to_string())?;
+
+        if !chapters.is_empty() {
+            let mut ch_stmt = tx
+                .prepare(
+                    "INSERT INTO chapters (track_id, chapter_index, title, start_ms, end_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )
+                .map_err(|e| e.to_string())?;
+            for ch in chapters {
+                ch_stmt
+                    .execute(params![
+                        track_id,
+                        ch.index as i64,
+                        ch.title,
+                        ch.start_ms as i64,
+                        ch.end_ms as i64
+                    ])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(track_id)
+    }
+
+    pub fn delete_missing_folder_tracks(
+        &self,
+        folder_id: i64,
+        active_uris: &HashSet<String>,
+    ) -> Result<usize, String> {
+        let mut conn = self.conn.lock().unwrap();
+        let existing: Vec<(i64, String)> = {
+            let mut stmt = conn
+                .prepare("SELECT id, uri FROM tracks WHERE folder_id = ?1")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![folder_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+
+        let to_delete: Vec<i64> = existing
+            .into_iter()
+            .filter_map(|(id, uri)| (!active_uris.contains(&uri)).then_some(id))
+            .collect();
+
+        if to_delete.is_empty() {
+            return Ok(0);
+        }
+
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut del_stmt = tx
+            .prepare("DELETE FROM tracks WHERE id = ?1")
+            .map_err(|e| e.to_string())?;
+        for id in &to_delete {
+            del_stmt.execute(params![id]).map_err(|e| e.to_string())?;
+        }
+        drop(del_stmt);
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(to_delete.len())
+    }
+
+    pub fn list_tracks(&self, media_type: Option<MediaType>) -> Result<Vec<TrackRecord>, String> {
+        let conn = self.conn.lock().unwrap();
+        let sql = match media_type {
+            Some(_) => format!(
+                "{TRACK_SELECT_SQL} WHERE t.media_type = ?1 ORDER BY t.album COLLATE NOCASE, COALESCE(t.disc_no, 1), COALESCE(t.track_no, 9999), t.title COLLATE NOCASE"
+            ),
+            None => format!(
+                "{TRACK_SELECT_SQL} ORDER BY t.media_type, t.album COLLATE NOCASE, COALESCE(t.disc_no, 1), COALESCE(t.track_no, 9999), t.title COLLATE NOCASE"
+            ),
+        };
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = if let Some(mt) = media_type {
+            stmt.query_map(params![media_type_str(mt)], row_to_track)
+        } else {
+            stmt.query_map([], row_to_track)
+        }
+        .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn get_track(&self, track_id: i64) -> Result<Option<TrackRecord>, String> {
+        let conn = self.conn.lock().unwrap();
+        let sql = format!("{TRACK_SELECT_SQL} WHERE t.id = ?1");
+        conn.query_row(&sql, params![track_id], row_to_track)
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn get_track_by_uri(&self, uri: &str) -> Result<Option<TrackRecord>, String> {
+        let conn = self.conn.lock().unwrap();
+        let sql = format!("{TRACK_SELECT_SQL} WHERE t.uri = ?1");
+        conn.query_row(&sql, params![uri], row_to_track)
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn get_chapters(&self, track_id: i64) -> Result<Vec<ChapterRecord>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, track_id, chapter_index, title, start_ms, end_ms
+                 FROM chapters WHERE track_id = ?1 ORDER BY chapter_index ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![track_id], |row| {
+                Ok(ChapterRecord {
+                    id: row.get(0)?,
+                    track_id: row.get(1)?,
+                    index: row.get::<_, i64>(2)?.max(0) as u32,
+                    title: row.get(3)?,
+                    start_ms: row.get::<_, i64>(4)?.max(0) as u64,
+                    end_ms: row.get::<_, i64>(5)?.max(0) as u64,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn list_artists(&self) -> Result<Vec<ArtistSummary>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT artist, COUNT(*) AS track_count, COUNT(DISTINCT album) AS album_count, MAX(art_hash) AS art_hash
+                 FROM tracks
+                 WHERE media_type = 'music'
+                 GROUP BY artist
+                 ORDER BY artist COLLATE NOCASE ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(ArtistSummary {
+                    name: row.get(0)?,
+                    track_count: row.get::<_, i64>(1)?.max(0) as u32,
+                    album_count: row.get::<_, i64>(2)?.max(0) as u32,
+                    art_hash: row.get(3)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn list_albums(&self) -> Result<Vec<AlbumSummary>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT album, album_artist, COUNT(*) AS track_count, COALESCE(SUM(duration_ms), 0) AS total_ms, MAX(art_hash) AS art_hash
+                 FROM tracks
+                 WHERE media_type = 'music'
+                 GROUP BY album, album_artist
+                 ORDER BY album COLLATE NOCASE ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(AlbumSummary {
+                    album: row.get(0)?,
+                    album_artist: row.get(1)?,
+                    track_count: row.get::<_, i64>(2)?.max(0) as u32,
+                    total_duration_ms: row.get::<_, i64>(3)?.max(0) as u64,
+                    art_hash: row.get(4)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn mark_track_played(&self, track_id: i64) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE tracks SET last_played_at = ?1 WHERE id = ?2",
+            params![unix_now_secs(), track_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_recently_played(&self, limit: usize) -> Result<Vec<TrackRecord>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT t.id, t.folder_id, t.uri, t.file_name, t.media_type, t.title, t.artist,
+                        t.album_artist, t.album, t.track_no, t.disc_no, t.duration_ms, t.art_hash,
+                        t.mtime, t.size_bytes, t.lrc_uri,
+                        (SELECT COUNT(*) FROM chapters c WHERE c.track_id = t.id) AS chapter_count
+                 FROM tracks t
+                 WHERE t.media_type = 'music' AND t.last_played_at IS NOT NULL
+                 ORDER BY t.last_played_at DESC, t.id DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![limit as i64], row_to_track)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn save_audiobook_progress(
+        &self,
+        track_id: i64,
+        position_ms: u64,
+        chapter_index: u32,
+        playback_speed: f32,
+    ) -> Result<AudiobookProgress, String> {
+        let now = unix_now_secs();
+        let clamped_speed = playback_speed.clamp(0.5, 3.0);
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO audiobook_progress (track_id, position_ms, chapter_index, playback_speed, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(track_id) DO UPDATE SET
+                position_ms = excluded.position_ms,
+                chapter_index = excluded.chapter_index,
+                playback_speed = excluded.playback_speed,
+                updated_at = excluded.updated_at",
+            params![
+                track_id,
+                position_ms as i64,
+                chapter_index as i64,
+                clamped_speed as f64,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        Ok(AudiobookProgress {
+            track_id,
+            position_ms,
+            chapter_index,
+            playback_speed: clamped_speed,
+            updated_at: now,
+        })
+    }
+
+    pub fn get_audiobook_progress(
+        &self,
+        track_id: i64,
+    ) -> Result<Option<AudiobookProgress>, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT track_id, position_ms, chapter_index, playback_speed, updated_at
+             FROM audiobook_progress WHERE track_id = ?1",
+            params![track_id],
+            |row| {
+                Ok(AudiobookProgress {
+                    track_id: row.get(0)?,
+                    position_ms: row.get::<_, i64>(1)?.max(0) as u64,
+                    chapter_index: row.get::<_, i64>(2)?.max(0) as u32,
+                    playback_speed: row.get::<_, f64>(3)? as f32,
+                    updated_at: row.get(4)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn list_recent_audiobooks(&self, limit: usize) -> Result<Vec<RecentAudiobook>, String> {
+        let conn = self.conn.lock().unwrap();
+        let sql = "
+            SELECT t.id, t.folder_id, t.uri, t.file_name, t.media_type, t.title, t.artist,
+                   t.album_artist, t.album, t.track_no, t.disc_no, t.duration_ms, t.art_hash,
+                   t.mtime, t.size_bytes, t.lrc_uri,
+                   (SELECT COUNT(*) FROM chapters c WHERE c.track_id = t.id) AS chapter_count,
+                   p.position_ms, p.chapter_index, p.playback_speed, p.updated_at
+            FROM audiobook_progress p
+            JOIN tracks t ON t.id = p.track_id
+            ORDER BY p.updated_at DESC
+            LIMIT ?1
+        ";
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![limit as i64], |row| {
+                let track = row_to_track(row)?;
+                let progress = AudiobookProgress {
+                    track_id: track.id,
+                    position_ms: row.get::<_, i64>("position_ms")?.max(0) as u64,
+                    chapter_index: row.get::<_, i64>("chapter_index")?.max(0) as u32,
+                    playback_speed: row.get::<_, f64>("playback_speed")? as f32,
+                    updated_at: row.get("updated_at")?,
+                };
+                Ok(RecentAudiobook { track, progress })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn add_bookmark(
+        &self,
+        track_id: i64,
+        position_ms: u64,
+        note: &str,
+    ) -> Result<BookmarkRecord, String> {
+        let now = unix_now_secs();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO bookmarks (track_id, position_ms, note, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![track_id, position_ms as i64, note.trim(), now],
+        )
+        .map_err(|e| e.to_string())?;
+        let id = conn.last_insert_rowid();
+        Ok(BookmarkRecord {
+            id,
+            track_id,
+            position_ms,
+            note: note.trim().to_string(),
+            created_at: now,
+        })
+    }
+
+    pub fn list_bookmarks(&self, track_id: i64) -> Result<Vec<BookmarkRecord>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, track_id, position_ms, note, created_at
+                 FROM bookmarks WHERE track_id = ?1 ORDER BY position_ms ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![track_id], |row| {
+                Ok(BookmarkRecord {
+                    id: row.get(0)?,
+                    track_id: row.get(1)?,
+                    position_ms: row.get::<_, i64>(2)?.max(0) as u64,
+                    note: row.get(3)?,
+                    created_at: row.get(4)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn delete_bookmark(&self, bookmark_id: i64) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM bookmarks WHERE id = ?1", params![bookmark_id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn rebuild_search_index(&self) -> Result<(), String> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM search_fts", [])
+            .map_err(|e| e.to_string())?;
+
+        // Songs & Audiobooks
+        tx.execute(
+            "INSERT INTO search_fts (entity_type, entity_id, title, subtitle, album)
+             SELECT CASE WHEN media_type = 'audiobook' THEN 'audiobook' ELSE 'song' END,
+                    CAST(id AS TEXT),
+                    title,
+                    artist,
+                    album
+             FROM tracks",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Artists (music)
+        tx.execute(
+            "INSERT INTO search_fts (entity_type, entity_id, title, subtitle, album)
+             SELECT 'artist',
+                    artist,
+                    artist,
+                    'Artist',
+                    ''
+             FROM tracks
+             WHERE media_type = 'music'
+             GROUP BY artist",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Albums (music)
+        tx.execute(
+            "INSERT INTO search_fts (entity_type, entity_id, title, subtitle, album)
+             SELECT 'album',
+                    album || char(9) || album_artist,
+                    album,
+                    album_artist,
+                    album
+             FROM tracks
+             WHERE media_type = 'music'
+             GROUP BY album, album_artist",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn search_grouped(&self, query: &str) -> Result<GroupedSearchResults, String> {
+        let started = Instant::now();
+        let Some(fts_query) = build_fts_prefix_query(query) else {
+            return Ok(GroupedSearchResults::default());
+        };
+
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT entity_type, entity_id, bm25(search_fts) AS rank
+                 FROM search_fts
+                 WHERE search_fts MATCH ?1
+                 ORDER BY rank ASC
+                 LIMIT 60",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let matches: Vec<(String, String)> = stmt
+            .query_map(params![fts_query], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+
+        let mut results = GroupedSearchResults::default();
+        let mut seen_artists = HashSet::new();
+        let mut seen_albums = HashSet::new();
+        let mut seen_songs = HashSet::new();
+        let mut seen_books = HashSet::new();
+
+        let track_sql = format!("{TRACK_SELECT_SQL} WHERE t.id = ?1");
+        let mut track_stmt = conn.prepare(&track_sql).map_err(|e| e.to_string())?;
+        let mut artist_stmt = conn
+            .prepare(
+                "SELECT artist, COUNT(*) AS tc, COUNT(DISTINCT album) AS ac, MAX(art_hash)
+                 FROM tracks WHERE media_type = 'music' AND artist = ?1 GROUP BY artist",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut album_stmt = conn
+            .prepare(
+                "SELECT album, album_artist, COUNT(*) AS tc, COALESCE(SUM(duration_ms), 0), MAX(art_hash)
+                 FROM tracks WHERE media_type = 'music' AND album = ?1 AND album_artist = ?2
+                 GROUP BY album, album_artist",
+            )
+            .map_err(|e| e.to_string())?;
+
+        for (entity_type, entity_id) in matches {
+            match entity_type.as_str() {
+                "song" => {
+                    if results.songs.len() >= 10 {
+                        continue;
+                    }
+                    if let Ok(id) = entity_id.parse::<i64>() {
+                        if seen_songs.insert(id) {
+                            if let Some(track) = track_stmt
+                                .query_row(params![id], row_to_track)
+                                .optional()
+                                .map_err(|e| e.to_string())?
+                            {
+                                if results.top_result.is_none() {
+                                    results.top_result = Some(TopSearchResult::Song {
+                                        track: track.clone(),
+                                    });
+                                }
+                                results.songs.push(track);
+                            }
+                        }
+                    }
+                }
+                "audiobook" => {
+                    if results.audiobooks.len() >= 6 {
+                        continue;
+                    }
+                    if let Ok(id) = entity_id.parse::<i64>() {
+                        if seen_books.insert(id) {
+                            if let Some(track) = track_stmt
+                                .query_row(params![id], row_to_track)
+                                .optional()
+                                .map_err(|e| e.to_string())?
+                            {
+                                if results.top_result.is_none() {
+                                    results.top_result = Some(TopSearchResult::Audiobook {
+                                        track: track.clone(),
+                                    });
+                                }
+                                results.audiobooks.push(track);
+                            }
+                        }
+                    }
+                }
+                "artist" => {
+                    if results.artists.len() >= 5 {
+                        continue;
+                    }
+                    if seen_artists.insert(entity_id.clone()) {
+                        if let Some(artist) = artist_stmt
+                            .query_row(params![entity_id], |row| {
+                                Ok(ArtistSummary {
+                                    name: row.get(0)?,
+                                    track_count: row.get::<_, i64>(1)?.max(0) as u32,
+                                    album_count: row.get::<_, i64>(2)?.max(0) as u32,
+                                    art_hash: row.get(3)?,
+                                })
+                            })
+                            .optional()
+                            .map_err(|e| e.to_string())?
+                        {
+                            if results.top_result.is_none() {
+                                results.top_result = Some(TopSearchResult::Artist {
+                                    artist: artist.clone(),
+                                });
+                            }
+                            results.artists.push(artist);
+                        }
+                    }
+                }
+                "album" => {
+                    if results.albums.len() >= 6 {
+                        continue;
+                    }
+                    if seen_albums.insert(entity_id.clone()) {
+                        if let Some((album_name, album_artist)) = entity_id.split_once('\t') {
+                            if let Some(album) = album_stmt
+                                .query_row(params![album_name, album_artist], |row| {
+                                    Ok(AlbumSummary {
+                                        album: row.get(0)?,
+                                        album_artist: row.get(1)?,
+                                        track_count: row.get::<_, i64>(2)?.max(0) as u32,
+                                        total_duration_ms: row.get::<_, i64>(3)?.max(0) as u64,
+                                        art_hash: row.get(4)?,
+                                    })
+                                })
+                                .optional()
+                                .map_err(|e| e.to_string())?
+                            {
+                                if results.top_result.is_none() {
+                                    results.top_result = Some(TopSearchResult::Album {
+                                        album: album.clone(),
+                                    });
+                                }
+                                results.albums.push(album);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        results.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        Ok(results)
+    }
+
+    pub fn save_queue_state(&self, state: &PersistedQueueState) -> Result<(), String> {
+        let now = unix_now_secs();
+        let current_json = state
+            .current_track
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+        tx.execute(
+            "INSERT INTO queue_meta (id, current_track_json, current_position_ms, shuffle_enabled, repeat_mode, context_label, updated_at)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                current_track_json = excluded.current_track_json,
+                current_position_ms = excluded.current_position_ms,
+                shuffle_enabled = excluded.shuffle_enabled,
+                repeat_mode = excluded.repeat_mode,
+                context_label = excluded.context_label,
+                updated_at = excluded.updated_at",
+            params![
+                current_json,
+                state.current_position_ms as i64,
+                if state.shuffle_enabled { 1i64 } else { 0i64 },
+                state.repeat_mode,
+                state.context_label,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        tx.execute("DELETE FROM queue_items", [])
+            .map_err(|e| e.to_string())?;
+
+        {
+            let mut stmt = tx
+                .prepare("INSERT INTO queue_items (section, position, track_json) VALUES (?1, ?2, ?3)")
+                .map_err(|e| e.to_string())?;
+
+            let sections: [(&str, &[AudioTrackItem]); 4] = [
+                ("history", &state.history),
+                ("user_queue", &state.user_queue),
+                ("context_queue", &state.context_queue),
+                ("original_order", &state.original_order),
+            ];
+            for (section, items) in sections {
+                for (pos, item) in items.iter().enumerate() {
+                    let json = serde_json::to_string(item).map_err(|e| e.to_string())?;
+                    stmt.execute(params![section, pos as i64, json])
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn load_queue_state(&self) -> Result<Option<PersistedQueueState>, String> {
+        let conn = self.conn.lock().unwrap();
+        let meta = conn
+            .query_row(
+                "SELECT current_track_json, current_position_ms, shuffle_enabled, repeat_mode, context_label
+                 FROM queue_meta WHERE id = 1",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, i64>(1)?.max(0) as u64,
+                        row.get::<_, i64>(2)? != 0,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let Some((current_json, current_position_ms, shuffle_enabled, repeat_mode, context_label)) =
+            meta
+        else {
+            return Ok(None);
+        };
+
+        let current_track = current_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<AudioTrackItem>(s).ok());
+
+        let mut stmt = conn
+            .prepare("SELECT section, track_json FROM queue_items ORDER BY section, position ASC")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut state = PersistedQueueState {
+            current_track,
+            current_position_ms,
+            shuffle_enabled,
+            repeat_mode,
+            context_label,
+            ..Default::default()
+        };
+
+        for row in rows {
+            let (section, json) = row.map_err(|e| e.to_string())?;
+            let Ok(item) = serde_json::from_str::<AudioTrackItem>(&json) else {
+                continue;
+            };
+            match section.as_str() {
+                "history" => state.history.push(item),
+                "user_queue" => state.user_queue.push(item),
+                "context_queue" => state.context_queue.push(item),
+                "original_order" => state.original_order.push(item),
+                _ => {}
+            }
+        }
+
+        Ok(Some(state))
+    }
+
+    pub fn save_audio_settings(&self, settings: &PersistedAudioSettings) -> Result<(), String> {
+        let now = unix_now_secs();
+        let bands_json = serde_json::to_string(&settings.eq.bands_db).map_err(|e| e.to_string())?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO audio_settings (
+                id, eq_enabled, eq_preamp_db, eq_bands_json, active_eq_preset, crossfade_ms, music_speed, updated_at
+             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+                eq_enabled = excluded.eq_enabled,
+                eq_preamp_db = excluded.eq_preamp_db,
+                eq_bands_json = excluded.eq_bands_json,
+                active_eq_preset = excluded.active_eq_preset,
+                crossfade_ms = excluded.crossfade_ms,
+                music_speed = excluded.music_speed,
+                updated_at = excluded.updated_at",
+            params![
+                if settings.eq.enabled { 1i64 } else { 0i64 },
+                settings.eq.preamp_db.clamp(-12.0, 12.0) as f64,
+                bands_json,
+                settings.active_eq_preset,
+                settings.crossfade_ms.min(12_000) as i64,
+                settings.music_speed.clamp(0.5, 3.0) as f64,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn load_audio_settings(&self) -> Result<Option<PersistedAudioSettings>, String> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT eq_enabled, eq_preamp_db, eq_bands_json, active_eq_preset, crossfade_ms, music_speed
+                 FROM audio_settings WHERE id = 1",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)? != 0,
+                        row.get::<_, f64>(1)? as f32,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, i64>(4)?.clamp(0, 12_000) as u32,
+                        row.get::<_, f64>(5)? as f32,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let Some((enabled, preamp_db, bands_json, active_eq_preset, crossfade_ms, music_speed)) =
+            row
+        else {
+            return Ok(None);
+        };
+
+        let bands_db: [f32; 10] = serde_json::from_str(&bands_json).unwrap_or([0.0; 10]);
+        Ok(Some(PersistedAudioSettings {
+            eq: EqConfig {
+                enabled,
+                preamp_db: preamp_db.clamp(-12.0, 12.0),
+                bands_db: bands_db.map(|g| g.clamp(-12.0, 12.0)),
+            },
+            active_eq_preset,
+            crossfade_ms,
+            music_speed: music_speed.clamp(0.5, 3.0),
+        }))
+    }
+
+    pub fn list_eq_presets(&self) -> Result<Vec<EqPreset>, String> {
+        let mut presets = builtin_eq_presets();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT name, preamp_db, bands_json FROM eq_presets ORDER BY name COLLATE NOCASE ASC")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                let name: String = row.get(0)?;
+                let preamp_db = row.get::<_, f64>(1)? as f32;
+                let bands_json: String = row.get(2)?;
+                let bands_db: [f32; 10] = serde_json::from_str(&bands_json).unwrap_or([0.0; 10]);
+                Ok(EqPreset {
+                    name,
+                    preamp_db: preamp_db.clamp(-12.0, 12.0),
+                    bands_db: bands_db.map(|g| g.clamp(-12.0, 12.0)),
+                    is_builtin: false,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+
+        for r in rows {
+            presets.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(presets)
+    }
+
+    pub fn save_eq_preset(
+        &self,
+        name: &str,
+        preamp_db: f32,
+        bands_db: [f32; 10],
+    ) -> Result<Vec<EqPreset>, String> {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return Err("Preset name cannot be empty".to_string());
+        }
+        if builtin_eq_presets()
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(clean))
+        {
+            return Err(format!("\"{clean}\" is a built-in preset name; choose another name"));
+        }
+        let clamped_bands = bands_db.map(|g| g.clamp(-12.0, 12.0));
+        let bands_json = serde_json::to_string(&clamped_bands).map_err(|e| e.to_string())?;
+        let now = unix_now_secs();
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO eq_presets (name, preamp_db, bands_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(name) DO UPDATE SET
+                    preamp_db = excluded.preamp_db,
+                    bands_json = excluded.bands_json",
+                params![clean, preamp_db.clamp(-12.0, 12.0) as f64, bands_json, now],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        self.list_eq_presets()
+    }
+
+    pub fn delete_eq_preset(&self, name: &str) -> Result<Vec<EqPreset>, String> {
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute("DELETE FROM eq_presets WHERE name = ?1", params![name.trim()])
+                .map_err(|e| e.to_string())?;
+        }
+        self.list_eq_presets()
+    }
+
+    pub fn get_cached_lyrics(&self, track_uri: &str) -> Result<Option<CachedLyricsRecord>, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT track_uri, source, synced_lrc, plain_lyrics, instrumental, offset_ms, fetched_at
+             FROM lyrics_cache WHERE track_uri = ?1",
+            params![track_uri],
+            |row| {
+                Ok(CachedLyricsRecord {
+                    track_uri: row.get(0)?,
+                    source: row.get(1)?,
+                    synced_lrc: row.get(2)?,
+                    plain_lyrics: row.get(3)?,
+                    instrumental: row.get::<_, i64>(4)? != 0,
+                    offset_ms: row.get(5)?,
+                    fetched_at: row.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn save_cached_lyrics(&self, record: &CachedLyricsRecord) -> Result<(), String> {
+        let fetched_at = if record.fetched_at > 0 {
+            record.fetched_at
+        } else {
+            unix_now_secs()
+        };
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO lyrics_cache (
+                track_uri, source, synced_lrc, plain_lyrics, instrumental, offset_ms, fetched_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(track_uri) DO UPDATE SET
+                source = excluded.source,
+                synced_lrc = excluded.synced_lrc,
+                plain_lyrics = excluded.plain_lyrics,
+                instrumental = excluded.instrumental,
+                offset_ms = excluded.offset_ms,
+                fetched_at = excluded.fetched_at",
+            params![
+                record.track_uri,
+                record.source,
+                record.synced_lrc,
+                record.plain_lyrics,
+                if record.instrumental { 1i64 } else { 0i64 },
+                record.offset_ms,
+                fetched_at
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_cached_lyrics(&self, track_uri: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM lyrics_cache WHERE track_uri = ?1",
+            params![track_uri],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+pub fn build_fts_prefix_query(raw: &str) -> Option<String> {
+    let tokens: Vec<String> = raw
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| format!("\"{}\"*", tok))
+        .collect();
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audiobook_progress_and_bookmarks_round_trip() {
+        let db = Database::open_in_memory().unwrap();
+        let folder = db
+            .upsert_folder("/books", "Audiobooks", FolderKind::Audiobook)
+            .unwrap();
+        let track_id = db
+            .upsert_track_with_chapters(
+                &NewTrackInput {
+                    folder_id: folder.id,
+                    uri: "/books/dune.m4b".into(),
+                    file_name: "dune.m4b".into(),
+                    media_type: MediaType::Audiobook,
+                    title: "Dune".into(),
+                    artist: "Frank Herbert".into(),
+                    album_artist: "Frank Herbert".into(),
+                    album: "Dune".into(),
+                    track_no: None,
+                    disc_no: None,
+                    duration_ms: 3600_000,
+                    art_hash: None,
+                    mtime: 100,
+                    size_bytes: 5000,
+                    lrc_uri: None,
+                },
+                &[
+                    NewChapterInput {
+                        index: 0,
+                        title: "Chapter 1".into(),
+                        start_ms: 0,
+                        end_ms: 1800_000,
+                    },
+                    NewChapterInput {
+                        index: 1,
+                        title: "Chapter 2".into(),
+                        start_ms: 1800_000,
+                        end_ms: 3600_000,
+                    },
+                ],
+            )
+            .unwrap();
+
+        let chapters = db.get_chapters(track_id).unwrap();
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[1].title, "Chapter 2");
+
+        db.save_audiobook_progress(track_id, 1_950_000, 1, 1.75)
+            .unwrap();
+        let loaded = db.get_audiobook_progress(track_id).unwrap().unwrap();
+        assert_eq!(loaded.position_ms, 1_950_000);
+        assert_eq!(loaded.chapter_index, 1);
+        assert!((loaded.playback_speed - 1.75).abs() < 0.001);
+
+        let bm = db.add_bookmark(track_id, 1_950_000, "Paul meets Stilgar").unwrap();
+        let bms = db.list_bookmarks(track_id).unwrap();
+        assert_eq!(bms.len(), 1);
+        assert_eq!(bms[0].note, "Paul meets Stilgar");
+
+        db.delete_bookmark(bm.id).unwrap();
+        assert!(db.list_bookmarks(track_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn fts5_grouped_search_across_1200_rows_under_15ms() {
+        let db = Database::open_in_memory().unwrap();
+        let music_folder = db
+            .upsert_folder("/music", "Music", FolderKind::Music)
+            .unwrap();
+        let book_folder = db
+            .upsert_folder("/books", "Audiobooks", FolderKind::Audiobook)
+            .unwrap();
+
+        for i in 0..1195 {
+            db.upsert_track_with_chapters(
+                &NewTrackInput {
+                    folder_id: music_folder.id,
+                    uri: format!("/music/track_{i}.mp3"),
+                    file_name: format!("track_{i}.mp3"),
+                    media_type: MediaType::Music,
+                    title: format!("Synthetic Song {i}"),
+                    artist: format!("Artist {}", i % 40),
+                    album_artist: format!("Artist {}", i % 40),
+                    album: format!("Album {}", i % 80),
+                    track_no: Some((i % 15) as u32 + 1),
+                    disc_no: Some(1),
+                    duration_ms: 200_000,
+                    art_hash: None,
+                    mtime: 1,
+                    size_bytes: 1000,
+                    lrc_uri: None,
+                },
+                &[],
+            )
+            .unwrap();
+        }
+
+        // Insert specific Marceline music & audiobook targets
+        db.upsert_track_with_chapters(
+            &NewTrackInput {
+                folder_id: music_folder.id,
+                uri: "/music/marcy_fries.flac".into(),
+                file_name: "marcy_fries.flac".into(),
+                media_type: MediaType::Music,
+                title: "Daddy Why Did You Eat My Fries".into(),
+                artist: "Marceline".into(),
+                album_artist: "Marceline".into(),
+                album: "Nightosphere Sessions".into(),
+                track_no: Some(1),
+                disc_no: Some(1),
+                duration_ms: 145_000,
+                art_hash: Some("deadbeef".into()),
+                mtime: 2,
+                size_bytes: 2048,
+                lrc_uri: None,
+            },
+            &[],
+        )
+        .unwrap();
+
+        db.upsert_track_with_chapters(
+            &NewTrackInput {
+                folder_id: book_folder.id,
+                uri: "/books/marceline_chronicles.m4b".into(),
+                file_name: "marceline_chronicles.m4b".into(),
+                media_type: MediaType::Audiobook,
+                title: "Marceline Vampire Queen Chronicles".into(),
+                artist: "Olivia Olson".into(),
+                album_artist: "Olivia Olson".into(),
+                album: "Ooo Tales".into(),
+                track_no: None,
+                disc_no: None,
+                duration_ms: 7_200_000,
+                art_hash: None,
+                mtime: 3,
+                size_bytes: 99_999,
+                lrc_uri: None,
+            },
+            &[],
+        )
+        .unwrap();
+
+        db.rebuild_search_index().unwrap();
+
+        let res = db.search_grouped("Marce").unwrap();
+        assert!(res.top_result.is_some());
+        assert!(!res.songs.is_empty());
+        assert!(!res.artists.is_empty());
+        assert!(!res.audiobooks.is_empty());
+        assert!(
+            res.elapsed_ms < 15.0,
+            "Expected FTS5 search < 15ms, got {}ms",
+            res.elapsed_ms
+        );
+    }
+
+    #[test]
+    fn audio_settings_and_custom_eq_presets_round_trip() {
+        let db = Database::open_in_memory().unwrap();
+        let settings = PersistedAudioSettings {
+            eq: EqConfig {
+                enabled: true,
+                preamp_db: -2.5,
+                bands_db: [5.0, 4.0, 2.0, 0.0, -1.0, 0.0, 1.5, 2.5, 3.0, 4.0],
+            },
+            active_eq_preset: Some("Car Night".into()),
+            crossfade_ms: 6000,
+            music_speed: 1.0,
+        };
+        db.save_audio_settings(&settings).unwrap();
+        let loaded = db.load_audio_settings().unwrap().unwrap();
+        assert!(loaded.eq.enabled);
+        assert_eq!(loaded.crossfade_ms, 6000);
+        assert_eq!(loaded.active_eq_preset.as_deref(), Some("Car Night"));
+        assert!((loaded.eq.bands_db[0] - 5.0).abs() < 0.001);
+
+        // Built-in name protection + custom preset CRUD
+        assert!(db.save_eq_preset("Bass Boost", 0.0, [0.0; 10]).is_err());
+        let presets = db
+            .save_eq_preset("Car Night", -2.5, settings.eq.bands_db)
+            .unwrap();
+        assert!(presets.iter().any(|p| p.name == "Car Night" && !p.is_builtin));
+        assert!(presets.iter().any(|p| p.name == "Bass Boost" && p.is_builtin));
+
+        let after_del = db.delete_eq_preset("Car Night").unwrap();
+        assert!(!after_del.iter().any(|p| p.name == "Car Night"));
+    }
+
+    #[test]
+    fn list_recently_played_returns_ordered_played_tracks_only() {
+        let db = Database::open_in_memory().unwrap();
+        let folder = db
+            .upsert_folder("/music", "Music", FolderKind::Music)
+            .unwrap();
+
+        let id1 = db
+            .upsert_track_with_chapters(
+                &NewTrackInput {
+                    folder_id: folder.id,
+                    uri: "/music/one.mp3".into(),
+                    file_name: "one.mp3".into(),
+                    media_type: MediaType::Music,
+                    title: "Track One".into(),
+                    artist: "Artist".into(),
+                    album_artist: "Artist".into(),
+                    album: "Album".into(),
+                    track_no: Some(1),
+                    disc_no: Some(1),
+                    duration_ms: 180_000,
+                    art_hash: None,
+                    mtime: 1,
+                    size_bytes: 1000,
+                    lrc_uri: None,
+                },
+                &[],
+            )
+            .unwrap();
+        let id2 = db
+            .upsert_track_with_chapters(
+                &NewTrackInput {
+                    folder_id: folder.id,
+                    uri: "/music/two.mp3".into(),
+                    file_name: "two.mp3".into(),
+                    media_type: MediaType::Music,
+                    title: "Track Two".into(),
+                    artist: "Artist".into(),
+                    album_artist: "Artist".into(),
+                    album: "Album".into(),
+                    track_no: Some(2),
+                    disc_no: Some(1),
+                    duration_ms: 190_000,
+                    art_hash: None,
+                    mtime: 1,
+                    size_bytes: 1000,
+                    lrc_uri: None,
+                },
+                &[],
+            )
+            .unwrap();
+        let _id3_unplayed = db
+            .upsert_track_with_chapters(
+                &NewTrackInput {
+                    folder_id: folder.id,
+                    uri: "/music/three.mp3".into(),
+                    file_name: "three.mp3".into(),
+                    media_type: MediaType::Music,
+                    title: "Track Three".into(),
+                    artist: "Artist".into(),
+                    album_artist: "Artist".into(),
+                    album: "Album".into(),
+                    track_no: Some(3),
+                    disc_no: Some(1),
+                    duration_ms: 200_000,
+                    art_hash: None,
+                    mtime: 1,
+                    size_bytes: 1000,
+                    lrc_uri: None,
+                },
+                &[],
+            )
+            .unwrap();
+
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute("UPDATE tracks SET last_played_at = 100 WHERE id = ?1", params![id1])
+                .unwrap();
+            conn.execute("UPDATE tracks SET last_played_at = 250 WHERE id = ?1", params![id2])
+                .unwrap();
+        }
+
+        let recent = db.list_recently_played(10).unwrap();
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].id, id2);
+        assert_eq!(recent[1].id, id1);
+    }
+
+    #[test]
+    fn folder_custom_art_persists_across_upsert_and_resets() {
+        let db = Database::open_in_memory().unwrap();
+        let f = db.upsert_folder("/music/chill", "Chill", FolderKind::Music).unwrap();
+        assert!(f.custom_art_hash.is_none());
+
+        let with_art = db
+            .set_folder_custom_art(f.id, Some("abc123customhash"))
+            .unwrap();
+        assert_eq!(with_art.custom_art_hash.as_deref(), Some("abc123customhash"));
+
+        // Rescanning / re-upserting the folder keeps custom_art_hash intact
+        let after_upsert = db
+            .upsert_folder("/music/chill", "Chill", FolderKind::Music)
+            .unwrap();
+        assert_eq!(
+            after_upsert.custom_art_hash.as_deref(),
+            Some("abc123customhash")
+        );
+
+        let cleared = db.set_folder_custom_art(f.id, None).unwrap();
+        assert!(cleared.custom_art_hash.is_none());
+    }
+}

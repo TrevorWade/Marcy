@@ -24,4 +24,102 @@ body,
 #root {
   height: 100%;
   background-color: #000000;
+  overscroll-behavior: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Safe area helpers for mobile notches and Android gesture bars */
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* Hide scrollbars cleanly for horizontal carousels and filter chips */
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Sleek OLED dark crimson scrollbar for desktop scrollable containers */
+.marcy-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: #2A1619 transparent;
+}
+.marcy-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.marcy-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.marcy-scroll::-webkit-scrollbar-thumb {
+  background: #2A1619;
+  border-radius: 9999px;
+}
+.marcy-scroll::-webkit-scrollbar-thumb:hover {
+  background: #991B1B;
+}
+
+/* Custom crimson horizontal scrubber & control sliders */
+input[type="range"].marcy-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].marcy-slider::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: linear-gradient(
+    to right,
+    var(--marcy-fill-color, #ef4444) var(--marcy-progress, 0%),
+    rgba(255, 255, 255, 0.16) var(--marcy-progress, 0%)
+  );
+}
+
+input[type="range"].marcy-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 9999px;
+  background: #ffffff;
+  border: none;
+  margin-top: -4px;
+  box-shadow: 0 0 8px rgba(239, 68, 68, 0.55);
+  transition: transform 120ms ease;
+}
+
+input[type="range"].marcy-slider:hover::-webkit-slider-thumb,
+input[type="range"].marcy-slider:active::-webkit-slider-thumb {
+  transform: scale(1.25);
+  background: #f87171;
+}
+
+input[type="range"].marcy-slider::-moz-range-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.16);
+}
+
+input[type="range"].marcy-slider::-moz-range-progress {
+  height: 4px;
+  border-radius: 9999px;
+  background: var(--marcy-fill-color, #ef4444);
+}
+
+input[type="range"].marcy-slider::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border-radius: 9999px;
+  background: #ffffff;
+  border: none;
+  box-shadow: 0 0 8px rgba(239, 68, 68, 0.55);
 }

@@ -3,12 +3,16 @@ package com.marcy.audio
 import android.Manifest
 import android.app.Activity
 import android.content.ContentUris
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
+import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.provider.Settings
 import android.webkit.WebView
 import androidx.activity.result.ActivityResult
 import androidx.core.content.ContextCompat
@@ -28,6 +32,11 @@ import java.util.concurrent.Executors
 @InvokeArg
 internal class FolderListArgs {
     lateinit var treeUri: String
+}
+
+@InvokeArg
+internal class OpenFdArgs {
+    lateinit var uri: String
 }
 
 @InvokeArg
@@ -70,14 +79,19 @@ internal class CrossfadeArgs {
 internal class EqArgs {
     var enabled: Boolean = false
     var preampDb: Float = 0.0f
-    var bandsDb: List<Float> = emptyList()
+    var bandsDb: FloatArray = floatArrayOf()
 }
 
 @TauriPlugin
 class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
     private val scanExecutor = Executors.newSingleThreadExecutor()
+    private val fdExecutor = Executors.newSingleThreadExecutor()
 
-    private val audioExtensions = setOf("mp3", "flac", "ogg", "wav", "m4a", "m4b")
+    private val audioExtensions = setOf("mp3", "flac", "ogg", "wav", "m4a", "m4b", "mp4")
+
+    private fun isAudiobookFile(fileName: String, ext: String): Boolean {
+        return ext == "m4b" || fileName.lowercase(Locale.ROOT).endsWith(".m4b.mp4")
+    }
 
     override fun load(webView: WebView) {
         super.load(webView)
@@ -89,6 +103,39 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun checkStoragePermissions(invoke: Invoke) {
         invoke.resolve(buildPermissionStatus())
+    }
+
+    @Command
+    fun checkBatteryOptimization(invoke: Invoke) {
+        val ignoring = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.isIgnoringBatteryOptimizations(activity.packageName) ?: true
+        } else {
+            true
+        }
+        invoke.resolve(JSObject().apply {
+            put("ignoring", ignoring)
+        })
+    }
+
+    @Command
+    fun openBatteryOptimizationSettings(invoke: Invoke) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val requestIntent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                    data = Uri.parse("package:${activity.packageName}")
+                }
+                try {
+                    activity.startActivity(requestIntent)
+                } catch (_: Exception) {
+                    val listIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                    activity.startActivity(listIntent)
+                }
+            }
+            invoke.resolve(JSObject().apply { put("opened", true) })
+        } catch (e: Exception) {
+            invoke.reject("Failed to open battery optimization settings: ${e.message}")
+        }
     }
 
     @Command
@@ -182,6 +229,59 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     @Command
+    fun listFolderEntries(invoke: Invoke) {
+        val args = invoke.parseArgs(FolderListArgs::class.java)
+        scanExecutor.execute {
+            try {
+                val treeUri = Uri.parse(args.treeUri)
+                val items = JSArray()
+                val treeDocId = try {
+                    DocumentsContract.getTreeDocumentId(treeUri)
+                } catch (_: Exception) {
+                    null
+                }
+                if (treeDocId != null) {
+                    collectRawEntriesFast(treeUri, treeDocId, items, depth = 0)
+                } else {
+                    val root = DocumentFile.fromTreeUri(activity, treeUri)
+                    if (root == null || !root.exists()) {
+                        invoke.reject("Folder URI is inaccessible or revoked")
+                        return@execute
+                    }
+                    collectRawEntries(root, items, depth = 0)
+                }
+                val res = JSObject().apply {
+                    put("files", items)
+                }
+                invoke.resolve(res)
+            } catch (e: Exception) {
+                invoke.reject("Failed to list folder entries: ${e.message}")
+            }
+        }
+    }
+
+    @Command
+    fun openFileFd(invoke: Invoke) {
+        val args = invoke.parseArgs(OpenFdArgs::class.java)
+        fdExecutor.execute {
+            try {
+                val pfd = activity.contentResolver.openFileDescriptor(Uri.parse(args.uri), "r")
+                if (pfd == null) {
+                    invoke.reject("Null ParcelFileDescriptor for ${args.uri}")
+                    return@execute
+                }
+                val fd = pfd.detachFd()
+                val res = JSObject().apply {
+                    put("fd", fd)
+                }
+                invoke.resolve(res)
+            } catch (e: Exception) {
+                invoke.reject("Failed to open fd: ${e.message}")
+            }
+        }
+    }
+
+    @Command
     fun scanMediaStoreAudio(invoke: Invoke) {
         scanExecutor.execute {
             try {
@@ -193,7 +293,8 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
                     MediaStore.Audio.Media.ARTIST,
                     MediaStore.Audio.Media.ALBUM,
                     MediaStore.Audio.Media.DURATION,
-                    MediaStore.Audio.Media.SIZE
+                    MediaStore.Audio.Media.SIZE,
+                    MediaStore.Audio.Media.DATE_MODIFIED
                 )
                 val sortOrder = "${MediaStore.Audio.Media.TITLE} ASC"
                 activity.contentResolver.query(
@@ -210,6 +311,7 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
                     val albumCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
                     val durCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
                     val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.SIZE)
+                    val modCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATE_MODIFIED)
 
                     while (cursor.moveToNext()) {
                         val id = cursor.getLong(idCol)
@@ -229,6 +331,7 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
                             ?: "Unknown Album"
                         val durationMs = cursor.getLong(durCol).coerceAtLeast(0L)
                         val sizeBytes = cursor.getLong(sizeCol).coerceAtLeast(0L)
+                        val modifiedMs = cursor.getLong(modCol).coerceAtLeast(0L) * 1000L
 
                         items.put(JSObject().apply {
                             put("uri", contentUri.toString())
@@ -237,8 +340,9 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
                             put("artist", artist)
                             put("album", album)
                             put("durationMs", durationMs)
-                            put("mediaType", if (ext == "m4b") "audiobook" else "music")
+                            put("mediaType", if (isAudiobookFile(fileName, ext)) "audiobook" else "music")
                             put("sizeBytes", sizeBytes)
+                            put("lastModifiedMs", modifiedMs)
                         })
                     }
                 }
@@ -261,6 +365,7 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
             args.title,
             args.artist,
             args.album,
+            args.mediaType,
             args.startPosMs
         )
         invoke.resolve()
@@ -269,7 +374,20 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun stageNext(invoke: Invoke) {
         val args = invoke.parseArgs(StageNextArgs::class.java)
-        MarcyAudioBridge.stageNext(args.track?.uri)
+        val t = args.track
+        if (t == null) {
+            MarcyAudioBridge.stageNext(activity, null)
+        } else {
+            MarcyAudioBridge.stageNext(
+                activity,
+                t.uri,
+                t.title,
+                t.artist,
+                t.album,
+                t.durationMs,
+                t.mediaType
+            )
+        }
         invoke.resolve()
     }
 
@@ -295,14 +413,14 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun setVolume(invoke: Invoke) {
         val args = invoke.parseArgs(VolumeArgs::class.java)
-        MarcyAudioBridge.setVolume(activity, args.volume)
+        MarcyAudioBridge.setVolume(args.volume)
         invoke.resolve()
     }
 
     @Command
     fun setSpeed(invoke: Invoke) {
         val args = invoke.parseArgs(SpeedArgs::class.java)
-        MarcyAudioBridge.setSpeed(activity, args.speed)
+        MarcyAudioBridge.setSpeed(args.speed)
         invoke.resolve()
     }
 
@@ -315,9 +433,132 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun setEq(invoke: Invoke) {
-        val _args = invoke.parseArgs(EqArgs::class.java)
-        // EQ AudioProcessor pipeline implemented in Phase 4
+        val args = invoke.parseArgs(EqArgs::class.java)
+        MarcyAudioBridge.setEq(args.enabled, args.preampDb, args.bandsDb)
         invoke.resolve()
+    }
+
+    private data class RawCandidate(
+        val uri: String,
+        val fileName: String,
+        val stem: String,
+        val sizeBytes: Long,
+        val lastModifiedMs: Long
+    )
+
+    private fun collectRawEntriesFast(treeUri: Uri, parentDocId: String, out: JSArray, depth: Int) {
+        if (depth > 8) return
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED
+        )
+        val lrcMap = HashMap<String, String>()
+        val candidates = ArrayList<RawCandidate>()
+        val subDirs = ArrayList<String>()
+
+        val cursor = activity.contentResolver.query(childrenUri, projection, null, null, null)
+        if (cursor == null) {
+            if (depth == 0) {
+                throw IllegalStateException("Folder URI is inaccessible or revoked")
+            }
+            return
+        }
+
+        cursor.use { c ->
+            val idIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mimeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            val sizeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+            val modIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+
+            while (c.moveToNext()) {
+                val docId = if (idIdx >= 0 && !c.isNull(idIdx)) c.getString(idIdx) else continue
+                val fileName = if (nameIdx >= 0 && !c.isNull(nameIdx)) c.getString(nameIdx) else continue
+                val mime = if (mimeIdx >= 0 && !c.isNull(mimeIdx)) c.getString(mimeIdx) else ""
+                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    subDirs.add(docId)
+                    continue
+                }
+                val lower = fileName.lowercase(Locale.ROOT)
+                if (lower.endsWith(".lrc")) {
+                    val stem = lower.substringBeforeLast('.')
+                    val lrcUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId).toString()
+                    lrcMap[stem] = lrcUri
+                    continue
+                }
+                val ext = lower.substringAfterLast('.', "")
+                if (ext !in audioExtensions) continue
+                val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId).toString()
+                val sizeBytes = if (sizeIdx >= 0 && !c.isNull(sizeIdx)) c.getLong(sizeIdx).coerceAtLeast(0L) else 0L
+                val lastModifiedMs = if (modIdx >= 0 && !c.isNull(modIdx)) c.getLong(modIdx).coerceAtLeast(0L) else 0L
+                candidates.add(
+                    RawCandidate(
+                        uri = docUri,
+                        fileName = fileName,
+                        stem = lower.substringBeforeLast('.'),
+                        sizeBytes = sizeBytes,
+                        lastModifiedMs = lastModifiedMs
+                    )
+                )
+            }
+        }
+
+        for (item in candidates) {
+            val lrcUri = lrcMap[item.stem]
+            out.put(JSObject().apply {
+                put("uri", item.uri)
+                put("fileName", item.fileName)
+                put("sizeBytes", item.sizeBytes)
+                put("lastModifiedMs", item.lastModifiedMs)
+                if (lrcUri != null) {
+                    put("lrcUri", lrcUri)
+                }
+            })
+        }
+
+        for (subId in subDirs) {
+            collectRawEntriesFast(treeUri, subId, out, depth + 1)
+        }
+    }
+
+    private fun collectRawEntries(dir: DocumentFile, out: JSArray, depth: Int) {
+        if (depth > 8) return
+        val children = dir.listFiles()
+        val lrcMap = HashMap<String, String>()
+        for (child in children) {
+            if (child.isFile) {
+                val name = child.name ?: continue
+                if (name.lowercase(Locale.ROOT).endsWith(".lrc")) {
+                    val stem = name.substringBeforeLast('.').lowercase(Locale.ROOT)
+                    lrcMap[stem] = child.uri.toString()
+                }
+            }
+        }
+
+        for (child in children) {
+            if (child.isDirectory) {
+                collectRawEntries(child, out, depth + 1)
+            } else if (child.isFile) {
+                val fileName = child.name ?: continue
+                val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                if (ext !in audioExtensions) continue
+                val stem = fileName.substringBeforeLast('.').lowercase(Locale.ROOT)
+                val lrcUri = lrcMap[stem]
+                out.put(JSObject().apply {
+                    put("uri", child.uri.toString())
+                    put("fileName", fileName)
+                    put("sizeBytes", child.length().coerceAtLeast(0L))
+                    put("lastModifiedMs", child.lastModified().coerceAtLeast(0L))
+                    if (lrcUri != null) {
+                        put("lrcUri", lrcUri)
+                    }
+                })
+            }
+        }
     }
 
     private fun collectDocumentFiles(dir: DocumentFile, out: JSArray, depth: Int) {
@@ -338,7 +579,7 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
                     put("artist", meta.artist)
                     put("album", meta.album)
                     put("durationMs", meta.durationMs)
-                    put("mediaType", if (ext == "m4b") "audiobook" else "music")
+                    put("mediaType", if (isAudiobookFile(fileName, ext)) "audiobook" else "music")
                     put("sizeBytes", child.length().coerceAtLeast(0L))
                 })
             }

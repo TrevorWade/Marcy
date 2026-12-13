@@ -18,12 +18,22 @@ import app.tauri.plugin.JSObject
 import com.google.common.util.concurrent.ListenableFuture
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 import kotlin.math.roundToInt
 
 object MarcyAudioBridge {
+    data class StagedTrackInfo(
+        val uri: String,
+        val mediaItem: MediaItem,
+        val durationMs: Long,
+        val isAudiobook: Boolean
+    )
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val loadSeq = AtomicLong(0L)
+    private val stageSeq = AtomicLong(0L)
 
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var controller: MediaController? = null
@@ -33,10 +43,32 @@ object MarcyAudioBridge {
     private var eventSink: ((JSObject) -> Unit)? = null
 
     @Volatile
-    private var stagedNextUri: String? = null
+    var currentStagedTrack: StagedTrackInfo? = null
+        private set
 
     @Volatile
-    private var crossfadeDurationMs: Int = 0
+    var currentMasterVolume: Float = 1.0f
+        private set
+
+    @Volatile
+    var currentSpeed: Float = 1.0f
+        private set
+
+    @Volatile
+    var currentCrossfadeMs: Int = 0
+        private set
+
+    @Volatile
+    var eqEnabled: Boolean = false
+        private set
+
+    @Volatile
+    var eqPreampDb: Float = 0f
+        private set
+
+    @Volatile
+    var eqBandsDb: FloatArray = FloatArray(10)
+        private set
 
     fun setEventSink(sink: (JSObject) -> Unit) {
         eventSink = sink
@@ -76,72 +108,174 @@ object MarcyAudioBridge {
         }
     }
 
+    private fun buildMediaItem(
+        context: Context,
+        uri: String,
+        title: String,
+        artist: String,
+        album: String
+    ): MediaItem {
+        val artworkBytes = extractScaledArtwork(context, uri)
+        val metaBuilder = MediaMetadata.Builder()
+            .setTitle(title.ifBlank { "Unknown Title" })
+            .setArtist(artist.ifBlank { "Unknown Artist" })
+            .setAlbumTitle(album.ifBlank { "Unknown Album" })
+
+        if (artworkBytes != null) {
+            metaBuilder.setArtworkData(artworkBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+        }
+
+        val parsedUri = if (uri.startsWith("content://") || uri.startsWith("file://") || uri.startsWith("http")) {
+            Uri.parse(uri)
+        } else {
+            Uri.fromFile(java.io.File(uri))
+        }
+
+        return MediaItem.Builder()
+            .setUri(parsedUri)
+            .setMediaMetadata(metaBuilder.build())
+            .build()
+    }
+
     fun loadAndPlay(
         context: Context,
         uri: String,
         title: String,
         artist: String,
         album: String,
+        mediaType: String,
         startPosMs: Long
     ) {
         val appContext = context.applicationContext
+        val seq = loadSeq.incrementAndGet()
+        val isAudiobook = mediaType.equals("audiobook", ignoreCase = true)
+
         ioExecutor.execute {
-            val artworkBytes = extractScaledArtwork(appContext, uri)
+            if (seq != loadSeq.get()) return@execute
+            val item = buildMediaItem(appContext, uri, title, artist, album)
+            if (seq != loadSeq.get()) return@execute
+
             withController(appContext) { mc ->
-                val metaBuilder = MediaMetadata.Builder()
-                    .setTitle(title.ifBlank { "Unknown Title" })
-                    .setArtist(artist.ifBlank { "Unknown Artist" })
-                    .setAlbumTitle(album.ifBlank { "Unknown Album" })
-
-                if (artworkBytes != null) {
-                    metaBuilder.setArtworkData(artworkBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-                }
-
-                val parsedUri = if (uri.startsWith("content://") || uri.startsWith("file://") || uri.startsWith("http")) {
-                    Uri.parse(uri)
+                if (seq != loadSeq.get()) return@withController
+                val service = MarcyMediaSessionService.activeService
+                if (service != null) {
+                    service.loadTrackAndPlay(item, isAudiobook, startPosMs)
                 } else {
-                    Uri.fromFile(java.io.File(uri))
+                    mc.setMediaItem(item, startPosMs.coerceAtLeast(0L))
+                    mc.prepare()
+                    mc.play()
                 }
+            }
+        }
+    }
 
-                val item = MediaItem.Builder()
-                    .setUri(parsedUri)
-                    .setMediaMetadata(metaBuilder.build())
-                    .build()
+    fun stageNext(
+        context: Context,
+        uri: String?,
+        title: String = "",
+        artist: String = "",
+        album: String = "",
+        durationMs: Long = 0L,
+        mediaType: String = "music"
+    ) {
+        val seq = stageSeq.incrementAndGet()
+        if (uri.isNullOrBlank()) {
+            currentStagedTrack = null
+            mainHandler.post {
+                MarcyMediaSessionService.activeService?.setStagedNext(null)
+            }
+            return
+        }
 
-                mc.setMediaItem(item, startPosMs.coerceAtLeast(0L))
-                mc.prepare()
+        val appContext = context.applicationContext
+        val isAudiobook = mediaType.equals("audiobook", ignoreCase = true)
+        ioExecutor.execute {
+            if (seq != stageSeq.get()) return@execute
+            val item = buildMediaItem(appContext, uri, title, artist, album)
+            if (seq != stageSeq.get()) return@execute
+            val staged = StagedTrackInfo(
+                uri = uri,
+                mediaItem = item,
+                durationMs = durationMs.coerceAtLeast(0L),
+                isAudiobook = isAudiobook
+            )
+            currentStagedTrack = staged
+            mainHandler.post {
+                if (seq == stageSeq.get()) {
+                    MarcyMediaSessionService.activeService?.setStagedNext(staged)
+                }
+            }
+        }
+    }
+
+    fun play(context: Context) {
+        withController(context) { mc ->
+            val service = MarcyMediaSessionService.activeService
+            if (service != null) {
+                service.playActive()
+            } else {
                 mc.play()
             }
         }
     }
 
-    fun stageNext(uri: String?) {
-        stagedNextUri = uri
-    }
-
-    fun play(context: Context) {
-        withController(context) { it.play() }
-    }
-
     fun pause(context: Context) {
-        withController(context) { it.pause() }
+        withController(context) { mc ->
+            val service = MarcyMediaSessionService.activeService
+            if (service != null) {
+                service.pauseAll()
+            } else {
+                mc.pause()
+            }
+        }
     }
 
     fun seekTo(context: Context, positionMs: Long) {
-        withController(context) { it.seekTo(positionMs.coerceAtLeast(0L)) }
+        withController(context) { mc ->
+            val service = MarcyMediaSessionService.activeService
+            if (service != null) {
+                service.seekActive(positionMs)
+            } else {
+                mc.seekTo(positionMs.coerceAtLeast(0L))
+            }
+        }
     }
 
-    fun setVolume(context: Context, volume: Float) {
-        withController(context) { it.volume = volume.coerceIn(0f, 1f) }
+    fun setVolume(volume: Float) {
+        val clamped = volume.coerceIn(0f, 1f)
+        currentMasterVolume = clamped
+        mainHandler.post {
+            MarcyMediaSessionService.activeService?.setMasterVolume(clamped)
+                ?: controller?.let { it.volume = clamped }
+        }
     }
 
-    fun setSpeed(context: Context, speed: Float) {
+    fun setSpeed(speed: Float) {
         val clamped = speed.coerceIn(0.5f, 3.0f)
-        withController(context) { it.setPlaybackParameters(PlaybackParameters(clamped, 1.0f)) }
+        currentSpeed = clamped
+        mainHandler.post {
+            MarcyMediaSessionService.activeService?.setPlaybackSpeed(clamped)
+                ?: controller?.setPlaybackParameters(PlaybackParameters(clamped, 1.0f))
+        }
     }
 
     fun setCrossfadeMs(durationMs: Int) {
-        crossfadeDurationMs = durationMs.coerceIn(0, 12000)
+        val clamped = durationMs.coerceIn(0, 12000)
+        currentCrossfadeMs = clamped
+        mainHandler.post {
+            MarcyMediaSessionService.activeService?.setCrossfadeMs(clamped)
+        }
+    }
+
+    fun setEq(enabled: Boolean, preampDb: Float, bandsDb: FloatArray) {
+        val normalized = FloatArray(10) { i ->
+            if (i < bandsDb.size) bandsDb[i].coerceIn(-12f, 12f) else 0f
+        }
+        val clampedPreamp = preampDb.coerceIn(-12f, 12f)
+        eqEnabled = enabled
+        eqPreampDb = clampedPreamp
+        eqBandsDb = normalized
+        MarcyMediaSessionService.activeService?.setEqConfig(enabled, clampedPreamp, normalized)
     }
 
     private fun extractScaledArtwork(context: Context, uriString: String): ByteArray? {
@@ -203,6 +337,16 @@ object MarcyAudioBridge {
     fun emitCompleted() {
         val payload = JSObject().apply {
             put("kind", "completed")
+        }
+        eventSink?.invoke(payload)
+    }
+
+    fun emitTransitioned(uri: String, positionMs: Long, durationMs: Long) {
+        val payload = JSObject().apply {
+            put("kind", "transitioned")
+            put("uri", uri)
+            put("positionMs", positionMs)
+            put("durationMs", durationMs)
         }
         eventSink?.invoke(payload)
     }

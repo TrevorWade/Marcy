@@ -102,6 +102,22 @@ impl<R: Runtime> MarcyAudio<R> {
     }
 
     #[cfg(target_os = "android")]
+    pub fn list_folder_entries(&self, tree_uri: String) -> crate::Result<Vec<RawFileEntry>> {
+        let resp: RawFileListResponse = self
+            .handle
+            .run_mobile_plugin("listFolderEntries", FolderListRequest { tree_uri })?;
+        Ok(resp.files)
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn open_file_fd(&self, uri: String) -> crate::Result<i32> {
+        let resp: OpenFdResponse = self
+            .handle
+            .run_mobile_plugin("openFileFd", OpenFdRequest { uri })?;
+        Ok(resp.fd)
+    }
+
+    #[cfg(target_os = "android")]
     pub fn scan_mediastore_audio(&self) -> crate::Result<Vec<AudioFileEntry>> {
         let resp: FolderAudioListResponse = self
             .handle
@@ -169,6 +185,23 @@ impl<R: Runtime> MarcyAudio<R> {
     pub fn set_eq(&self, req: EqRequest) -> crate::Result<()> {
         self.handle
             .run_mobile_plugin::<serde_json::Value>("setEq", req)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn check_battery_optimization(&self) -> crate::Result<BatteryOptimizationStatus> {
+        self.handle
+            .run_mobile_plugin("checkBatteryOptimization", serde_json::json!({}))
+            .map_err(Into::into)
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn open_battery_optimization_settings(&self) -> crate::Result<()> {
+        self.handle
+            .run_mobile_plugin::<serde_json::Value>(
+                "openBatteryOptimizationSettings",
+                serde_json::json!({}),
+            )?;
         Ok(())
     }
 }

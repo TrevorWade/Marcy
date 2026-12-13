@@ -17,11 +17,47 @@ tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri-plugin-marcy-audio = { path = "../crates/tauri-plugin-marcy-audio" }
+lofty = "0.22"
+mp4ameta = "0.13"
+rusqlite = { version = "0.32", features = ["bundled"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+sha2 = "0.10"
+walkdir = "2"
+rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 symphonia = { version = "0.5", features = ["mp3", "flac", "ogg", "vorbis", "wav", "pcm", "isomp4", "aac", "alac"] }
 cpal = "0.15"
-lofty = "0.22"
 souvlaki = "0.8"
 rfd = "0.15"
-walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+
+[profile.dev.package.zune-core]
+opt-level = 3
+
+[profile.dev.package.png]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.fdeflate]
+opt-level = 3
+
+[profile.dev.package.image-webp]
+opt-level = 3
+
+[profile.dev.package.lofty]
+opt-level = 2
+
+[profile.dev.package.mp4ameta]
+opt-level = 2
