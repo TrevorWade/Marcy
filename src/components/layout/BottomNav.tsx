@@ -6,9 +6,9 @@ export function BottomNav() {
   const setRoute = useMarcyStore((s) => s.setRoute);
 
   const tabs: { id: AppRoute; label: string; icon: typeof Home }[] = [
-    { id: "home", label: "Home", icon: Home },
-    { id: "search", label: "Search", icon: Search },
     { id: "library", label: "Your Library", icon: Library },
+    { id: "search", label: "Search", icon: Search },
+    { id: "home", label: "Home", icon: Home },
   ];
 
   return (
