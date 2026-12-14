@@ -7,15 +7,17 @@
   </p>
 
   <p>
+    <a href="https://github.com/TrevorWade/Marcy/releases/latest"><img src="https://img.shields.io/github/v/release/TrevorWade/Marcy?style=for-the-badge&color=B91C1C&label=Release" alt="Latest Release" /></a>
     <img src="https://img.shields.io/badge/Tauri-v2-FFC131?style=for-the-badge&logo=tauri&logoColor=black" alt="Tauri v2" />
     <img src="https://img.shields.io/badge/Rust-Audio_%26_DB-000000?style=for-the-badge&logo=rust&logoColor=white" alt="Rust" />
     <img src="https://img.shields.io/badge/React-19_%2B_TypeScript-3178C6?style=for-the-badge&logo=react&logoColor=white" alt="React 19" />
     <img src="https://img.shields.io/badge/Android-Media3_%2B_ExoPlayer-34A853?style=for-the-badge&logo=android&logoColor=white" alt="Android Media3" />
     <img src="https://img.shields.io/badge/SQLite-FTS5-003B57?style=for-the-badge&logo=sqlite&logoColor=white" alt="SQLite FTS5" />
-    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-B91C1C?style=for-the-badge" alt="MIT License" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-7F1D1D?style=for-the-badge" alt="MIT License" /></a>
   </p>
 
   <p>
+    <a href="https://github.com/TrevorWade/Marcy/releases/latest">Downloads</a> •
     <a href="#features">Features</a> •
     <a href="#screenshots">Screenshots</a> •
     <a href="#architecture">Architecture</a> •
@@ -160,6 +162,8 @@ Marcy/
 ---
 
 ## Getting Started
+
+> **Prebuilt Downloads:** Grab the signed Android `.apk` and Windows `.exe` / `.msi` installers directly from the [GitHub Releases](https://github.com/TrevorWade/Marcy/releases/latest) page.
 
 ### Prerequisites
 - **Node.js 20+** and **Rust** (`rustup`)
