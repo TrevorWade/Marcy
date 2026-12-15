@@ -48,8 +48,9 @@ pub struct PersistedQueueState {
 
 pub use models::{
     classify_media_type, AlbumSummary, ArtistSummary, AudiobookProgress, BookmarkRecord,
-    ChapterRecord, FolderKind, FolderRecord, GroupedSearchResults, NewChapterInput, NewTrackInput,
-    RecentAudiobook, ScanProgressEvent, ScanSummary, TopSearchResult, TrackRecord,
+    ChapterRecord, FolderKind, FolderRecord, GroupedSearchResults, ImporterSettings,
+    NewChapterInput, NewTrackInput, RecentAudiobook, ScanProgressEvent, ScanSummary,
+    SpotifyImportRecord, TopSearchResult, TrackRecord,
 };
 
 pub struct Database {
@@ -1295,6 +1296,192 @@ impl Database {
         .map_err(|e| e.to_string())?;
         Ok(())
     }
+
+    pub fn get_importer_settings(&self) -> Result<ImporterSettings, String> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT download_root, audio_format, spotify_client_id, spotify_client_secret
+                 FROM importer_settings WHERE id = 1",
+                [],
+                |row| {
+                    Ok(ImporterSettings {
+                        download_root: row.get(0)?,
+                        audio_format: row.get(1)?,
+                        spotify_client_id: row.get(2)?,
+                        spotify_client_secret: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(row.unwrap_or_default())
+    }
+
+    pub fn save_importer_settings(
+        &self,
+        settings: &ImporterSettings,
+    ) -> Result<ImporterSettings, String> {
+        let format = settings.audio_format.trim().to_ascii_lowercase();
+        let normalized_format = match format.as_str() {
+            "mp3" | "m4a" | "flac" | "ogg" => format,
+            "" => "mp3".to_string(),
+            other => {
+                return Err(format!(
+                    "Unsupported audio format '{other}'. Use mp3, m4a, flac, or ogg."
+                ));
+            }
+        };
+        let normalized = ImporterSettings {
+            download_root: settings.download_root.trim().to_string(),
+            audio_format: normalized_format,
+            spotify_client_id: settings.spotify_client_id.trim().to_string(),
+            spotify_client_secret: settings.spotify_client_secret.trim().to_string(),
+        };
+        let now = unix_now_secs();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO importer_settings (
+                id, download_root, audio_format, spotify_client_id, spotify_client_secret, updated_at
+             ) VALUES (1, ?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                download_root = excluded.download_root,
+                audio_format = excluded.audio_format,
+                spotify_client_id = excluded.spotify_client_id,
+                spotify_client_secret = excluded.spotify_client_secret,
+                updated_at = excluded.updated_at",
+            params![
+                normalized.download_root,
+                normalized.audio_format,
+                normalized.spotify_client_id,
+                normalized.spotify_client_secret,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(normalized)
+    }
+
+    fn row_to_spotify_import(row: &Row<'_>) -> rusqlite::Result<SpotifyImportRecord> {
+        Ok(SpotifyImportRecord {
+            id: row.get(0)?,
+            folder_id: row.get(1)?,
+            canonical_key: row.get(2)?,
+            spotify_url: row.get(3)?,
+            kind: row.get(4)?,
+            title: row.get(5)?,
+            thumbnail_url: row.get(6)?,
+            last_synced_at: row.get(7)?,
+            last_added_count: row.get::<_, i64>(8)?.max(0) as u32,
+            last_skipped_count: row.get::<_, i64>(9)?.max(0) as u32,
+            created_at: row.get(10)?,
+        })
+    }
+
+    pub fn list_spotify_imports(&self) -> Result<Vec<SpotifyImportRecord>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, folder_id, canonical_key, spotify_url, kind, title, thumbnail_url,
+                        last_synced_at, last_added_count, last_skipped_count, created_at
+                 FROM spotify_imports
+                 ORDER BY COALESCE(last_synced_at, created_at) DESC, id DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], Self::row_to_spotify_import)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn find_spotify_import_by_key(
+        &self,
+        canonical_key: &str,
+    ) -> Result<Option<SpotifyImportRecord>, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, folder_id, canonical_key, spotify_url, kind, title, thumbnail_url,
+                    last_synced_at, last_added_count, last_skipped_count, created_at
+             FROM spotify_imports WHERE canonical_key = ?1",
+            params![canonical_key],
+            Self::row_to_spotify_import,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn find_spotify_import_by_folder(
+        &self,
+        folder_id: i64,
+    ) -> Result<Option<SpotifyImportRecord>, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, folder_id, canonical_key, spotify_url, kind, title, thumbnail_url,
+                    last_synced_at, last_added_count, last_skipped_count, created_at
+             FROM spotify_imports WHERE folder_id = ?1",
+            params![folder_id],
+            Self::row_to_spotify_import,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_spotify_import(
+        &self,
+        folder_id: i64,
+        canonical_key: &str,
+        spotify_url: &str,
+        kind: &str,
+        title: &str,
+        thumbnail_url: Option<&str>,
+        added_count: u32,
+        skipped_count: u32,
+    ) -> Result<SpotifyImportRecord, String> {
+        let now = unix_now_secs();
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO spotify_imports (
+                    folder_id, canonical_key, spotify_url, kind, title, thumbnail_url,
+                    last_synced_at, last_added_count, last_skipped_count, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?7)
+                 ON CONFLICT(canonical_key) DO UPDATE SET
+                    folder_id = excluded.folder_id,
+                    spotify_url = excluded.spotify_url,
+                    kind = excluded.kind,
+                    title = excluded.title,
+                    thumbnail_url = COALESCE(excluded.thumbnail_url, spotify_imports.thumbnail_url),
+                    last_synced_at = excluded.last_synced_at,
+                    last_added_count = excluded.last_added_count,
+                    last_skipped_count = excluded.last_skipped_count",
+                params![
+                    folder_id,
+                    canonical_key,
+                    spotify_url,
+                    kind,
+                    title,
+                    thumbnail_url,
+                    now,
+                    added_count as i64,
+                    skipped_count as i64
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        self.find_spotify_import_by_key(canonical_key)?
+            .ok_or_else(|| "Failed to load saved Spotify import record".to_string())
+    }
+
+    pub fn clear_importer_data(&self) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM spotify_imports", [])
+            .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM importer_settings", [])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
 }
 
 pub fn build_fts_prefix_query(raw: &str) -> Option<String> {
@@ -1611,5 +1798,97 @@ mod tests {
 
         let cleared = db.set_folder_custom_art(f.id, None).unwrap();
         assert!(cleared.custom_art_hash.is_none());
+    }
+
+    #[test]
+    fn importer_settings_and_spotify_imports_round_trip_and_cascade() {
+        let db = Database::open_in_memory().unwrap();
+        let defaults = db.get_importer_settings().unwrap();
+        assert_eq!(defaults.audio_format, "mp3");
+        assert!(defaults.download_root.is_empty());
+
+        let saved = db
+            .save_importer_settings(&ImporterSettings {
+                download_root: " C:/Music/Imports ".into(),
+                audio_format: "FLAC".into(),
+                spotify_client_id: " cid ".into(),
+                spotify_client_secret: " sec ".into(),
+            })
+            .unwrap();
+        assert_eq!(saved.download_root, "C:/Music/Imports");
+        assert_eq!(saved.audio_format, "flac");
+        assert_eq!(saved.spotify_client_id, "cid");
+        assert_eq!(saved.spotify_client_secret, "sec");
+
+        assert!(db
+            .save_importer_settings(&ImporterSettings {
+                audio_format: "wav".into(),
+                ..Default::default()
+            })
+            .is_err());
+
+        let folder = db
+            .upsert_folder("C:/Music/Imports/Road Trip", "Road Trip", FolderKind::Music)
+            .unwrap();
+        let rec = db
+            .upsert_spotify_import(
+                folder.id,
+                "playlist:37i9dQZF1DXcBWIGoYBM5M",
+                "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M",
+                "playlist",
+                "Road Trip",
+                Some("https://i.scdn.co/image/test"),
+                12,
+                0,
+            )
+            .unwrap();
+        assert_eq!(rec.folder_id, folder.id);
+        assert_eq!(rec.last_added_count, 12);
+
+        // Re-sync updates counts and keeps same record
+        let updated = db
+            .upsert_spotify_import(
+                folder.id,
+                "playlist:37i9dQZF1DXcBWIGoYBM5M",
+                "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M",
+                "playlist",
+                "Road Trip 2026",
+                None,
+                3,
+                12,
+            )
+            .unwrap();
+        assert_eq!(updated.id, rec.id);
+        assert_eq!(updated.last_added_count, 3);
+        assert_eq!(updated.last_skipped_count, 12);
+        assert_eq!(
+            updated.thumbnail_url.as_deref(),
+            Some("https://i.scdn.co/image/test")
+        );
+        assert!(db
+            .find_spotify_import_by_folder(folder.id)
+            .unwrap()
+            .is_some());
+
+        // clear_importer_data wipes importer tables while leaving folders intact
+        db.clear_importer_data().unwrap();
+        assert!(db.list_spotify_imports().unwrap().is_empty());
+        assert_eq!(db.get_importer_settings().unwrap().audio_format, "mp3");
+        assert!(db.get_folder(folder.id).unwrap().is_some());
+
+        // Re-insert and verify folder cascade still removes spotify_imports row
+        db.upsert_spotify_import(
+            folder.id,
+            "playlist:37i9dQZF1DXcBWIGoYBM5M",
+            "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M",
+            "playlist",
+            "Road Trip 2026",
+            None,
+            1,
+            0,
+        )
+        .unwrap();
+        db.remove_folder(folder.id).unwrap();
+        assert!(db.list_spotify_imports().unwrap().is_empty());
     }
 }

@@ -125,6 +125,31 @@ pub fn initialize_schema(conn: &Connection) -> rusqlite::Result<()> {
             offset_ms INTEGER NOT NULL DEFAULT 0,
             fetched_at INTEGER NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS importer_settings (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            download_root TEXT NOT NULL DEFAULT '',
+            audio_format TEXT NOT NULL DEFAULT 'mp3',
+            spotify_client_id TEXT NOT NULL DEFAULT '',
+            spotify_client_secret TEXT NOT NULL DEFAULT '',
+            updated_at INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS spotify_imports (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            folder_id INTEGER NOT NULL UNIQUE REFERENCES folders(id) ON DELETE CASCADE,
+            canonical_key TEXT NOT NULL UNIQUE,
+            spotify_url TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            title TEXT NOT NULL,
+            thumbnail_url TEXT,
+            last_synced_at INTEGER,
+            last_added_count INTEGER NOT NULL DEFAULT 0,
+            last_skipped_count INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_spotify_imports_key ON spotify_imports(canonical_key);
         ",
     )?;
 

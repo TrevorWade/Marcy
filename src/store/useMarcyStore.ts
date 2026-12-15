@@ -57,6 +57,20 @@ import {
   setFolderKind,
   toAudioTrackItem,
 } from "../api/library";
+import {
+  type ImporterSettings,
+  type ImporterStatus,
+  type SpotifyImportProgressEvent,
+  type SpotifyImportRecord,
+  type SpotifySetupProgressEvent,
+  type SpotifyTrackEvent,
+  checkImporterStatus,
+  getImporterSettings,
+  listSpotifyImports,
+  onSpotifyImportProgress,
+  onSpotifySetupProgress,
+  resyncSpotifyFolder,
+} from "../api/importer";
 import { findActiveChapter } from "../utils/chapters";
 import {
   type QueueSnapshot,
@@ -107,6 +121,9 @@ interface MarcyState {
   lyricsOpen: boolean;
   chaptersTrack: TrackRecord | null;
   diagnosticsOpen: boolean;
+  spotifyImportOpen: boolean;
+
+  // App & Permissions
 
   // App & Permissions
   appInfo: AppInfo | null;
@@ -123,6 +140,13 @@ interface MarcyState {
   albums: AlbumSummary[];
   recentBooks: RecentAudiobook[];
   recentlyPlayed: TrackRecord[];
+  spotifyImports: SpotifyImportRecord[];
+  importerStatus: ImporterStatus | null;
+  importerSettings: ImporterSettings | null;
+  spotifyImportProgress: SpotifyImportProgressEvent | null;
+  spotifyImportEvents: SpotifyTrackEvent[];
+  spotifyImportLogs: string[];
+  spotifySetupProgress: SpotifySetupProgressEvent | null;
   scanProgress: ScanProgressEvent | null;
   scanning: boolean;
   notice: string | null;
@@ -215,6 +239,12 @@ interface MarcyState {
   openChaptersForTrack: (track: TrackRecord | null) => void;
   openChaptersForCurrent: () => void;
   setDiagnosticsOpen: (open: boolean) => void;
+  setSpotifyImportOpen: (open: boolean) => void;
+  refreshImporterState: () => Promise<void>;
+  setImporterSettingsState: (settings: ImporterSettings) => void;
+  setImporterStatusState: (status: ImporterStatus) => void;
+  syncSpotifyPlaylist: (folderId: number) => Promise<void>;
+  clearSpotifyImportProgress: () => void;
   setQueueSwipeRightEnabled: (enabled: boolean) => void;
   setQueueSwipeLeftEnabled: (enabled: boolean) => void;
   closeAllDrawers: () => void;
@@ -409,6 +439,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
     lyricsOpen: false,
     chaptersTrack: null,
     diagnosticsOpen: false,
+    spotifyImportOpen: false,
 
     appInfo: null,
     permissions: null,
@@ -423,6 +454,13 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
     albums: [],
     recentBooks: [],
     recentlyPlayed: [],
+    spotifyImports: [],
+    importerStatus: null,
+    importerSettings: null,
+    spotifyImportProgress: null,
+    spotifyImportEvents: [],
+    spotifyImportLogs: [],
+    spotifySetupProgress: null,
     scanProgress: null,
     scanning: false,
     notice: null,
@@ -475,6 +513,46 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           unlisteners.push(
             await onLibraryUpdated(() => {
               if (!cancelled) {
+                void get().refreshLibrary();
+              }
+            })
+          );
+          unlisteners.push(
+            await onSpotifySetupProgress((evt) => {
+              if (!cancelled) {
+                set({ spotifySetupProgress: evt });
+              }
+            })
+          );
+          unlisteners.push(
+            await onSpotifyImportProgress((evt) => {
+              if (cancelled) return;
+              const prevJobId = get().spotifyImportProgress?.jobId ?? null;
+              const isNewJob = prevJobId !== evt.jobId;
+              set((s) => {
+                const baseEvents = isNewJob ? [] : s.spotifyImportEvents;
+                const baseLogs = isNewJob ? [] : s.spotifyImportLogs;
+                const nextEvents = evt.recentEvent
+                  ? [evt.recentEvent, ...baseEvents].slice(0, 5000)
+                  : baseEvents;
+                const nextLogs = evt.logLine
+                  ? [...baseLogs, evt.logLine].slice(-150)
+                  : baseLogs;
+                return {
+                  spotifyImportProgress: evt,
+                  spotifyImportEvents: nextEvents,
+                  spotifyImportLogs: nextLogs,
+                };
+              });
+              if (evt.phase === "done") {
+                void get().refreshLibrary();
+                set({
+                  notice:
+                    evt.skippedCount > 0
+                      ? `Imported "${evt.playlistTitle}": ${evt.downloadedCount} new · ${evt.skippedCount} skipped`
+                      : `Imported "${evt.playlistTitle}": ${evt.downloadedCount} song(s) ready`,
+                });
+              } else if (evt.phase === "cancelled") {
                 void get().refreshLibrary();
               }
             })
@@ -550,15 +628,23 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
 
     refreshLibrary: async () => {
       try {
-        const [folders, tracks, artists, albums, recentBooks, recentlyPlayed] =
-          await Promise.all([
-            listFolders(),
-            getLibraryTracks(null),
-            getLibraryArtists(),
-            getLibraryAlbums(),
-            listRecentAudiobooks(12),
-            listRecentlyPlayed(16),
-          ]);
+        const [
+          folders,
+          tracks,
+          artists,
+          albums,
+          recentBooks,
+          recentlyPlayed,
+          spotifyImports,
+        ] = await Promise.all([
+          listFolders(),
+          getLibraryTracks(null),
+          getLibraryArtists(),
+          getLibraryAlbums(),
+          listRecentAudiobooks(12),
+          listRecentlyPlayed(16),
+          listSpotifyImports().catch(() => []),
+        ]);
         const tracksByUri: Record<string, TrackRecord> = {};
         for (const t of tracks) {
           tracksByUri[t.uri] = t;
@@ -571,6 +657,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           albums,
           recentBooks,
           recentlyPlayed,
+          spotifyImports,
         });
         const curUri = get().playback?.currentTrack?.uri ?? null;
         if (curUri) {
@@ -1173,6 +1260,10 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
       }),
     handleBack: () => {
       const s = get();
+      if (s.spotifyImportOpen) {
+        set({ spotifyImportOpen: false });
+        return true;
+      }
       if (s.diagnosticsOpen) {
         set({ diagnosticsOpen: false });
         return true;
@@ -1233,6 +1324,47 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
       if (rec) set({ chaptersTrack: rec });
     },
     setDiagnosticsOpen: (open) => set({ diagnosticsOpen: open }),
+    setSpotifyImportOpen: (open) => {
+      set({ spotifyImportOpen: open });
+      if (open && !get().isAndroid) {
+        void get().refreshImporterState();
+      }
+    },
+    refreshImporterState: async () => {
+      try {
+        const [status, settings, imports] = await Promise.all([
+          checkImporterStatus(),
+          getImporterSettings(),
+          listSpotifyImports().catch(() => get().spotifyImports),
+        ]);
+        set({
+          importerStatus: status,
+          importerSettings: settings,
+          spotifyImports: imports,
+        });
+      } catch {
+        // non-critical background check
+      }
+    },
+    setImporterSettingsState: (settings) => set({ importerSettings: settings }),
+    setImporterStatusState: (status) => set({ importerStatus: status }),
+    syncSpotifyPlaylist: async (folderId) => {
+      set({ spotifyImportOpen: true, error: null });
+      if (!get().isAndroid) {
+        void get().refreshImporterState();
+      }
+      try {
+        await resyncSpotifyFolder(folderId);
+      } catch (err) {
+        set({ error: errorMessage(err) });
+      }
+    },
+    clearSpotifyImportProgress: () =>
+      set({
+        spotifyImportProgress: null,
+        spotifyImportEvents: [],
+        spotifyImportLogs: [],
+      }),
     setQueueSwipeRightEnabled: (enabled) => {
       writeBoolPref(PREF_SWIPE_RIGHT, enabled);
       set({ queueSwipeRightEnabled: enabled });
@@ -1249,6 +1381,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
         lyricsOpen: false,
         chaptersTrack: null,
         diagnosticsOpen: false,
+        spotifyImportOpen: false,
       }),
     setNotice: (msg) => set({ notice: msg }),
     setError: (msg) => set({ error: msg }),

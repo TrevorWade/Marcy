@@ -7,6 +7,7 @@ import { Sidebar } from "./components/layout/Sidebar";
 import { AudioSettingsModal } from "./components/player/AudioSettingsModal";
 import { ChaptersBookmarksDrawer } from "./components/player/ChaptersBookmarksDrawer";
 import { DiagnosticsModal } from "./components/player/DiagnosticsModal";
+import { SpotifyImportModal } from "./components/importer/SpotifyImportModal";
 import { LyricsDrawer } from "./components/player/LyricsDrawer";
 import { NowPlayingSheet } from "./components/player/NowPlayingSheet";
 import { QueueDrawer } from "./components/player/QueueDrawer";
@@ -68,6 +69,7 @@ export function App() {
       <LyricsDrawer />
       <ChaptersBookmarksDrawer />
       <DiagnosticsModal />
+      <SpotifyImportModal />
     </div>
   );
 }

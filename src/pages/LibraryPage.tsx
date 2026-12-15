@@ -8,6 +8,7 @@ import {
   BookOpen,
   Camera,
   CheckCircle2,
+  Download,
   FolderPlus,
   ListEnd,
   ListPlus,
@@ -53,6 +54,7 @@ export function LibraryPage() {
   const albums = useMarcyStore((s) => s.albums);
   const artists = useMarcyStore((s) => s.artists);
   const folders = useMarcyStore((s) => s.folders);
+  const spotifyImports = useMarcyStore((s) => s.spotifyImports);
   const recentBooks = useMarcyStore((s) => s.recentBooks);
   const permissions = useMarcyStore((s) => s.permissions);
   const isAndroid = useMarcyStore((s) => s.isAndroid);
@@ -84,6 +86,8 @@ export function LibraryPage() {
   );
   const openBatterySettings = useMarcyStore((s) => s.openBatterySettings);
   const setDiagnosticsOpen = useMarcyStore((s) => s.setDiagnosticsOpen);
+  const setSpotifyImportOpen = useMarcyStore((s) => s.setSpotifyImportOpen);
+  const syncSpotifyPlaylist = useMarcyStore((s) => s.syncSpotifyPlaylist);
   const setPlaylistCustomCover = useMarcyStore(
     (s) => s.setPlaylistCustomCover
   );
@@ -116,6 +120,14 @@ export function LibraryPage() {
     [folders, tracks]
   );
 
+  const spotifyImportByFolderId = useMemo(() => {
+    const map = new Map<number, (typeof spotifyImports)[number]>();
+    for (const imp of spotifyImports) {
+      map.set(imp.folderId, imp);
+    }
+    return map;
+  }, [spotifyImports]);
+
   const selectedPlaylist = useMemo(() => {
     if (selectedPlaylistFolderId === null) return null;
     return (
@@ -123,6 +135,10 @@ export function LibraryPage() {
       null
     );
   }, [folderPlaylists, selectedPlaylistFolderId]);
+
+  const selectedPlaylistSpotify = selectedPlaylist
+    ? spotifyImportByFolderId.get(selectedPlaylist.folder.id) ?? null
+    : null;
 
   const progressByBookId = useMemo(() => {
     const map = new Map<number, (typeof recentBooks)[number]["progress"]>();
@@ -336,10 +352,15 @@ export function LibraryPage() {
 
             <div className="mt-2 flex items-center justify-between gap-3">
               <div className="min-w-0">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <span className="text-xs font-semibold text-[#F87171]">
                     Folder Playlist
                   </span>
+                  {selectedPlaylistSpotify && (
+                    <span className="rounded-full border border-emerald-500/30 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-emerald-300">
+                      Spotify
+                    </span>
+                  )}
                   {selectedPlaylist.customArtHash && (
                     <button
                       type="button"
@@ -365,6 +386,20 @@ export function LibraryPage() {
               </div>
 
               <div className="flex shrink-0 items-center gap-3">
+                {!isAndroid && selectedPlaylistSpotify && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void syncSpotifyPlaylist(selectedPlaylist.folder.id)
+                    }
+                    className="flex h-11 items-center gap-1.5 rounded-full border border-[#2A1619] bg-[#161012] px-3.5 text-xs font-bold text-white transition hover:bg-[#24181B]"
+                    title="Check Spotify for new songs (skips existing)"
+                  >
+                    <RefreshCw size={15} className="text-[#F87171]" />
+                    <span>Sync</span>
+                  </button>
+                )}
+
                 <button
                   type="button"
                   disabled={selectedPlaylist.tracks.length === 0}
@@ -730,73 +765,105 @@ export function LibraryPage() {
         </div>
       ) : libraryTab === "playlists" ? (
         /* Folder Playlists Grid */
-        <div className="flex-1 overflow-y-auto px-4 pt-4 pb-8 md:px-8 marcy-scroll">
+        <div className="flex-1 overflow-y-auto px-4 pt-4 pb-8 md:px-8 marcy-scroll space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-[#A1A1AA]">
+              {pluralize(folderPlaylists.length, "playlist")}
+            </span>
+            <button
+              type="button"
+              onClick={() => setSpotifyImportOpen(true)}
+              className="flex min-h-[40px] items-center gap-2 rounded-full border border-[#2A1619] bg-[#110C0D] px-4 text-xs font-bold text-white transition hover:bg-[#161012]"
+            >
+              <Download size={14} className="text-[#EF4444]" />
+              <span>Import from Spotify</span>
+            </button>
+          </div>
+
           {folderPlaylists.length === 0 ? (
-            <div className="rounded-2xl border border-[#2A1619] bg-[#110C0D] p-6 text-center">
-              <div className="text-sm font-semibold text-white">
-                No music folder playlists yet
+            <div className="rounded-2xl border border-[#2A1619] bg-[#110C0D] p-6 text-center space-y-3">
+              <div>
+                <div className="text-sm font-semibold text-white">
+                  No music folder playlists yet
+                </div>
+                <p className="mt-1 text-xs text-[#A1A1AA]">
+                  Each music folder you add in{" "}
+                  <button
+                    type="button"
+                    onClick={() => setLibraryTab("folders")}
+                    className="font-semibold text-[#F87171] underline"
+                  >
+                    Folders
+                  </button>{" "}
+                  becomes a playlist automatically — or import one from Spotify.
+                </p>
               </div>
-              <p className="mt-1 text-xs text-[#A1A1AA]">
-                Each music folder you add in{" "}
-                <button
-                  type="button"
-                  onClick={() => setLibraryTab("folders")}
-                  className="font-semibold text-[#F87171] underline"
-                >
-                  Folders
-                </button>{" "}
-                becomes a playlist automatically.
-              </p>
+              <button
+                type="button"
+                onClick={() => setSpotifyImportOpen(true)}
+                className="inline-flex min-h-[42px] items-center gap-2 rounded-xl bg-[#B91C1C] px-4 text-xs font-bold text-white transition hover:bg-[#991B1B]"
+              >
+                <Download size={15} />
+                <span>Import from Spotify</span>
+              </button>
             </div>
           ) : (
             <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 lg:grid-cols-5">
-              {folderPlaylists.map((pl) => (
-                <div
-                  key={pl.folder.id}
-                  className="rounded-2xl border border-[#2A1619] bg-[#110C0D] p-3 transition hover:bg-[#161012]"
-                >
-                  <div className="relative">
+              {folderPlaylists.map((pl) => {
+                const isSpotify = spotifyImportByFolderId.has(pl.folder.id);
+                return (
+                  <div
+                    key={pl.folder.id}
+                    className="rounded-2xl border border-[#2A1619] bg-[#110C0D] p-3 transition hover:bg-[#161012]"
+                  >
+                    <div className="relative">
+                      <button
+                        type="button"
+                        onClick={() => openPlaylist(pl.folder.id)}
+                        className="block w-full text-left"
+                      >
+                        <PlaylistCoverGrid
+                          artHashes={pl.artHashes}
+                          customArtHash={pl.customArtHash}
+                          className="aspect-square w-full"
+                          iconSize={34}
+                          rounded="xl"
+                        />
+                      </button>
+                      {isSpotify && (
+                        <span className="pointer-events-none absolute left-2 top-2 rounded-full border border-emerald-500/40 bg-black/75 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-emerald-300 backdrop-blur-sm">
+                          Spotify
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        disabled={pl.tracks.length === 0}
+                        onClick={() =>
+                          void shuffleContext(pl.tracks, pl.folder.name)
+                        }
+                        className="absolute bottom-2 right-2 flex h-10 w-10 items-center justify-center rounded-full bg-[#B91C1C] text-white shadow-lg transition hover:bg-[#991B1B] active:scale-95 disabled:opacity-40"
+                        title={`True Shuffle ${pl.folder.name}`}
+                        aria-label={`Shuffle ${pl.folder.name}`}
+                      >
+                        <Shuffle size={16} />
+                      </button>
+                    </div>
                     <button
                       type="button"
                       onClick={() => openPlaylist(pl.folder.id)}
-                      className="block w-full text-left"
+                      className="mt-2.5 block w-full text-left"
                     >
-                      <PlaylistCoverGrid
-                        artHashes={pl.artHashes}
-                        customArtHash={pl.customArtHash}
-                        className="aspect-square w-full"
-                        iconSize={34}
-                        rounded="xl"
-                      />
-                    </button>
-                    <button
-                      type="button"
-                      disabled={pl.tracks.length === 0}
-                      onClick={() =>
-                        void shuffleContext(pl.tracks, pl.folder.name)
-                      }
-                      className="absolute bottom-2 right-2 flex h-10 w-10 items-center justify-center rounded-full bg-[#B91C1C] text-white shadow-lg transition hover:bg-[#991B1B] active:scale-95 disabled:opacity-40"
-                      title={`True Shuffle ${pl.folder.name}`}
-                      aria-label={`Shuffle ${pl.folder.name}`}
-                    >
-                      <Shuffle size={16} />
+                      <div className="truncate text-sm font-bold text-white">
+                        {pl.folder.name}
+                      </div>
+                      <div className="truncate text-xs text-[#A1A1AA]">
+                        {pluralize(pl.tracks.length, "song")} ·{" "}
+                        {formatLongDuration(pl.totalDurationMs)}
+                      </div>
                     </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => openPlaylist(pl.folder.id)}
-                    className="mt-2.5 block w-full text-left"
-                  >
-                    <div className="truncate text-sm font-bold text-white">
-                      {pl.folder.name}
-                    </div>
-                    <div className="truncate text-xs text-[#A1A1AA]">
-                      {pluralize(pl.tracks.length, "song")} ·{" "}
-                      {formatLongDuration(pl.totalDurationMs)}
-                    </div>
-                  </button>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -1140,6 +1207,14 @@ export function LibraryPage() {
             >
               <BookOpen size={17} className="text-[#F87171]" />
               <span>Add Audiobook Folder</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSpotifyImportOpen(true)}
+              className="flex min-h-[48px] items-center gap-2 rounded-xl border border-[#2A1619] bg-[#110C0D] px-4 text-sm font-semibold text-white transition hover:bg-[#161012]"
+            >
+              <Download size={17} className="text-[#EF4444]" />
+              <span>Import from Spotify</span>
             </button>
             {isAndroid && (
               <button

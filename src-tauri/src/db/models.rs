@@ -211,3 +211,39 @@ pub struct ScanProgressEvent {
     pub scanned: usize,
     pub total: usize,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImporterSettings {
+    pub download_root: String,
+    pub audio_format: String,
+    pub spotify_client_id: String,
+    pub spotify_client_secret: String,
+}
+
+impl Default for ImporterSettings {
+    fn default() -> Self {
+        Self {
+            download_root: String::new(),
+            audio_format: "mp3".to_string(),
+            spotify_client_id: String::new(),
+            spotify_client_secret: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpotifyImportRecord {
+    pub id: i64,
+    pub folder_id: i64,
+    pub canonical_key: String,
+    pub spotify_url: String,
+    pub kind: String,
+    pub title: String,
+    pub thumbnail_url: Option<String>,
+    pub last_synced_at: Option<i64>,
+    pub last_added_count: u32,
+    pub last_skipped_count: u32,
+    pub created_at: i64,
+}

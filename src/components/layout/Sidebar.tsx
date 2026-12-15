@@ -2,6 +2,7 @@ import {
   Activity,
   BookOpen,
   Disc3,
+  Download,
   FolderOpen,
   Home,
   Library,
@@ -34,6 +35,14 @@ export function Sidebar() {
   const setAudioSettingsOpen = useMarcyStore((s) => s.setAudioSettingsOpen);
   const rescanAll = useMarcyStore((s) => s.rescanAll);
   const setDiagnosticsOpen = useMarcyStore((s) => s.setDiagnosticsOpen);
+  const setSpotifyImportOpen = useMarcyStore((s) => s.setSpotifyImportOpen);
+  const spotifyImportProgress = useMarcyStore((s) => s.spotifyImportProgress);
+  const importingSpotify = Boolean(
+    spotifyImportProgress &&
+      ["resolving", "downloading", "scanning"].includes(
+        spotifyImportProgress.phase
+      )
+  );
 
   const navItems: { id: AppRoute; label: string; icon: typeof Home }[] = [
     { id: "home", label: "Home", icon: Home },
@@ -110,6 +119,25 @@ export function Sidebar() {
             <span className="rounded-full bg-black/30 px-2 py-0.5 text-[11px] font-semibold">
               {musicCount}
             </span>
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setSpotifyImportOpen(true)}
+          className="mt-2 flex min-h-[42px] w-full items-center justify-center gap-2 rounded-full border border-[#2A1619] bg-[#110C0D] px-4 text-xs font-bold text-white transition hover:bg-[#161012]"
+        >
+          <Download
+            size={15}
+            className={
+              importingSpotify ? "animate-bounce text-[#EF4444]" : "text-[#EF4444]"
+            }
+          />
+          <span className="truncate">
+            {importingSpotify ? "Importing Spotify..." : "Import from Spotify"}
+          </span>
+          {importingSpotify && (
+            <span className="h-2 w-2 rounded-full bg-[#EF4444]" />
           )}
         </button>
       </div>

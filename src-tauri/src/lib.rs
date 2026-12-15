@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod db;
+pub mod importer;
 pub mod lyrics;
 pub mod queue;
 pub mod scanner;
@@ -17,8 +18,10 @@ use audio::{
 };
 use db::{
     AlbumSummary, ArtistSummary, AudiobookProgress, BookmarkRecord, ChapterRecord, Database,
-    FolderKind, FolderRecord, GroupedSearchResults, RecentAudiobook, ScanSummary, TrackRecord,
+    FolderKind, FolderRecord, GroupedSearchResults, ImporterSettings, RecentAudiobook, ScanSummary,
+    SpotifyImportRecord, TrackRecord,
 };
+use importer::{ImporterStatus, SpotifyImporter, SpotifyUrlPreview, UninstallImporterResult};
 use queue::QueueSnapshot;
 use scanner::ArtCache;
 
@@ -636,6 +639,109 @@ fn queue_set_repeat(
     controller.set_repeat(mode)
 }
 
+#[tauri::command]
+async fn check_importer_status(app: AppHandle<Wry>) -> Result<ImporterStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || importer::check_importer_status(&app))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn install_importer_tools(
+    app: AppHandle<Wry>,
+    importer: State<'_, Arc<SpotifyImporter>>,
+) -> Result<ImporterStatus, String> {
+    importer::install_importer_tools(app, importer.inner().clone()).await
+}
+
+#[tauri::command]
+async fn uninstall_importer_tools(
+    app: AppHandle<Wry>,
+    db: State<'_, Arc<Database>>,
+    importer: State<'_, Arc<SpotifyImporter>>,
+) -> Result<UninstallImporterResult, String> {
+    importer::uninstall_importer_tools(app, db.inner().clone(), importer.inner().clone()).await
+}
+
+#[tauri::command]
+fn get_importer_settings(db: State<'_, Arc<Database>>) -> Result<ImporterSettings, String> {
+    db.get_importer_settings()
+}
+
+#[tauri::command]
+fn save_importer_settings(
+    db: State<'_, Arc<Database>>,
+    settings: ImporterSettings,
+) -> Result<ImporterSettings, String> {
+    db.save_importer_settings(&settings)
+}
+
+#[tauri::command]
+fn list_spotify_imports(db: State<'_, Arc<Database>>) -> Result<Vec<SpotifyImportRecord>, String> {
+    importer::list_imports(&db)
+}
+
+#[tauri::command]
+async fn preview_spotify_url(
+    db: State<'_, Arc<Database>>,
+    url: String,
+) -> Result<SpotifyUrlPreview, String> {
+    importer::preview_spotify_url(db.inner(), &url).await
+}
+
+#[tauri::command]
+async fn start_spotify_import(
+    app: AppHandle<Wry>,
+    db: State<'_, Arc<Database>>,
+    art_cache: State<'_, Arc<ArtCache>>,
+    importer: State<'_, Arc<SpotifyImporter>>,
+    url: String,
+) -> Result<u64, String> {
+    importer::start_spotify_import(
+        app,
+        db.inner().clone(),
+        art_cache.inner().clone(),
+        importer.inner().clone(),
+        url,
+        None,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn resync_spotify_folder(
+    app: AppHandle<Wry>,
+    db: State<'_, Arc<Database>>,
+    art_cache: State<'_, Arc<ArtCache>>,
+    importer: State<'_, Arc<SpotifyImporter>>,
+    folder_id: i64,
+) -> Result<u64, String> {
+    let rec = db
+        .find_spotify_import_by_folder(folder_id)?
+        .ok_or_else(|| "This playlist is not linked to a Spotify URL.".to_string())?;
+    importer::start_spotify_import(
+        app,
+        db.inner().clone(),
+        art_cache.inner().clone(),
+        importer.inner().clone(),
+        rec.spotify_url,
+        Some(folder_id),
+    )
+    .await
+}
+
+#[tauri::command]
+fn cancel_spotify_import(importer: State<'_, Arc<SpotifyImporter>>) -> Result<bool, String> {
+    importer::cancel_spotify_import(&importer)
+}
+
+#[tauri::command]
+async fn read_clipboard_text() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(importer::read_clipboard_text)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -687,6 +793,7 @@ pub fn run() {
 
             app.manage(db.clone());
             app.manage(art_cache);
+            app.manage(Arc::new(SpotifyImporter::new()));
 
             #[cfg(target_os = "android")]
             let backend: Arc<dyn audio::AudioBackend> = {
@@ -764,6 +871,17 @@ pub fn run() {
             queue_jump_to,
             queue_set_shuffle,
             queue_set_repeat,
+            check_importer_status,
+            install_importer_tools,
+            uninstall_importer_tools,
+            get_importer_settings,
+            save_importer_settings,
+            list_spotify_imports,
+            preview_spotify_url,
+            start_spotify_import,
+            resync_spotify_folder,
+            cancel_spotify_import,
+            read_clipboard_text,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
