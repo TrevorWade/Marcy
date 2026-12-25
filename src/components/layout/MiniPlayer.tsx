@@ -1,13 +1,14 @@
 import { useMemo, useRef } from "react";
 import { Pause, Play, SkipForward } from "lucide-react";
 import { useMarcyStore } from "../../store/useMarcyStore";
+import { usePlaybackClockStore } from "../../store/usePlaybackClockStore";
 import { findActiveChapter, formatChapterDisplay } from "../../utils/chapters";
 import { TrackArtwork } from "../common/TrackArtwork";
 
 export function MiniPlayer() {
   const playback = useMarcyStore((s) => s.playback);
   const currentChapters = useMarcyStore((s) => s.currentChapters);
-  const displayPositionMs = useMarcyStore((s) => s.displayPositionMs);
+  const displayPositionMs = usePlaybackClockStore((s) => s.displayPositionMs);
   const tracksByUri = useMarcyStore((s) => s.tracksByUri);
   const setNowPlayingOpen = useMarcyStore((s) => s.setNowPlayingOpen);
   const togglePlayPause = useMarcyStore((s) => s.togglePlayPause);
@@ -131,8 +132,8 @@ export function MiniPlayer() {
 
         <div className="h-[2px] w-full bg-white/15">
           <div
-            className="h-full bg-[#EF4444] transition-all duration-100"
-            style={{ width: `${pct}%` }}
+            className="h-full w-full origin-left bg-[#EF4444] transition-transform duration-100"
+            style={{ transform: `scaleX(${Math.min(1, Math.max(0, pct / 100))})` }}
           />
         </div>
       </div>

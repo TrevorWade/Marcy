@@ -13,6 +13,7 @@ import {
   getTrackLyrics,
 } from "../../api/lyrics";
 import { useMarcyStore } from "../../store/useMarcyStore";
+import { usePlaybackClockStore } from "../../store/usePlaybackClockStore";
 
 function sourceBadgeLabel(source: LyricsSource): string {
   switch (source) {
@@ -31,8 +32,13 @@ function sourceBadgeLabel(source: LyricsSource): string {
 
 export function LyricsDrawer() {
   const open = useMarcyStore((s) => s.lyricsOpen);
+  if (!open) return null;
+  return <LyricsDrawerContent />;
+}
+
+function LyricsDrawerContent() {
   const playback = useMarcyStore((s) => s.playback);
-  const displayPositionMs = useMarcyStore((s) => s.displayPositionMs);
+  const displayPositionMs = usePlaybackClockStore((s) => s.displayPositionMs);
   const setLyricsOpen = useMarcyStore((s) => s.setLyricsOpen);
   const seek = useMarcyStore((s) => s.seek);
 
@@ -44,11 +50,13 @@ export function LyricsDrawer() {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const lineRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const programmaticScrollRef = useRef(false);
+  const fetchSeqRef = useRef(0);
 
   const track = playback?.currentTrack ?? null;
 
   const fetchLyrics = async (forceRefresh = false) => {
     if (!track) return;
+    const seq = ++fetchSeqRef.current;
     setLoading(true);
     setErrMsg(null);
     try {
@@ -61,24 +69,34 @@ export function LyricsDrawer() {
         mediaType: track.mediaType,
         forceRefresh,
       });
+      if (seq !== fetchSeqRef.current) return;
+      lineRefs.current.length = res.lines.length;
       setLyrics(res);
       setAutoScroll(true);
     } catch (err) {
+      if (seq !== fetchSeqRef.current) return;
       setErrMsg(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (seq === fetchSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
-    if (!open || !track?.uri) return;
+    if (!track?.uri) return;
     setLyrics(null);
+    lineRefs.current.length = 0;
     void fetchLyrics(false);
-  }, [open, track?.uri]);
+    return () => {
+      fetchSeqRef.current += 1;
+    };
+  }, [track?.uri]);
 
   const activeLineIdx = useMemo(() => {
     if (!lyrics?.synced || lyrics.lines.length === 0) return -1;
-    const effectiveMs = displayPositionMs + (lyrics.offsetMs || 0);
+    // lrc.rs already adjusts every line.timeMs by offsetMs during parsing.
+    const effectiveMs = displayPositionMs;
     let active = -1;
     for (let i = 0; i < lyrics.lines.length; i += 1) {
       if (lyrics.lines[i].timeMs <= effectiveMs + 150) {
@@ -91,7 +109,7 @@ export function LyricsDrawer() {
   }, [lyrics, displayPositionMs]);
 
   useEffect(() => {
-    if (!open || !autoScroll || activeLineIdx < 0) return;
+    if (!autoScroll || activeLineIdx < 0) return;
     const el = lineRefs.current[activeLineIdx];
     const container = scrollContainerRef.current;
     if (!el || !container) return;
@@ -107,9 +125,7 @@ export function LyricsDrawer() {
       programmaticScrollRef.current = false;
     }, 350);
     return () => window.clearTimeout(timer);
-  }, [open, autoScroll, activeLineIdx]);
-
-  if (!open) return null;
+  }, [autoScroll, activeLineIdx]);
 
   return (
     <div

@@ -15,6 +15,7 @@ import {
   Volume2,
 } from "lucide-react";
 import { useMarcyStore } from "../../store/useMarcyStore";
+import { usePlaybackClockStore } from "../../store/usePlaybackClockStore";
 import { findActiveChapter, formatChapterDisplay } from "../../utils/chapters";
 import { formatSpeed, formatTime } from "../../utils/format";
 import { TrackArtwork } from "../common/TrackArtwork";
@@ -24,7 +25,7 @@ export function DesktopPlayerBar() {
   const currentChapters = useMarcyStore((s) => s.currentChapters);
   const queue = useMarcyStore((s) => s.queue);
   const tracksByUri = useMarcyStore((s) => s.tracksByUri);
-  const displayPositionMs = useMarcyStore((s) => s.displayPositionMs);
+  const displayPositionMs = usePlaybackClockStore((s) => s.displayPositionMs);
 
   const togglePlayPause = useMarcyStore((s) => s.togglePlayPause);
   const nextChapter = useMarcyStore((s) => s.nextChapter);

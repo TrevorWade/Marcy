@@ -72,6 +72,7 @@ import {
   resyncSpotifyFolder,
 } from "../api/importer";
 import { findActiveChapter } from "../utils/chapters";
+import { usePlaybackClockStore } from "./usePlaybackClockStore";
 import {
   type QueueSnapshot,
   onQueueUpdated,
@@ -155,9 +156,7 @@ interface MarcyState {
   // Playback & Queue
   playback: PlaybackSnapshot | null;
   currentChapters: ChapterRecord[];
-  displayPositionMs: number;
-  positionAnchorMs: number;
-  positionAnchorPerf: number;
+  musicCount: number;
   queue: QueueSnapshot | null;
   eqPresets: EqPreset[];
   eventLogs: string[];
@@ -211,7 +210,7 @@ interface MarcyState {
     name: string,
     preampDb: number,
     bandsDb: number[]
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   deletePreset: (name: string) => Promise<void>;
 
   enqueueNext: (track: TrackRecord | AudioTrackItem) => Promise<void>;
@@ -294,6 +293,8 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
   };
 
   let loadedChaptersUri: string | null = null;
+  let refreshLibrarySeq = 0;
+  let seekSeq = 0;
 
   const syncChaptersForUri = async (uri: string | null) => {
     if (!uri) {
@@ -330,12 +331,14 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
   const applyPlaybackSnapshot = (snap: PlaybackSnapshot) => {
     const prevUri = get().playback?.currentTrack?.uri ?? null;
     const nextUri = snap.currentTrack?.uri ?? null;
-    const now = performance.now();
+    if (nextUri !== prevUri) {
+      seekSeq += 1;
+    }
+    usePlaybackClockStore
+      .getState()
+      .setAnchor(snap.positionMs, performance.now(), true);
     set({
       playback: snap,
-      displayPositionMs: snap.positionMs,
-      positionAnchorMs: snap.positionMs,
-      positionAnchorPerf: now,
     });
     if (nextUri !== prevUri) {
       loadedChaptersUri = null;
@@ -356,20 +359,13 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
     if (evt.kind === "positionTick") {
       const pos = evt.positionMs ?? evt.position_ms ?? 0;
       const dur = evt.durationMs ?? evt.duration_ms;
-      const now = performance.now();
-      set((s) => ({
-        displayPositionMs: pos,
-        positionAnchorMs: pos,
-        positionAnchorPerf: now,
-        playback: s.playback
-          ? {
-              ...s.playback,
-              positionMs: pos,
-              durationMs:
-                typeof dur === "number" && dur > 0 ? dur : s.playback.durationMs,
-            }
-          : s.playback,
-      }));
+      usePlaybackClockStore.getState().setAnchor(pos);
+      if (typeof dur === "number" && dur > 0) {
+        const cur = get().playback;
+        if (cur && cur.durationMs !== dur) {
+          set({ playback: { ...cur, durationMs: dur } });
+        }
+      }
       return;
     }
 
@@ -377,25 +373,24 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
       const pos = evt.positionMs ?? evt.position_ms;
       const dur = evt.durationMs ?? evt.duration_ms;
       const now = performance.now();
-      set((s) => {
-        const nextPos = typeof pos === "number" ? pos : s.positionAnchorMs;
-        return {
-          displayPositionMs: nextPos,
-          positionAnchorMs: nextPos,
-          positionAnchorPerf: now,
-          playback: s.playback
-            ? {
-                ...s.playback,
-                status: evt.status,
-                positionMs: nextPos,
-                durationMs:
-                  typeof dur === "number" && dur > 0
-                    ? dur
-                    : s.playback.durationMs,
-              }
-            : s.playback,
-        };
-      });
+      const nextPos =
+        typeof pos === "number"
+          ? pos
+          : usePlaybackClockStore.getState().positionAnchorMs;
+      usePlaybackClockStore.getState().setAnchor(nextPos, now, true);
+      set((s) => ({
+        playback: s.playback
+          ? {
+              ...s.playback,
+              status: evt.status,
+              positionMs: nextPos,
+              durationMs:
+                typeof dur === "number" && dur > 0
+                  ? dur
+                  : s.playback.durationMs,
+            }
+          : s.playback,
+      }));
       pushLog(`Playback -> ${evt.status}`);
       return;
     }
@@ -468,9 +463,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
 
     playback: null,
     currentChapters: [],
-    displayPositionMs: 0,
-    positionAnchorMs: 0,
-    positionAnchorPerf: 0,
+    musicCount: 0,
     queue: null,
     eqPresets: [],
     eventLogs: [],
@@ -498,21 +491,25 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
 
       const bindAll = async () => {
         try {
+          if (cancelled) return;
           await attach(
             onPlaybackState((snap) => {
               if (!cancelled) applyPlaybackSnapshot(snap);
             })
           );
+          if (cancelled) return;
           await attach(
             onQueueUpdated((q) => {
               if (!cancelled) set({ queue: q });
             })
           );
+          if (cancelled) return;
           await attach(
             onAudioEvent((evt) => {
               if (!cancelled) handleAudioEvent(evt);
             })
           );
+          if (cancelled) return;
           await attach(
             onScanProgress((evt) => {
               if (cancelled) return;
@@ -523,6 +520,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
               }
             })
           );
+          if (cancelled) return;
           await attach(
             onLibraryUpdated(() => {
               if (!cancelled) {
@@ -530,6 +528,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
               }
             })
           );
+          if (cancelled) return;
           await attach(
             onSpotifySetupProgress((evt) => {
               if (!cancelled) {
@@ -537,6 +536,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
               }
             })
           );
+          if (cancelled) return;
           await attach(
             onSpotifyImportProgress((evt) => {
               if (cancelled) return;
@@ -546,7 +546,9 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
                 const baseEvents = isNewJob ? [] : s.spotifyImportEvents;
                 const baseLogs = isNewJob ? [] : s.spotifyImportLogs;
                 const nextEvents = evt.recentEvent
-                  ? [evt.recentEvent, ...baseEvents].slice(0, 5000)
+                  ? baseEvents.length >= 1000
+                    ? [evt.recentEvent, ...baseEvents.slice(0, 999)]
+                    : [evt.recentEvent, ...baseEvents]
                   : baseEvents;
                 const nextLogs = evt.logLine
                   ? [...baseLogs, evt.logLine].slice(-150)
@@ -593,10 +595,12 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
             batteryOptimizationIgnored: batteryIgnored,
             eqPresets: presets,
             queue: q,
-            initialized: true,
           });
           if (snap) applyPlaybackSnapshot(snap);
           await get().refreshLibrary();
+          if (!cancelled) {
+            set({ initialized: true });
+          }
         } catch (err) {
           if (!cancelled) {
             set({ error: errorMessage(err), initialized: true });
@@ -615,14 +619,10 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
       window.addEventListener("focus", onWindowFocus);
 
       const timer = window.setInterval(() => {
-        const s = get();
-        if (!s.playback || s.playback.status !== "playing") return;
-        const elapsed = performance.now() - s.positionAnchorPerf;
-        const speed = s.playback.speed > 0 ? s.playback.speed : 1;
-        const raw = s.positionAnchorMs + elapsed * speed;
-        const maxMs = s.playback.durationMs;
-        const clamped = maxMs > 0 ? Math.min(raw, maxMs) : raw;
-        set({ displayPositionMs: Math.max(0, Math.floor(clamped)) });
+        const pb = get().playback;
+        if (!pb || pb.status !== "playing") return;
+        const speed = pb.speed > 0 ? pb.speed : 1;
+        usePlaybackClockStore.getState().tick(true, speed, pb.durationMs);
       }, 100);
 
       return () => {
@@ -640,6 +640,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
     },
 
     refreshLibrary: async () => {
+      const seq = ++refreshLibrarySeq;
       try {
         const [
           folders,
@@ -658,14 +659,18 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           listRecentlyPlayed(16),
           listSpotifyImports().catch(() => []),
         ]);
+        if (seq !== refreshLibrarySeq) return;
         const tracksByUri: Record<string, TrackRecord> = {};
+        let musicCount = 0;
         for (const t of tracks) {
           tracksByUri[t.uri] = t;
+          if (t.mediaType === "music") musicCount += 1;
         }
         set({
           folders,
           tracks,
           tracksByUri,
+          musicCount,
           artists,
           albums,
           recentBooks,
@@ -677,7 +682,9 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           void syncChaptersForUri(curUri);
         }
       } catch (err) {
-        set({ error: errorMessage(err) });
+        if (seq === refreshLibrarySeq) {
+          set({ error: errorMessage(err) });
+        }
       }
     },
 
@@ -926,11 +933,12 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
 
     nextChapter: async () => {
       const s = get();
+      const posMs = usePlaybackClockStore.getState().displayPositionMs;
       if (
         s.playback?.currentTrack?.mediaType === "audiobook" &&
         s.currentChapters.length > 0
       ) {
-        const active = findActiveChapter(s.currentChapters, s.displayPositionMs);
+        const active = findActiveChapter(s.currentChapters, posMs);
         if (active) {
           const curArrIdx = s.currentChapters.findIndex(
             (c) => c.index === active.index
@@ -946,16 +954,17 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
 
     previousChapter: async () => {
       const s = get();
+      const posMs = usePlaybackClockStore.getState().displayPositionMs;
       if (
         s.playback?.currentTrack?.mediaType === "audiobook" &&
         s.currentChapters.length > 0
       ) {
-        const active = findActiveChapter(s.currentChapters, s.displayPositionMs);
+        const active = findActiveChapter(s.currentChapters, posMs);
         if (active) {
           const curArrIdx = s.currentChapters.findIndex(
             (c) => c.index === active.index
           );
-          if (s.displayPositionMs - active.startMs > 4000 || curArrIdx <= 0) {
+          if (posMs - active.startMs > 4000 || curArrIdx <= 0) {
             await s.seek(active.startMs);
             return;
           }
@@ -968,24 +977,28 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
 
     seek: async (positionMs) => {
       const target = Math.max(0, Math.floor(positionMs));
-      const now = performance.now();
-      set({
-        displayPositionMs: target,
-        positionAnchorMs: target,
-        positionAnchorPerf: now,
-      });
+      const seq = ++seekSeq;
+      usePlaybackClockStore.getState().setOptimisticSeek(target, 450);
       try {
         const snap = await playerSeek(target);
-        applyPlaybackSnapshot(snap);
+        if (seq === seekSeq) {
+          applyPlaybackSnapshot(snap);
+        }
       } catch (err) {
-        set({ error: errorMessage(err) });
+        if (seq === seekSeq) {
+          const fallbackPos = get().playback?.positionMs ?? 0;
+          usePlaybackClockStore
+            .getState()
+            .setAnchor(fallbackPos, performance.now(), true);
+          set({ error: errorMessage(err) });
+        }
       }
     },
 
     skipBy: async (deltaMs) => {
       const s = get();
       const dur = s.playback?.durationMs ?? 0;
-      const raw = s.displayPositionMs + deltaMs;
+      const raw = usePlaybackClockStore.getState().displayPositionMs + deltaMs;
       const target =
         dur > 0 ? Math.min(dur, Math.max(0, raw)) : Math.max(0, raw);
       await s.seek(target);
@@ -1029,12 +1042,14 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
 
     savePreset: async (name, preampDb, bandsDb) => {
       const trimmed = name.trim();
-      if (!trimmed) return;
+      if (!trimmed) return false;
       try {
         const presets = await saveEqPreset(trimmed, preampDb, bandsDb);
         set({ eqPresets: presets, notice: `Saved EQ preset "${trimmed}".` });
+        return true;
       } catch (err) {
         set({ error: errorMessage(err) });
+        return false;
       }
     },
 

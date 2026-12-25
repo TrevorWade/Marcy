@@ -26,9 +26,7 @@ export function Sidebar() {
   const libraryTab = useMarcyStore((s) => s.libraryTab);
   const scanning = useMarcyStore((s) => s.scanning);
   const playback = useMarcyStore((s) => s.playback);
-  const musicCount = useMarcyStore(
-    (s) => s.tracks.filter((t) => t.mediaType === "music").length
-  );
+  const musicCount = useMarcyStore((s) => s.musicCount);
   const setRoute = useMarcyStore((s) => s.setRoute);
   const setLibraryTab = useMarcyStore((s) => s.setLibraryTab);
   const shuffleAllMusic = useMarcyStore((s) => s.shuffleAllMusic);

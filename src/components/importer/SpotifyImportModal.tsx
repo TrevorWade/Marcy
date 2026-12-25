@@ -99,6 +99,7 @@ export function SpotifyImportModal() {
   const [settingsExpanded, setSettingsExpanded] = useState(false);
   const [logsExpanded, setLogsExpanded] = useState(false);
   const [eventFilter, setEventFilter] = useState<EventFilter>("all");
+  const [visibleEventsCount, setVisibleEventsCount] = useState(100);
   const [copiedWhich, setCopiedWhich] = useState<"marcy" | "spotdl" | null>(
     null
   );
@@ -176,7 +177,12 @@ export function SpotifyImportModal() {
 
   useEffect(() => {
     setEventFilter("all");
+    setVisibleEventsCount(100);
   }, [spotifyImportProgress?.jobId]);
+
+  useEffect(() => {
+    setVisibleEventsCount(100);
+  }, [eventFilter]);
 
   const filteredEvents = useMemo(() => {
     if (eventFilter === "all") return spotifyImportEvents;
@@ -1058,40 +1064,62 @@ export function SpotifyImportModal() {
                               : "No failed tracks."}
                           </div>
                         ) : (
-                          filteredEvents.map((ev, idx) => (
-                            <div
-                              key={`${ev.status}-${ev.label}-${idx}`}
-                              className="flex items-center gap-2 px-1.5 py-0.5 text-xs"
-                            >
-                              {ev.status === "downloaded" ? (
-                                <CheckCircle2
-                                  size={13}
-                                  className="shrink-0 text-emerald-400"
-                                />
-                              ) : ev.status === "skipped" ? (
-                                <SkipForward
-                                  size={13}
-                                  className="shrink-0 text-[#A1A1AA]"
-                                />
-                              ) : (
-                                <AlertCircle
-                                  size={13}
-                                  className="shrink-0 text-[#F87171]"
-                                />
-                              )}
-                              <span
-                                className={`truncate ${
-                                  ev.status === "skipped"
-                                    ? "text-[#A1A1AA]"
-                                    : ev.status === "failed"
-                                    ? "text-[#FCA5A5]"
-                                    : "text-white"
-                                }`}
+                          <>
+                            {filteredEvents
+                              .slice(0, visibleEventsCount)
+                              .map((ev, idx) => (
+                                <div
+                                  key={`${ev.status}-${ev.label}-${idx}`}
+                                  className="flex items-center gap-2 px-1.5 py-0.5 text-xs"
+                                >
+                                  {ev.status === "downloaded" ? (
+                                    <CheckCircle2
+                                      size={13}
+                                      className="shrink-0 text-emerald-400"
+                                    />
+                                  ) : ev.status === "skipped" ? (
+                                    <SkipForward
+                                      size={13}
+                                      className="shrink-0 text-[#A1A1AA]"
+                                    />
+                                  ) : (
+                                    <AlertCircle
+                                      size={13}
+                                      className="shrink-0 text-[#F87171]"
+                                    />
+                                  )}
+                                  <span
+                                    className={`truncate ${
+                                      ev.status === "skipped"
+                                        ? "text-[#A1A1AA]"
+                                        : ev.status === "failed"
+                                        ? "text-[#FCA5A5]"
+                                        : "text-white"
+                                    }`}
+                                  >
+                                    {ev.label}
+                                  </span>
+                                </div>
+                              ))}
+                            {filteredEvents.length > visibleEventsCount && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setVisibleEventsCount((n) => n + 100)
+                                }
+                                className="mt-1 min-h-[36px] w-full rounded-lg border border-[#2A1619] bg-[#110C0D] text-[11px] font-semibold text-[#F87171] hover:bg-[#161012]"
                               >
-                                {ev.label}
-                              </span>
-                            </div>
-                          ))
+                                Show{" "}
+                                {Math.min(
+                                  100,
+                                  filteredEvents.length - visibleEventsCount
+                                )}{" "}
+                                more (
+                                {filteredEvents.length - visibleEventsCount}{" "}
+                                remaining)
+                              </button>
+                            )}
+                          </>
                         )}
                       </div>
                     </div>

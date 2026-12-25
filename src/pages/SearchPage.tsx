@@ -25,6 +25,8 @@ export function SearchPage() {
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<GroupedSearchResults | null>(null);
   const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [retrySeq, setRetrySeq] = useState(0);
 
   const currentUri = useMarcyStore(
     (s) => s.playback?.currentTrack?.uri ?? null
@@ -48,17 +50,25 @@ export function SearchPage() {
     if (!trimmed) {
       setResults(null);
       setSearching(false);
+      setSearchError(null);
       return;
     }
 
     let cancelled = false;
     setSearching(true);
+    setSearchError(null);
     const timer = window.setTimeout(async () => {
       try {
         const res = await searchLibrary(trimmed);
-        if (!cancelled) setResults(res);
-      } catch {
-        if (!cancelled) setResults(null);
+        if (!cancelled) {
+          setResults(res);
+          setSearchError(null);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setResults(null);
+          setSearchError(err instanceof Error ? err.message : String(err));
+        }
       } finally {
         if (!cancelled) setSearching(false);
       }
@@ -68,7 +78,7 @@ export function SearchPage() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [query]);
+  }, [query, retrySeq]);
 
   const handlePlayTopResult = () => {
     if (!results?.topResult) return;
@@ -97,38 +107,46 @@ export function SearchPage() {
     );
   }, [folderPlaylists, query]);
 
-  const browseTiles = [
-    {
-      label: "Playlists",
-      count: folderPlaylists.length,
-      icon: ListMusic,
-      tab: "playlists" as const,
-    },
-    {
-      label: "Songs",
-      count: tracks.filter((t) => t.mediaType === "music").length,
-      icon: Music,
-      tab: "songs" as const,
-    },
-    {
-      label: "Albums",
-      count: albums.length,
-      icon: Disc3,
-      tab: "albums" as const,
-    },
-    {
-      label: "Artists",
-      count: artists.length,
-      icon: User,
-      tab: "artists" as const,
-    },
-    {
-      label: "Audiobooks",
-      count: tracks.filter((t) => t.mediaType === "audiobook").length,
-      icon: BookOpen,
-      tab: "audiobooks" as const,
-    },
-  ];
+  const browseTiles = useMemo(() => {
+    let songCount = 0;
+    let bookCount = 0;
+    for (const t of tracks) {
+      if (t.mediaType === "music") songCount += 1;
+      else if (t.mediaType === "audiobook") bookCount += 1;
+    }
+    return [
+      {
+        label: "Playlists",
+        count: folderPlaylists.length,
+        icon: ListMusic,
+        tab: "playlists" as const,
+      },
+      {
+        label: "Songs",
+        count: songCount,
+        icon: Music,
+        tab: "songs" as const,
+      },
+      {
+        label: "Albums",
+        count: albums.length,
+        icon: Disc3,
+        tab: "albums" as const,
+      },
+      {
+        label: "Artists",
+        count: artists.length,
+        icon: User,
+        tab: "artists" as const,
+      },
+      {
+        label: "Audiobooks",
+        count: bookCount,
+        icon: BookOpen,
+        tab: "audiobooks" as const,
+      },
+    ];
+  }, [folderPlaylists.length, tracks, albums.length, artists.length]);
 
   const hasMatches =
     matchingPlaylists.length > 0 ||
@@ -212,7 +230,23 @@ export function SearchPage() {
           </div>
         )}
 
-        {query.trim() && !searching && results && !hasMatches && (
+        {query.trim() && !searching && searchError && (
+          <div className="mt-10 rounded-2xl border border-[#EF4444]/40 bg-[#220E11] p-6 text-center">
+            <div className="text-base font-semibold text-white">
+              Search failed
+            </div>
+            <p className="mt-1 text-xs text-[#FCA5A5]">{searchError}</p>
+            <button
+              type="button"
+              onClick={() => setRetrySeq((n) => n + 1)}
+              className="mt-4 min-h-[40px] rounded-full bg-[#B91C1C] px-5 text-xs font-bold text-white hover:bg-[#991B1B]"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
+        {query.trim() && !searching && !searchError && results && !hasMatches && (
           <div className="mt-10 rounded-2xl border border-[#2A1619] bg-[#110C0D] p-6 text-center">
             <div className="text-base font-semibold text-white">
               No results found for "{query}"

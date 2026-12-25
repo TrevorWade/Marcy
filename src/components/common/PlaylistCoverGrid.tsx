@@ -23,8 +23,8 @@ const ROUNDED_MAP: Record<
 };
 
 function MosaicTile({ hash, alt }: { hash: string; alt: string }) {
-  const [failed, setFailed] = useState(false);
-  const src = !failed ? artUrl(hash) : null;
+  const [failedHash, setFailedHash] = useState<string | null>(null);
+  const src = failedHash !== hash ? artUrl(hash) : null;
   if (!src) {
     return (
       <div className="flex h-full w-full items-center justify-center bg-[#1A1013]">
@@ -34,11 +34,12 @@ function MosaicTile({ hash, alt }: { hash: string; alt: string }) {
   }
   return (
     <img
+      key={hash}
       src={src}
       alt={alt}
       loading="lazy"
       decoding="async"
-      onError={() => setFailed(true)}
+      onError={() => setFailedHash(hash)}
       className="h-full w-full object-cover"
     />
   );

@@ -24,12 +24,14 @@ function VerticalBandSlider({
   valueDb,
   disabled,
   onChange,
+  onDragChange,
   onCommit,
 }: {
   label: string;
   valueDb: number;
   disabled: boolean;
   onChange: (nextDb: number) => void;
+  onDragChange: (dragging: boolean) => void;
   onCommit: () => void;
 }) {
   const trackRef = useRef<HTMLDivElement | null>(null);
@@ -61,6 +63,7 @@ function VerticalBandSlider({
         aria-valuemax={12}
         aria-valuenow={valueDb}
         onPointerDown={(e) => {
+          onDragChange(true);
           e.currentTarget.setPointerCapture(e.pointerId);
           updateFromClientY(e.clientY);
         }}
@@ -74,8 +77,17 @@ function VerticalBandSlider({
           if (e.currentTarget.hasPointerCapture(e.pointerId)) {
             e.currentTarget.releasePointerCapture(e.pointerId);
           }
+          onDragChange(false);
           onCommit();
         }}
+        onPointerCancel={(e) => {
+          if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+            e.currentTarget.releasePointerCapture(e.pointerId);
+          }
+          onDragChange(false);
+          onCommit();
+        }}
+        onBlur={() => onDragChange(false)}
         onKeyDown={(e) => {
           if (e.key === "ArrowUp") {
             e.preventDefault();
@@ -155,30 +167,59 @@ export function AudioSettingsModal() {
   const [newPresetName, setNewPresetName] = useState("");
 
   const eqSyncTimer = useRef<number | null>(null);
+  const isDraggingEqRef = useRef(false);
+  const latestDraftEqRef = useRef<EqConfig>(DEFAULT_EQ);
+  const latestPresetRef = useRef<string | null>(null);
+
+  const clearPendingEqSync = () => {
+    if (eqSyncTimer.current !== null) {
+      window.clearTimeout(eqSyncTimer.current);
+      eqSyncTimer.current = null;
+    }
+  };
 
   useEffect(() => {
+    return () => {
+      clearPendingEqSync();
+      isDraggingEqRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      clearPendingEqSync();
+      isDraggingEqRef.current = false;
+    }
     if (open && isAndroid) {
       void refreshBatteryOptimization();
     }
   }, [open, isAndroid, refreshBatteryOptimization]);
 
+  const eqBandsKey = playback?.eq.bandsDb.join(",") ?? "";
   useEffect(() => {
-    if (!open || !playback) return;
-    setDraftEq({
+    if (!open || !playback || isDraggingEqRef.current) return;
+    const synced: EqConfig = {
       enabled: playback.eq.enabled,
       preampDb: playback.eq.preampDb,
       bandsDb: [...playback.eq.bandsDb],
-    });
+    };
+    latestDraftEqRef.current = synced;
+    latestPresetRef.current = playback.activeEqPreset;
+    setDraftEq(synced);
     setActivePresetName(playback.activeEqPreset);
-  }, [open, playback?.activeEqPreset, playback?.eq.enabled]);
+  }, [open, playback?.activeEqPreset, playback?.eq.enabled, playback?.eq.preampDb, eqBandsKey]);
 
   const scheduleEqSync = (nextEq: EqConfig, presetName: string | null) => {
-    if (eqSyncTimer.current !== null) {
-      window.clearTimeout(eqSyncTimer.current);
-    }
+    clearPendingEqSync();
     eqSyncTimer.current = window.setTimeout(() => {
+      eqSyncTimer.current = null;
       void applyEq(nextEq, presetName);
     }, 55);
+  };
+
+  const commitLatestEq = () => {
+    clearPendingEqSync();
+    void applyEq(latestDraftEqRef.current, latestPresetRef.current);
   };
 
   // Build SVG polyline/area path across the 10 EQ bands
@@ -208,39 +249,49 @@ export function AudioSettingsModal() {
   const speed = playback?.speed ?? 1;
 
   const handleBandChange = (idx: number, db: number) => {
-    setDraftEq((prev) => {
-      const bandsDb = [...prev.bandsDb];
-      bandsDb[idx] = db;
-      const next = { ...prev, enabled: true, bandsDb };
-      setActivePresetName(null);
-      scheduleEqSync(next, null);
-      return next;
-    });
+    const prev = latestDraftEqRef.current;
+    const bandsDb = [...prev.bandsDb];
+    bandsDb[idx] = db;
+    const next: EqConfig = { ...prev, enabled: true, bandsDb };
+    latestDraftEqRef.current = next;
+    latestPresetRef.current = null;
+    setDraftEq(next);
+    setActivePresetName(null);
+    scheduleEqSync(next, null);
   };
 
   const handleToggleEnabled = () => {
-    const next = { ...draftEq, enabled: !draftEq.enabled };
+    clearPendingEqSync();
+    const prev = latestDraftEqRef.current;
+    const next = { ...prev, enabled: !prev.enabled };
+    latestDraftEqRef.current = next;
     setDraftEq(next);
-    void applyEq(next, activePresetName);
+    void applyEq(next, latestPresetRef.current);
   };
 
   const handleResetFlat = () => {
+    clearPendingEqSync();
     const next: EqConfig = {
       enabled: true,
       preampDb: 0,
       bandsDb: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     };
+    latestDraftEqRef.current = next;
+    latestPresetRef.current = "Flat";
     setDraftEq(next);
     setActivePresetName("Flat");
     void applyEq(next, "Flat");
   };
 
   const handleSelectPreset = (preset: EqPreset) => {
+    clearPendingEqSync();
     const next: EqConfig = {
       enabled: true,
       preampDb: preset.preampDb,
       bandsDb: [...preset.bandsDb],
     };
+    latestDraftEqRef.current = next;
+    latestPresetRef.current = preset.name;
     setDraftEq(next);
     setActivePresetName(preset.name);
     void applyEq(next, preset.name);
@@ -371,7 +422,10 @@ export function AudioSettingsModal() {
                   valueDb={draftEq.bandsDb[idx] ?? 0}
                   disabled={!draftEq.enabled}
                   onChange={(db) => handleBandChange(idx, db)}
-                  onCommit={() => void applyEq(draftEq, activePresetName)}
+                  onDragChange={(dragging) => {
+                    isDraggingEqRef.current = dragging;
+                  }}
+                  onCommit={commitLatestEq}
                 />
               ))}
             </div>
@@ -387,13 +441,27 @@ export function AudioSettingsModal() {
                 max={12}
                 step={0.5}
                 value={draftEq.preampDb}
+                onPointerDown={() => {
+                  isDraggingEqRef.current = true;
+                }}
                 onChange={(e) => {
                   const preampDb = Number(e.target.value);
-                  const next = { ...draftEq, preampDb };
+                  const next = { ...latestDraftEqRef.current, preampDb };
+                  latestDraftEqRef.current = next;
                   setDraftEq(next);
-                  scheduleEqSync(next, activePresetName);
+                  scheduleEqSync(next, latestPresetRef.current);
                 }}
-                onPointerUp={() => void applyEq(draftEq, activePresetName)}
+                onPointerUp={() => {
+                  isDraggingEqRef.current = false;
+                  commitLatestEq();
+                }}
+                onPointerCancel={() => {
+                  isDraggingEqRef.current = false;
+                  commitLatestEq();
+                }}
+                onBlur={() => {
+                  isDraggingEqRef.current = false;
+                }}
                 className="marcy-slider flex-1"
                 aria-label="Preamp gain"
               />
@@ -452,12 +520,19 @@ export function AudioSettingsModal() {
                 <button
                   type="button"
                   disabled={!newPresetName.trim()}
-                  onClick={() => {
+                  onClick={async () => {
                     const name = newPresetName.trim();
                     if (!name) return;
-                    void savePreset(name, draftEq.preampDb, draftEq.bandsDb);
-                    setActivePresetName(name);
-                    setNewPresetName("");
+                    const ok = await savePreset(
+                      name,
+                      latestDraftEqRef.current.preampDb,
+                      latestDraftEqRef.current.bandsDb
+                    );
+                    if (ok) {
+                      latestPresetRef.current = name;
+                      setActivePresetName(name);
+                      setNewPresetName("");
+                    }
                   }}
                   className="flex min-h-[42px] items-center gap-1.5 rounded-xl bg-[#B91C1C] px-3.5 text-xs font-bold text-white hover:bg-[#991B1B] disabled:opacity-40"
                 >

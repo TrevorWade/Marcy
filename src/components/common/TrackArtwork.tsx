@@ -30,8 +30,8 @@ export function TrackArtwork({
   rounded = "lg",
   isPlaying = false,
 }: TrackArtworkProps) {
-  const [imgFailed, setImgFailed] = useState(false);
-  const src = artHash && !imgFailed ? artUrl(artHash) : null;
+  const [failedHash, setFailedHash] = useState<string | null>(null);
+  const src = artHash && failedHash !== artHash ? artUrl(artHash) : null;
   const roundCls = ROUNDED_MAP[rounded];
 
   return (
@@ -44,11 +44,12 @@ export function TrackArtwork({
     >
       {src ? (
         <img
+          key={artHash}
           src={src}
           alt={alt}
           loading="lazy"
           decoding="async"
-          onError={() => setImgFailed(true)}
+          onError={() => setFailedHash(artHash ?? null)}
           className="h-full w-full object-cover"
         />
       ) : mediaType === "audiobook" ? (

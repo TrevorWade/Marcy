@@ -256,6 +256,11 @@ function SortableQueueRow({
 
 export function QueueDrawer() {
   const open = useMarcyStore((s) => s.queueOpen);
+  if (!open) return null;
+  return <QueueDrawerContent />;
+}
+
+function QueueDrawerContent() {
   const queue = useMarcyStore((s) => s.queue);
   const tracksByUri = useMarcyStore((s) => s.tracksByUri);
   const queueSwipeRightEnabled = useMarcyStore(
@@ -270,7 +275,7 @@ export function QueueDrawer() {
   const reorderQueue = useMarcyStore((s) => s.reorderQueue);
   const clearUserQueue = useMarcyStore((s) => s.clearUserQueue);
 
-  const [showAllContext, setShowAllContext] = useState(false);
+  const [visibleCount, setVisibleCount] = useState(100);
   const [anyDragging, setAnyDragging] = useState(false);
 
   const sensors = useSensors(
@@ -292,9 +297,7 @@ export function QueueDrawer() {
         track,
       });
     });
-    const ctxLimit = showAllContext
-      ? queue.contextQueue.length
-      : Math.min(120, queue.contextQueue.length);
+    const ctxLimit = Math.min(visibleCount, queue.contextQueue.length);
     for (let i = 0; i < ctxLimit; i += 1) {
       const unifiedIdx = queue.userQueue.length + i;
       const track = queue.contextQueue[i];
@@ -306,9 +309,7 @@ export function QueueDrawer() {
       });
     }
     return list;
-  }, [queue, showAllContext]);
-
-  if (!open) return null;
+  }, [queue, visibleCount]);
 
   const userItems = items.filter((i) => i.section === "user");
   const contextItems = items.filter((i) => i.section === "context");
@@ -480,13 +481,14 @@ export function QueueDrawer() {
                       ))}
                     </div>
 
-                    {!showAllContext && totalCtx > 120 && (
+                    {totalCtx > visibleCount && (
                       <button
                         type="button"
-                        onClick={() => setShowAllContext(true)}
+                        onClick={() => setVisibleCount((n) => n + 100)}
                         className="mt-2 min-h-[44px] w-full rounded-xl border border-[#2A1619] bg-[#110C0D] text-xs font-semibold text-[#F87171] hover:bg-[#161012]"
                       >
-                        Show all {totalCtx} queued tracks
+                        Show {Math.min(100, totalCtx - visibleCount)} more (
+                        {totalCtx - visibleCount} remaining)
                       </button>
                     )}
                   </section>

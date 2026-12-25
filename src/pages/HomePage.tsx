@@ -27,6 +27,7 @@ type HomeFilter = "all" | "music" | "audiobooks";
 export function HomePage() {
   const [filter, setFilter] = useState<HomeFilter>("all");
 
+  const initialized = useMarcyStore((s) => s.initialized);
   const folders = useMarcyStore((s) => s.folders);
   const tracks = useMarcyStore((s) => s.tracks);
   const albums = useMarcyStore((s) => s.albums);
@@ -275,8 +276,20 @@ export function HomePage() {
         })}
       </div>
 
+      {/* Initial Hydration Skeleton */}
+      {!initialized && tracks.length === 0 && (
+        <section className="mt-5 grid grid-cols-2 gap-3" aria-busy="true" aria-label="Loading library">
+          {Array.from({ length: 6 }).map((_, idx) => (
+            <div
+              key={idx}
+              className="h-14 animate-pulse rounded-xl border border-[#2A1619]/60 bg-[#110C0D]"
+            />
+          ))}
+        </section>
+      )}
+
       {/* Empty Library Onboarding */}
-      {tracks.length === 0 && (
+      {initialized && tracks.length === 0 && (
         <section className="mt-5 rounded-2xl border border-[#2A1619] bg-[#110C0D] p-5">
           <h2 className="text-base font-bold text-white">
             Add your music & audiobooks

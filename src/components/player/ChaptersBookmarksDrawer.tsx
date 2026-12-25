@@ -21,19 +21,27 @@ import {
   listBookmarks,
 } from "../../api/library";
 import { useMarcyStore } from "../../store/useMarcyStore";
+import { usePlaybackClockStore } from "../../store/usePlaybackClockStore";
+import type { TrackRecord } from "../../api/library";
 import { findActiveChapter, formatChapterNum } from "../../utils/chapters";
 import { formatLongDuration, formatSpeed, formatTime } from "../../utils/format";
 import { TrackArtwork } from "../common/TrackArtwork";
 
 export function ChaptersBookmarksDrawer() {
   const track = useMarcyStore((s) => s.chaptersTrack);
+  if (!track) return null;
+  return <ChaptersBookmarksDrawerContent key={track.id} track={track} />;
+}
+
+function ChaptersBookmarksDrawerContent({ track }: { track: TrackRecord }) {
   const playback = useMarcyStore((s) => s.playback);
-  const displayPositionMs = useMarcyStore((s) => s.displayPositionMs);
+  const displayPositionMs = usePlaybackClockStore((s) => s.displayPositionMs);
 
   const openChaptersForTrack = useMarcyStore((s) => s.openChaptersForTrack);
   const playAudiobook = useMarcyStore((s) => s.playAudiobook);
   const seek = useMarcyStore((s) => s.seek);
   const skipBy = useMarcyStore((s) => s.skipBy);
+  const setError = useMarcyStore((s) => s.setError);
 
   const [tab, setTab] = useState<"chapters" | "bookmarks">("chapters");
   const [chapters, setChapters] = useState<ChapterRecord[]>([]);
@@ -42,12 +50,14 @@ export function ChaptersBookmarksDrawer() {
   const [noteInput, setNoteInput] = useState("");
   const [loading, setLoading] = useState(false);
 
-  const isPlayingThisBook =
-    Boolean(track) && playback?.currentTrack?.uri === track?.uri;
+  const isPlayingThisBook = playback?.currentTrack?.uri === track.uri;
 
   useEffect(() => {
-    if (!track) return;
     let cancelled = false;
+    setChapters([]);
+    setBookmarks([]);
+    setProgress(null);
+    setNoteInput("");
     setLoading(true);
     Promise.all([
       getTrackChapters(track.id),
@@ -60,10 +70,11 @@ export function ChaptersBookmarksDrawer() {
         setBookmarks(bm);
         setProgress(prog);
       })
-      .catch(() => {
+      .catch((err) => {
         if (!cancelled) {
           setChapters([]);
           setBookmarks([]);
+          setError(err instanceof Error ? err.message : String(err));
         }
       })
       .finally(() => {
@@ -72,7 +83,7 @@ export function ChaptersBookmarksDrawer() {
     return () => {
       cancelled = true;
     };
-  }, [track?.id]);
+  }, [track.id, setError]);
 
   const currentPosMs = isPlayingThisBook
     ? displayPositionMs
@@ -80,16 +91,17 @@ export function ChaptersBookmarksDrawer() {
   const effectiveSpeed = isPlayingThisBook
     ? playback?.speed ?? 1
     : progress?.playbackSpeed ?? 1;
+  const bookDurationMs =
+    isPlayingThisBook && (playback?.durationMs ?? 0) > 0
+      ? playback!.durationMs
+      : track.durationMs;
   const remainingAdjustedMs =
-    Math.max(0, (track?.durationMs ?? 0) - currentPosMs) /
-    Math.max(0.5, effectiveSpeed);
+    Math.max(0, bookDurationMs - currentPosMs) / Math.max(0.5, effectiveSpeed);
 
   const activeChapterIdx = useMemo(() => {
     const found = findActiveChapter(chapters, currentPosMs);
     return found ? found.index : progress?.chapterIndex ?? 0;
   }, [chapters, currentPosMs, progress?.chapterIndex]);
-
-  if (!track) return null;
 
   const jumpToPosition = async (ms: number) => {
     if (isPlayingThisBook) {
@@ -103,16 +115,24 @@ export function ChaptersBookmarksDrawer() {
     const note =
       noteInput.trim() ||
       `Ch. ${formatChapterNum(activeChapterIdx)} · ${formatTime(currentPosMs)}`;
-    const created = await addBookmark(track.id, currentPosMs, note);
-    setBookmarks((prev) =>
-      [...prev, created].sort((a, b) => a.positionMs - b.positionMs)
-    );
-    setNoteInput("");
+    try {
+      const created = await addBookmark(track.id, currentPosMs, note);
+      setBookmarks((prev) =>
+        [...prev, created].sort((a, b) => a.positionMs - b.positionMs)
+      );
+      setNoteInput("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleDeleteBookmark = async (bookmarkId: number) => {
-    await deleteBookmark(bookmarkId);
-    setBookmarks((prev) => prev.filter((b) => b.id !== bookmarkId));
+    try {
+      await deleteBookmark(bookmarkId);
+      setBookmarks((prev) => prev.filter((b) => b.id !== bookmarkId));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   return (
