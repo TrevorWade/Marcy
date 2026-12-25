@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import {
   BookOpen,
+  Car,
   FolderOpen,
   FolderPlus,
   Heart,
@@ -52,6 +53,7 @@ export function HomePage() {
   const setRoute = useMarcyStore((s) => s.setRoute);
   const setLibraryTab = useMarcyStore((s) => s.setLibraryTab);
   const setAudioSettingsOpen = useMarcyStore((s) => s.setAudioSettingsOpen);
+  const setCarModeOpen = useMarcyStore((s) => s.setCarModeOpen);
   const openChaptersForTrack = useMarcyStore((s) => s.openChaptersForTrack);
   const openAlbum = useMarcyStore((s) => s.openAlbum);
   const openPlaylist = useMarcyStore((s) => s.openPlaylist);
@@ -237,6 +239,16 @@ export function HomePage() {
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setCarModeOpen(true)}
+            className="flex h-10 w-10 items-center justify-center rounded-full text-[#A1A1AA] transition hover:bg-white/10 hover:text-white"
+            aria-label="Enter Car Mode"
+            title="Car Mode (C)"
+          >
+            <Car size={18} />
+          </button>
+
           <button
             type="button"
             onClick={() => setAudioSettingsOpen(true)}

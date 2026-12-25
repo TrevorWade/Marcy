@@ -84,6 +84,7 @@ import {
 } from "../api/importer";
 import { findActiveChapter } from "../utils/chapters";
 import { usePlaybackClockStore } from "./usePlaybackClockStore";
+import { useSleepTimerStore } from "./useSleepTimerStore";
 import {
   type QueueSnapshot,
   onQueueUpdated,
@@ -139,6 +140,7 @@ interface MarcyState {
   chaptersTrack: TrackRecord | null;
   diagnosticsOpen: boolean;
   spotifyImportOpen: boolean;
+  carModeOpen: boolean;
   actionMenuContext: { track: TrackRecord; userPlaylistId?: number } | null;
 
   // App & Permissions
@@ -290,6 +292,7 @@ interface MarcyState {
   openChaptersForCurrent: () => void;
   setDiagnosticsOpen: (open: boolean) => void;
   setSpotifyImportOpen: (open: boolean) => void;
+  setCarModeOpen: (open: boolean) => void;
   openTrackActionMenu: (track: TrackRecord, userPlaylistId?: number) => void;
   closeTrackActionMenu: () => void;
   refreshImporterState: () => Promise<void>;
@@ -494,6 +497,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
     chaptersTrack: null,
     diagnosticsOpen: false,
     spotifyImportOpen: false,
+    carModeOpen: false,
     actionMenuContext: null,
 
     appInfo: null,
@@ -1671,8 +1675,16 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
       }),
     handleBack: () => {
       const s = get();
+      if (useSleepTimerStore.getState().modalOpen) {
+        useSleepTimerStore.getState().setModalOpen(false);
+        return true;
+      }
       if (s.actionMenuContext !== null) {
         set({ actionMenuContext: null });
+        return true;
+      }
+      if (s.carModeOpen) {
+        set({ carModeOpen: false });
         return true;
       }
       if (s.spotifyImportOpen) {
@@ -1747,6 +1759,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
         void get().refreshImporterState();
       }
     },
+    setCarModeOpen: (open) => set({ carModeOpen: open }),
     openTrackActionMenu: (track, userPlaylistId) =>
       set({ actionMenuContext: { track, userPlaylistId } }),
     closeTrackActionMenu: () => set({ actionMenuContext: null }),
@@ -1793,7 +1806,8 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
       writeBoolPref(PREF_SWIPE_LEFT, enabled);
       set({ queueSwipeLeftEnabled: enabled });
     },
-    closeAllDrawers: () =>
+    closeAllDrawers: () => {
+      useSleepTimerStore.getState().setModalOpen(false);
       set({
         nowPlayingOpen: false,
         queueOpen: false,
@@ -1802,8 +1816,10 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
         chaptersTrack: null,
         diagnosticsOpen: false,
         spotifyImportOpen: false,
+        carModeOpen: false,
         actionMenuContext: null,
-      }),
+      });
+    },
     setNotice: (msg, action = null) => set({ notice: msg, noticeAction: action }),
     setError: (msg) => set({ error: msg }),
     clearBanner: () => set({ notice: null, noticeAction: null, error: null }),

@@ -5,6 +5,7 @@ import {
   ListOrdered,
   Maximize2,
   Mic2,
+  Moon,
   MoreHorizontal,
   Pause,
   Play,
@@ -19,6 +20,10 @@ import {
 } from "lucide-react";
 import { useMarcyStore } from "../../store/useMarcyStore";
 import { usePlaybackClockStore } from "../../store/usePlaybackClockStore";
+import {
+  formatSleepCountdown,
+  useSleepTimerStore,
+} from "../../store/useSleepTimerStore";
 import { findActiveChapter, formatChapterDisplay } from "../../utils/chapters";
 import { formatSpeed, formatTime } from "../../utils/format";
 import { TrackArtwork } from "../common/TrackArtwork";
@@ -30,6 +35,9 @@ export function DesktopPlayerBar() {
   const tracksByUri = useMarcyStore((s) => s.tracksByUri);
   const favoriteTrackIds = useMarcyStore((s) => s.favoriteTrackIds);
   const displayPositionMs = usePlaybackClockStore((s) => s.displayPositionMs);
+  const sleepMode = useSleepTimerStore((s) => s.mode);
+  const sleepRemainingSec = useSleepTimerStore((s) => s.remainingSec);
+  const setSleepModalOpen = useSleepTimerStore((s) => s.setModalOpen);
 
   const togglePlayPause = useMarcyStore((s) => s.togglePlayPause);
   const toggleFavorite = useMarcyStore((s) => s.toggleFavorite);
@@ -296,6 +304,25 @@ export function DesktopPlayerBar() {
           {upNextCount > 0 && (
             <span className="absolute -top-0.5 -right-0.5 rounded-full bg-[#B91C1C] px-1 text-[9px] font-bold text-white">
               {upNextCount > 99 ? "99+" : upNextCount}
+            </span>
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setSleepModalOpen(true)}
+          className={`flex h-10 items-center gap-1 rounded-lg px-2 text-xs font-semibold transition hover:bg-[#161012] ${
+            sleepMode !== "off"
+              ? "text-warning-soft"
+              : "text-[#A1A1AA] hover:text-white"
+          }`}
+          title="Sleep Timer"
+          aria-label="Sleep Timer"
+        >
+          <Moon size={16} />
+          {sleepMode === "duration" && (
+            <span className="tabular-nums">
+              {formatSleepCountdown(sleepRemainingSec)}
             </span>
           )}
         </button>

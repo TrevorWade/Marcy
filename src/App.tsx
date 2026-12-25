@@ -6,12 +6,14 @@ import { DesktopPlayerBar } from "./components/layout/DesktopPlayerBar";
 import { MiniPlayer } from "./components/layout/MiniPlayer";
 import { Sidebar } from "./components/layout/Sidebar";
 import { AudioSettingsModal } from "./components/player/AudioSettingsModal";
+import { CarModeOverlay } from "./components/player/CarModeOverlay";
 import { ChaptersBookmarksDrawer } from "./components/player/ChaptersBookmarksDrawer";
 import { DiagnosticsModal } from "./components/player/DiagnosticsModal";
 import { SpotifyImportModal } from "./components/importer/SpotifyImportModal";
 import { LyricsDrawer } from "./components/player/LyricsDrawer";
 import { NowPlayingSheet } from "./components/player/NowPlayingSheet";
 import { QueueDrawer } from "./components/player/QueueDrawer";
+import { SleepTimerModal } from "./components/player/SleepTimerModal";
 import { HomePage } from "./pages/HomePage";
 import { LibraryPage } from "./pages/LibraryPage";
 import { SearchPage } from "./pages/SearchPage";
@@ -113,6 +115,9 @@ export function App() {
         } else if (k === "p") {
           e.preventDefault();
           void store.previousChapter();
+        } else if (k === "c") {
+          e.preventDefault();
+          store.setCarModeOpen(true);
         }
       }
     };
@@ -149,6 +154,8 @@ export function App() {
       <DiagnosticsModal />
       <SpotifyImportModal />
       <TrackActionMenu />
+      <SleepTimerModal />
+      <CarModeOverlay />
     </div>
   );
 }

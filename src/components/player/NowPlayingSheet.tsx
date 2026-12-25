@@ -1,15 +1,20 @@
-import { type CSSProperties, useMemo, useRef } from "react";
+import { type CSSProperties, useEffect, useMemo, useRef, useState } from "react";
 import {
+  BookmarkPlus,
   BookOpen,
+  Car,
   ChevronDown,
   ChevronRight,
   Gauge,
   Heart,
   ListOrdered,
   Mic2,
+  Minus,
+  Moon,
   MoreHorizontal,
   Pause,
   Play,
+  Plus,
   Repeat,
   Repeat1,
   RotateCcw,
@@ -19,11 +24,20 @@ import {
   SkipForward,
   SlidersHorizontal,
 } from "lucide-react";
+import { addBookmark } from "../../api/library";
 import { useDialogFocusTrap } from "../../hooks/useDialogFocusTrap";
 import { useMarcyStore } from "../../store/useMarcyStore";
 import { usePlaybackClockStore } from "../../store/usePlaybackClockStore";
-import { findActiveChapter, formatChapterDisplay } from "../../utils/chapters";
-import { formatSpeed, formatTime } from "../../utils/format";
+import {
+  formatSleepCountdown,
+  useSleepTimerStore,
+} from "../../store/useSleepTimerStore";
+import {
+  findActiveChapter,
+  formatChapterDisplay,
+  formatChapterNum,
+} from "../../utils/chapters";
+import { formatLongDuration, formatSpeed, formatTime } from "../../utils/format";
 import { TrackArtwork } from "../common/TrackArtwork";
 
 export function NowPlayingSheet() {
@@ -47,6 +61,16 @@ function NowPlayingSheetContent() {
   const openChaptersForCurrent = useMarcyStore((s) => s.openChaptersForCurrent);
   const toggleFavorite = useMarcyStore((s) => s.toggleFavorite);
   const openTrackActionMenu = useMarcyStore((s) => s.openTrackActionMenu);
+  const setCarModeOpen = useMarcyStore((s) => s.setCarModeOpen);
+  const setSpeed = useMarcyStore((s) => s.setSpeed);
+  const setNotice = useMarcyStore((s) => s.setNotice);
+  const setError = useMarcyStore((s) => s.setError);
+
+  const sleepMode = useSleepTimerStore((s) => s.mode);
+  const sleepRemainingSec = useSleepTimerStore((s) => s.remainingSec);
+  const setSleepModalOpen = useSleepTimerStore((s) => s.setModalOpen);
+
+  const [speedPopoverOpen, setSpeedPopoverOpen] = useState(false);
 
   const togglePlayPause = useMarcyStore((s) => s.togglePlayPause);
   const next = useMarcyStore((s) => s.next);
@@ -64,6 +88,10 @@ function NowPlayingSheetContent() {
 
   const track = playback?.currentTrack ?? null;
   const isBook = track?.mediaType === "audiobook";
+
+  useEffect(() => {
+    setSpeedPopoverOpen(false);
+  }, [track?.uri]);
 
   const activeChapter = useMemo(() => {
     if (!isBook || currentChapters.length === 0) return null;
@@ -84,6 +112,22 @@ function NowPlayingSheetContent() {
   const upNextCount =
     (queue?.userQueue.length ?? 0) + (queue?.contextQueue.length ?? 0);
   const speed = playback?.speed ?? 1;
+  const remainingBookAtSpeedMs =
+    Math.max(0, totalBookDur - displayPositionMs) / Math.max(0.5, speed);
+
+  const handleQuickBookmark = async () => {
+    if (!trackRecord) return;
+    const chLabel = activeChapter
+      ? `Ch. ${formatChapterNum(activeChapter.index)}`
+      : "Bookmark";
+    const note = `${chLabel} · ${formatTime(displayPositionMs)}`;
+    try {
+      await addBookmark(trackRecord.id, Math.floor(displayPositionMs), note);
+      setNotice(`Bookmarked ${formatTime(displayPositionMs)}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   // Per-chapter scrubber bounds when playing an audiobook with chapters
   const usingChapterScrub = Boolean(isBook && activeChapter);
@@ -138,15 +182,17 @@ function NowPlayingSheetContent() {
     >
       {/* Drag Handle & Header */}
       <div className="mx-auto mt-2 h-1 w-9 rounded-full bg-white/25 md:hidden" />
-      <header className="mt-1 flex shrink-0 items-center justify-between gap-2 py-1.5">
-        <button
-          type="button"
-          onClick={() => setNowPlayingOpen(false)}
-          className="flex h-11 w-11 items-center justify-center rounded-full text-white transition hover:bg-white/10"
-          aria-label="Close Now Playing"
-        >
-          <ChevronDown size={26} />
-        </button>
+      <header className="mt-1 grid shrink-0 grid-cols-[88px_1fr_88px] items-center gap-2 py-1.5">
+        <div className="flex items-center">
+          <button
+            type="button"
+            onClick={() => setNowPlayingOpen(false)}
+            className="flex h-11 w-11 items-center justify-center rounded-full text-white transition hover:bg-white/10"
+            aria-label="Close Now Playing"
+          >
+            <ChevronDown size={26} />
+          </button>
+        </div>
 
         <div className="min-w-0 text-center">
           <div className="text-[10px] font-bold uppercase tracking-widest text-white/60">
@@ -157,19 +203,30 @@ function NowPlayingSheetContent() {
           </div>
         </div>
 
-        {trackRecord ? (
+        <div className="flex items-center justify-end">
           <button
             type="button"
-            onClick={() => openTrackActionMenu(trackRecord)}
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-white transition hover:bg-white/10"
-            aria-label={`More options for ${trackRecord.title}`}
-            title="More options"
+            onClick={() => setCarModeOpen(true)}
+            className="flex h-11 w-11 items-center justify-center rounded-full text-white/85 transition hover:bg-white/10 hover:text-white"
+            aria-label="Enter Car Mode"
+            title="Car Mode (C)"
           >
-            <MoreHorizontal size={22} />
+            <Car size={20} />
           </button>
-        ) : (
-          <div className="h-11 w-11 shrink-0" aria-hidden="true" />
-        )}
+          {trackRecord ? (
+            <button
+              type="button"
+              onClick={() => openTrackActionMenu(trackRecord)}
+              className="flex h-11 w-11 items-center justify-center rounded-full text-white transition hover:bg-white/10"
+              aria-label={`More options for ${trackRecord.title}`}
+              title="More options"
+            >
+              <MoreHorizontal size={22} />
+            </button>
+          ) : (
+            <div className="h-11 w-11" aria-hidden="true" />
+          )}
+        </div>
       </header>
 
       {/* Main Content */}
@@ -403,51 +460,154 @@ function NowPlayingSheetContent() {
             )}
           </div>
 
+          {/* Inline Speed Popover (Audiobooks) */}
+          {isBook && speedPopoverOpen && (
+            <div
+              id="marcy-speed-popover"
+              className="space-y-2.5 rounded-2xl border border-[#2A1619] bg-[#140E10] p-3"
+            >
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-[#A1A1AA]">
+                  Playback Speed
+                </span>
+                <span className="font-bold tabular-nums text-[#F87171]">
+                  {formatSpeed(speed)} · {formatLongDuration(remainingBookAtSpeedMs)} left
+                </span>
+              </div>
+              <div className="flex items-center justify-center gap-3">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void setSpeed(Math.max(0.5, Number((speed - 0.05).toFixed(2))))
+                  }
+                  className="flex h-10 w-10 items-center justify-center rounded-full border border-[#2A1619] bg-[#1C1416] text-white hover:bg-[#281C1F]"
+                  aria-label="Decrease speed by 0.05x"
+                >
+                  <Minus size={16} />
+                </button>
+                <span className="min-w-[64px] text-center text-lg font-bold tabular-nums text-white">
+                  {formatSpeed(speed)}
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void setSpeed(Math.min(3.0, Number((speed + 0.05).toFixed(2))))
+                  }
+                  className="flex h-10 w-10 items-center justify-center rounded-full border border-[#2A1619] bg-[#1C1416] text-white hover:bg-[#281C1F]"
+                  aria-label="Increase speed by 0.05x"
+                >
+                  <Plus size={16} />
+                </button>
+              </div>
+              <div className="flex flex-wrap justify-center gap-1.5">
+                {[0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5].map((preset) => {
+                  const active = Math.abs(speed - preset) < 0.02;
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => void setSpeed(preset)}
+                      className={`min-h-[36px] rounded-full px-3 text-xs font-bold tabular-nums transition ${
+                        active
+                          ? "bg-[#B91C1C] text-white"
+                          : "border border-[#2A1619] bg-[#110C0D] text-[#A1A1AA] hover:text-white"
+                      }`}
+                    >
+                      {preset}×
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="flex justify-center border-t border-[#2A1619] pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSpeedPopoverOpen(false);
+                    setAudioSettingsOpen(true);
+                  }}
+                  className="flex min-h-[36px] items-center gap-1.5 rounded-full px-3 text-xs font-semibold text-[#A1A1AA] hover:bg-white/10 hover:text-white"
+                >
+                  <SlidersHorizontal size={14} />
+                  <span>EQ & Audio Settings</span>
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Clean Single-Line Utility Bar */}
           {isBook ? (
             <div className="flex items-center justify-between pt-1">
               <button
                 type="button"
-                onClick={() => setAudioSettingsOpen(true)}
-                className="flex h-10 items-center gap-1.5 rounded-full px-3 text-xs font-semibold whitespace-nowrap text-[#F87171] transition hover:bg-white/10"
+                onClick={() => setSpeedPopoverOpen((v) => !v)}
+                aria-expanded={speedPopoverOpen}
+                aria-controls="marcy-speed-popover"
+                className={`flex h-10 items-center gap-1 rounded-full px-2 text-xs font-semibold whitespace-nowrap transition hover:bg-white/10 ${
+                  speedPopoverOpen
+                    ? "bg-[#991B1B]/30 text-[#F87171]"
+                    : "text-[#F87171]"
+                }`}
               >
-                <Gauge size={16} />
+                <Gauge size={15} />
                 <span>{formatSpeed(speed)}</span>
               </button>
 
               <button
                 type="button"
-                onClick={openChaptersForCurrent}
-                className="flex h-10 items-center gap-1.5 rounded-full px-3 text-xs font-semibold whitespace-nowrap text-[#A1A1AA] transition hover:bg-white/10 hover:text-white"
+                disabled={!trackRecord}
+                onClick={() => void handleQuickBookmark()}
+                className="flex h-10 items-center gap-1 rounded-full px-2 text-xs font-semibold whitespace-nowrap text-[#A1A1AA] transition hover:bg-white/10 hover:text-white disabled:opacity-40"
+                aria-label="Quick bookmark current position"
               >
-                <BookOpen size={16} />
+                <BookmarkPlus size={15} />
+                <span>Mark</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSleepModalOpen(true)}
+                className={`flex h-10 items-center gap-1 rounded-full px-2 text-xs font-semibold whitespace-nowrap transition hover:bg-white/10 ${
+                  sleepMode !== "off"
+                    ? "text-warning-soft"
+                    : "text-[#A1A1AA] hover:text-white"
+                }`}
+                aria-label="Sleep Timer"
+              >
+                <Moon size={15} />
+                <span>
+                  {sleepMode === "duration"
+                    ? formatSleepCountdown(sleepRemainingSec)
+                    : sleepMode !== "off"
+                      ? "End"
+                      : "Timer"}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={openChaptersForCurrent}
+                className="flex h-10 items-center gap-1 rounded-full px-2 text-xs font-semibold whitespace-nowrap text-[#A1A1AA] transition hover:bg-white/10 hover:text-white"
+              >
+                <BookOpen size={15} />
                 <span>Chapters</span>
               </button>
 
               <button
                 type="button"
-                onClick={() => setAudioSettingsOpen(true)}
-                className="flex h-10 items-center gap-1.5 rounded-full px-3 text-xs font-semibold whitespace-nowrap text-[#A1A1AA] transition hover:bg-white/10 hover:text-white"
-              >
-                <SlidersHorizontal size={16} />
-                <span>EQ</span>
-              </button>
-
-              <button
-                type="button"
                 onClick={() => setQueueOpen(true)}
-                className="flex h-10 items-center gap-1.5 rounded-full px-3 text-xs font-semibold whitespace-nowrap text-[#A1A1AA] transition hover:bg-white/10 hover:text-white"
+                className="flex h-10 items-center gap-1 rounded-full px-2 text-xs font-semibold whitespace-nowrap text-[#A1A1AA] transition hover:bg-white/10 hover:text-white"
+                aria-label="Queue"
               >
-                <ListOrdered size={16} />
-                <span>Queue{upNextCount > 0 ? ` (${upNextCount})` : ""}</span>
+                <ListOrdered size={15} />
+                <span>{upNextCount > 0 ? upNextCount : "Queue"}</span>
               </button>
             </div>
           ) : (
-            <div className="grid grid-cols-3 items-center pt-1">
+            <div className="flex items-center justify-between pt-1">
               <button
                 type="button"
                 onClick={() => setAudioSettingsOpen(true)}
-                className="justify-self-start flex h-10 items-center gap-1.5 rounded-full px-3 text-xs font-semibold whitespace-nowrap text-[#A1A1AA] transition hover:bg-white/10 hover:text-white"
+                className="flex h-10 items-center gap-1.5 rounded-full px-2.5 text-xs font-semibold whitespace-nowrap text-[#A1A1AA] transition hover:bg-white/10 hover:text-white"
               >
                 <SlidersHorizontal size={16} />
                 <span>EQ</span>
@@ -455,8 +615,28 @@ function NowPlayingSheetContent() {
 
               <button
                 type="button"
+                onClick={() => setSleepModalOpen(true)}
+                className={`flex h-10 items-center gap-1.5 rounded-full px-2.5 text-xs font-semibold whitespace-nowrap transition hover:bg-white/10 ${
+                  sleepMode !== "off"
+                    ? "text-warning-soft"
+                    : "text-[#A1A1AA] hover:text-white"
+                }`}
+                aria-label="Sleep Timer"
+              >
+                <Moon size={16} />
+                <span>
+                  {sleepMode === "duration"
+                    ? formatSleepCountdown(sleepRemainingSec)
+                    : sleepMode !== "off"
+                      ? "End"
+                      : "Timer"}
+                </span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setQueueOpen(true)}
-                className="justify-self-center flex h-10 items-center gap-1.5 rounded-full px-3 text-xs font-semibold whitespace-nowrap text-[#A1A1AA] transition hover:bg-white/10 hover:text-white"
+                className="flex h-10 items-center gap-1.5 rounded-full px-2.5 text-xs font-semibold whitespace-nowrap text-[#A1A1AA] transition hover:bg-white/10 hover:text-white"
               >
                 <ListOrdered size={16} />
                 <span>Queue{upNextCount > 0 ? ` (${upNextCount})` : ""}</span>
@@ -466,7 +646,7 @@ function NowPlayingSheetContent() {
                 type="button"
                 disabled={!track}
                 onClick={() => setLyricsOpen(true)}
-                className="justify-self-end flex h-10 items-center gap-1.5 rounded-full px-3 text-xs font-semibold whitespace-nowrap text-[#A1A1AA] transition hover:bg-white/10 hover:text-white disabled:opacity-40"
+                className="flex h-10 items-center gap-1.5 rounded-full px-2.5 text-xs font-semibold whitespace-nowrap text-[#A1A1AA] transition hover:bg-white/10 hover:text-white disabled:opacity-40"
               >
                 <Mic2 size={16} />
                 <span>Lyrics</span>
