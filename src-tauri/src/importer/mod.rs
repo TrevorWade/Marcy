@@ -1405,33 +1405,42 @@ mod platform {
             .sum()
     }
 
-    fn spotdl_home_dir() -> Option<PathBuf> {
-        let home = if cfg!(target_os = "windows") {
-            std::env::var_os("USERPROFILE")
-        } else {
-            std::env::var_os("HOME")
-        }?;
-        Some(PathBuf::from(home).join(".spotdl"))
-    }
-
     pub async fn uninstall_tools<R: Runtime>(
         app: AppHandle<R>,
         db: Arc<Database>,
         importer: Arc<SpotifyImporter>,
     ) -> Result<UninstallImporterResult, String> {
-        if importer.active_job.lock().unwrap().is_some() {
-            return Err("Cancel or finish the active import before uninstalling spotDL.".to_string());
-        }
-        if importer.installing.load(Ordering::SeqCst) {
+        if importer
+            .installing
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
             return Err("Wait for spotDL setup to finish before uninstalling.".to_string());
+        }
+        struct OwnedResetFlag(Arc<SpotifyImporter>);
+        impl Drop for OwnedResetFlag {
+            fn drop(&mut self) {
+                self.0.installing.store(false, Ordering::SeqCst);
+            }
+        }
+        let install_guard = OwnedResetFlag(importer.clone());
+
+        if importer
+            .active_job
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            return Err("Cancel or finish the active import before uninstalling spotDL.".to_string());
         }
 
         let app_clone = app.clone();
         let db_clone = db.clone();
         tauri::async_runtime::spawn_blocking(move || -> Result<UninstallImporterResult, String> {
+            let _install_guard = install_guard;
             let mut bytes_freed: u64 = 0;
             let mut removed_tools_dir = false;
-            let mut removed_spotdl_home = false;
+            let removed_spotdl_home = false;
             let mut removed_archives: usize = 0;
 
             if let Some(tools) = tools_dir(&app_clone) {
@@ -1441,16 +1450,6 @@ mod platform {
                         format!("Failed removing Marcy tools folder ({}): {e}", tools.display())
                     })?;
                     removed_tools_dir = true;
-                }
-            }
-
-            if let Some(home_dot) = spotdl_home_dir() {
-                if home_dot.exists() {
-                    bytes_freed = bytes_freed.saturating_add(dir_bytes(&home_dot));
-                    std::fs::remove_dir_all(&home_dot).map_err(|e| {
-                        format!("Failed removing spotDL folder ({}): {e}", home_dot.display())
-                    })?;
-                    removed_spotdl_home = true;
                 }
             }
 
@@ -1658,7 +1657,16 @@ mod platform {
             child_pid: Mutex::new(None),
         });
         {
-            let mut guard = importer.active_job.lock().unwrap();
+            let mut guard = importer
+                .active_job
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if importer.installing.load(Ordering::SeqCst) {
+                return Err(
+                    "Wait for spotDL setup or uninstall to finish before starting an import."
+                        .to_string(),
+                );
+            }
             if guard.is_some() {
                 return Err(
                     "Another Spotify import is already running. Cancel it first or wait for it to finish."
@@ -2343,7 +2351,7 @@ mod platform {
         }
 
         let exit_status = child.wait();
-        *job.child_pid.lock().unwrap() = None;
+        *job.child_pid.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
         let cancelled = job.cancel_flag.load(Ordering::SeqCst);
         let after_files = list_audio_filenames(&target_dir);
@@ -2384,8 +2392,12 @@ mod platform {
             },
         );
 
-        let _ = scanner::scan_folder(&app, &db, &art_cache, folder.id);
-        let _ = db.upsert_spotify_import(
+        let mut post_errors: Vec<String> = Vec::new();
+        if let Err(err) = scanner::scan_folder(&app, &db, &art_cache, folder.id) {
+            eprintln!("[Marcy] Post-import scan failed for folder {}: {err}", folder.id);
+            post_errors.push(format!("Library scan failed: {err}"));
+        }
+        if let Err(err) = db.upsert_spotify_import(
             folder.id,
             &preview.canonical_key,
             &preview.canonical_url,
@@ -2394,7 +2406,10 @@ mod platform {
             thumbnail_url.as_deref(),
             downloaded_count,
             skipped_count,
-        );
+        ) {
+            eprintln!("[Marcy] Failed to record Spotify import for folder {}: {err}", folder.id);
+            post_errors.push(format!("Saving import record failed: {err}"));
+        }
         let _ = app.emit("marcy://library-updated", ());
 
         if cancelled {
@@ -2463,6 +2478,32 @@ mod platform {
                     log_line: None,
                     is_resync,
                     error: Some(friendly_err),
+                },
+            );
+            return;
+        }
+
+        if !post_errors.is_empty() {
+            let joined = post_errors.join(" | ");
+            emit_import(
+                &app,
+                SpotifyImportProgressEvent {
+                    job_id,
+                    phase: "error".to_string(),
+                    message: format!("Downloads finished, but post-import failed: {joined}"),
+                    playlist_title,
+                    spotify_url: preview.canonical_url,
+                    folder_id: Some(folder.id),
+                    folder_path: Some(folder_path_str),
+                    total_tracks,
+                    downloaded_count,
+                    skipped_count,
+                    failed_count,
+                    current_track: None,
+                    recent_event: None,
+                    log_line: None,
+                    is_resync,
+                    error: Some(joined),
                 },
             );
             return;

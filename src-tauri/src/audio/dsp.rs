@@ -73,6 +73,12 @@ pub fn soft_limit(x: f32) -> f32 {
     }
 }
 
+pub fn soft_limit_interleaved(samples: &mut [f32]) {
+    for s in samples.iter_mut() {
+        *s = soft_limit(*s);
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct BiquadCoeffs {
     b0: f64,
@@ -282,6 +288,10 @@ impl EqualizerDsp {
                 _ => BiquadCoeffs::peaking(sr, freq as f64, 1.414, gain),
             };
         }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.config.enabled
     }
 
     pub fn process_interleaved(&mut self, samples: &mut [f32]) {
@@ -670,5 +680,19 @@ mod tests {
             (out_energy - in_energy).abs() < 0.05 * in_energy,
             "Expected sanitized flat EQ passthrough, got out_energy={out_energy} vs in_energy={in_energy}"
         );
+    }
+
+    #[test]
+    fn soft_limit_interleaved_clamps_peaks_and_sanitizes_non_finite() {
+        let mut buf = vec![0.0_f32, 0.5, -0.5, 1.5, -2.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        soft_limit_interleaved(&mut buf);
+        assert_eq!(buf[0], 0.0);
+        assert!((buf[1] - 0.5).abs() < 1e-6);
+        assert!((buf[2] + 0.5).abs() < 1e-6);
+        assert!(buf[3].is_finite() && buf[3] > 0.90 && buf[3] < 1.0);
+        assert!(buf[4].is_finite() && buf[4] < -0.90 && buf[4] > -1.0);
+        assert_eq!(buf[5], 0.0);
+        assert_eq!(buf[6], 0.0);
+        assert_eq!(buf[7], 0.0);
     }
 }

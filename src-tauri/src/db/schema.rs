@@ -6,6 +6,7 @@ pub fn initialize_schema(conn: &Connection) -> rusqlite::Result<()> {
         PRAGMA journal_mode = WAL;
         PRAGMA foreign_keys = ON;
         PRAGMA synchronous = NORMAL;
+        PRAGMA busy_timeout = 5000;
 
         CREATE TABLE IF NOT EXISTS folders (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -75,6 +76,8 @@ pub fn initialize_schema(conn: &Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS idx_tracks_media_type ON tracks(media_type);
         CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist);
         CREATE INDEX IF NOT EXISTS idx_tracks_album ON tracks(album, album_artist);
+        CREATE INDEX IF NOT EXISTS idx_tracks_last_played ON tracks(media_type, last_played_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_audiobook_progress_updated ON audiobook_progress(updated_at DESC);
         CREATE INDEX IF NOT EXISTS idx_chapters_track ON chapters(track_id, chapter_index);
         CREATE INDEX IF NOT EXISTS idx_bookmarks_track ON bookmarks(track_id, position_ms);
 
@@ -137,7 +140,7 @@ pub fn initialize_schema(conn: &Connection) -> rusqlite::Result<()> {
 
         CREATE TABLE IF NOT EXISTS spotify_imports (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            folder_id INTEGER NOT NULL UNIQUE REFERENCES folders(id) ON DELETE CASCADE,
+            folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
             canonical_key TEXT NOT NULL UNIQUE,
             spotify_url TEXT NOT NULL,
             kind TEXT NOT NULL,
@@ -150,10 +153,84 @@ pub fn initialize_schema(conn: &Connection) -> rusqlite::Result<()> {
         );
 
         CREATE INDEX IF NOT EXISTS idx_spotify_imports_key ON spotify_imports(canonical_key);
+        CREATE INDEX IF NOT EXISTS idx_spotify_imports_folder ON spotify_imports(folder_id);
         ",
     )?;
 
-    // Idempotent column migration for existing SQLite databases created before custom folder covers.
-    let _ = conn.execute("ALTER TABLE folders ADD COLUMN custom_art_hash TEXT", []);
+    let user_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+
+    if user_version < 1 {
+        let mut stmt = conn.prepare("PRAGMA table_info(folders)")?;
+        let has_custom_art = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .iter()
+            .any(|name| name == "custom_art_hash");
+        drop(stmt);
+
+        if !has_custom_art {
+            conn.execute("ALTER TABLE folders ADD COLUMN custom_art_hash TEXT", [])?;
+        }
+        conn.pragma_update(None, "user_version", 1i64)?;
+    }
+
+    if user_version < 2 {
+        let create_sql: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'spotify_imports'",
+                [],
+                |row| row.get(0),
+            )
+            .ok();
+
+        let needs_rebuild = create_sql
+            .as_deref()
+            .map(|sql| {
+                let normalized = sql
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_ascii_lowercase();
+                normalized.contains("folder_id integer not null unique")
+            })
+            .unwrap_or(false);
+
+        if needs_rebuild {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(
+                "
+                CREATE TABLE spotify_imports_v2 (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+                    canonical_key TEXT NOT NULL UNIQUE,
+                    spotify_url TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    thumbnail_url TEXT,
+                    last_synced_at INTEGER,
+                    last_added_count INTEGER NOT NULL DEFAULT 0,
+                    last_skipped_count INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL
+                );
+                INSERT INTO spotify_imports_v2 (
+                    id, folder_id, canonical_key, spotify_url, kind, title, thumbnail_url,
+                    last_synced_at, last_added_count, last_skipped_count, created_at
+                )
+                SELECT
+                    id, folder_id, canonical_key, spotify_url, kind, title, thumbnail_url,
+                    last_synced_at, last_added_count, last_skipped_count, created_at
+                FROM spotify_imports;
+                DROP TABLE spotify_imports;
+                ALTER TABLE spotify_imports_v2 RENAME TO spotify_imports;
+                CREATE INDEX IF NOT EXISTS idx_spotify_imports_key ON spotify_imports(canonical_key);
+                CREATE INDEX IF NOT EXISTS idx_spotify_imports_folder ON spotify_imports(folder_id);
+                ",
+            )?;
+            tx.commit()?;
+        }
+
+        conn.pragma_update(None, "user_version", 2i64)?;
+    }
+
     Ok(())
 }

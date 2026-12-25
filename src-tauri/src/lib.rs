@@ -744,27 +744,33 @@ async fn read_clipboard_text() -> Result<String, String> {
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_marcy_audio::init())
-        .register_uri_scheme_protocol("marcy-art", |ctx, request| {
-            let app = ctx.app_handle();
-            let raw_path = request.uri().path().trim_start_matches('/');
-            if let Some(cache) = app.try_state::<Arc<ArtCache>>() {
-                if let Some(file_path) = cache.resolve_path(raw_path) {
-                    if let Ok(bytes) = std::fs::read(file_path) {
-                        return tauri::http::Response::builder()
-                            .status(200)
-                            .header("Content-Type", "image/jpeg")
-                            .header("Access-Control-Allow-Origin", "*")
-                            .header("Cache-Control", "public, max-age=31536000, immutable")
-                            .body(bytes)
-                            .unwrap();
-                    }
-                }
-            }
-            tauri::http::Response::builder()
-                .status(404)
-                .header("Access-Control-Allow-Origin", "*")
-                .body(Vec::new())
-                .unwrap()
+        .register_asynchronous_uri_scheme_protocol("marcy-art", |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            let raw_path = request.uri().path().trim_start_matches('/').to_string();
+            tauri::async_runtime::spawn_blocking(move || {
+                let bytes = app
+                    .try_state::<Arc<ArtCache>>()
+                    .and_then(|cache| cache.resolve_path(&raw_path))
+                    .and_then(|file_path| std::fs::read(file_path).ok());
+
+                let resp = match bytes {
+                    Some(body) => tauri::http::Response::builder()
+                        .status(200)
+                        .header("Content-Type", "image/jpeg")
+                        .header("Cache-Control", "public, max-age=31536000, immutable")
+                        .body(body),
+                    None => tauri::http::Response::builder()
+                        .status(404)
+                        .body(Vec::new()),
+                };
+
+                let response = resp.unwrap_or_else(|_| {
+                    let mut fallback = tauri::http::Response::new(Vec::new());
+                    *fallback.status_mut() = tauri::http::StatusCode::INTERNAL_SERVER_ERROR;
+                    fallback
+                });
+                responder.respond(response);
+            });
         })
         .setup(|app| {
             #[cfg(desktop)]

@@ -3,6 +3,7 @@ pub mod lrc;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek};
 use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -84,6 +85,19 @@ fn http_client() -> &'static Client {
             .build()
             .unwrap_or_else(|_| Client::new())
     })
+}
+
+const MAX_SIDECAR_LRC_BYTES: u64 = 2 * 1024 * 1024;
+const NEGATIVE_CACHE_TTL_SECS: i64 = 7 * 24 * 60 * 60;
+static LRCLIB_BACKOFF_UNTIL: AtomicI64 = AtomicI64::new(0);
+
+fn parse_retry_after_secs(resp: &reqwest::Response) -> i64 {
+    resp.headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .map(|s| s.clamp(10, 600))
+        .unwrap_or(60)
 }
 
 fn unix_now_secs() -> i64 {
@@ -232,7 +246,12 @@ async fn load_local_sidecar_text<R: Runtime>(
                     .then(|| sidecar.to_string_lossy().to_string())
             })?;
         return tauri::async_runtime::spawn_blocking(move || {
-            let bytes = std::fs::read(candidate_path).ok()?;
+            let file = File::open(candidate_path).ok()?;
+            let mut bytes = Vec::new();
+            file.take(MAX_SIDECAR_LRC_BYTES + 1).read_to_end(&mut bytes).ok()?;
+            if bytes.len() as u64 > MAX_SIDECAR_LRC_BYTES {
+                return None;
+            }
             let text = read_text_lossy(&bytes);
             (!text.trim().is_empty()).then_some(text)
         })
@@ -253,9 +272,12 @@ async fn load_local_sidecar_text<R: Runtime>(
             if fd < 0 {
                 return None;
             }
-            let mut file = unsafe { File::from_raw_fd(fd) };
+            let file = unsafe { File::from_raw_fd(fd) };
             let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes).ok()?;
+            file.take(MAX_SIDECAR_LRC_BYTES + 1).read_to_end(&mut bytes).ok()?;
+            if bytes.len() as u64 > MAX_SIDECAR_LRC_BYTES {
+                return None;
+            }
             let text = read_text_lossy(&bytes);
             (!text.trim().is_empty()).then_some(text)
         })
@@ -389,6 +411,11 @@ pub async fn fetch_from_lrclib(
         && !album.trim().eq_ignore_ascii_case("Unknown Album"))
     .then(|| album.trim());
 
+    let now = unix_now_secs();
+    if now < LRCLIB_BACKOFF_UNTIL.load(Ordering::Relaxed) {
+        return Err("LRCLIB rate-limited; backing off".to_string());
+    }
+
     let client = http_client();
 
     // 1. Exact lookup when artist is known
@@ -410,6 +437,11 @@ pub async fn fetch_from_lrclib(
             .send()
             .await
         {
+            if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                let wait = parse_retry_after_secs(&resp);
+                LRCLIB_BACKOFF_UNTIL.store(unix_now_secs().saturating_add(wait), Ordering::Relaxed);
+                return Err(format!("LRCLIB rate-limited (retry after {wait}s)"));
+            }
             if resp.status().is_success() {
                 if let Ok(rec) = resp.json::<LrclibRecord>().await {
                     let has_any = rec
@@ -445,8 +477,17 @@ pub async fn fetch_from_lrclib(
         .await
         .map_err(|e| format!("LRCLIB request failed: {e}"))?;
 
+    if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let wait = parse_retry_after_secs(&resp);
+        LRCLIB_BACKOFF_UNTIL.store(unix_now_secs().saturating_add(wait), Ordering::Relaxed);
+        return Err(format!("LRCLIB rate-limited (retry after {wait}s)"));
+    }
+
     if !resp.status().is_success() {
-        return Ok(None);
+        return match resp.status() {
+            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE => Ok(None),
+            status => Err(format!("LRCLIB returned HTTP {status}")),
+        };
     }
 
     let candidates = resp
@@ -517,6 +558,13 @@ pub async fn resolve_lyrics_offline_first(
 
     if !force_refresh {
         if let Ok(Some(cached)) = db.get_cached_lyrics(track_uri) {
+            if cached.source == "none" {
+                let age = unix_now_secs().saturating_sub(cached.fetched_at);
+                if age < NEGATIVE_CACHE_TTL_SECS {
+                    return Some(LyricsResult::empty(track_uri.to_string()));
+                }
+                return None;
+            }
             return Some(build_result_from_raw(
                 track_uri.to_string(),
                 LyricsSource::LrclibCached,
@@ -576,11 +624,25 @@ pub async fn resolve_lyrics<R: Runtime>(
                 record.instrumental,
             ))
         }
-        Ok(None) => Ok(LyricsResult::empty(track_uri)),
+        Ok(None) => {
+            let _ = db.save_cached_lyrics(&CachedLyricsRecord {
+                track_uri: track_uri.clone(),
+                source: "none".to_string(),
+                synced_lrc: None,
+                plain_lyrics: None,
+                instrumental: false,
+                offset_ms: 0,
+                fetched_at: unix_now_secs(),
+            });
+            Ok(LyricsResult::empty(track_uri))
+        }
         Err(_) => {
             // If offline during force_refresh, still return previously cached lyrics if available
             if force_refresh {
                 if let Ok(Some(cached)) = db.get_cached_lyrics(&track_uri) {
+                    if cached.source == "none" {
+                        return Ok(LyricsResult::empty(track_uri));
+                    }
                     return Ok(build_result_from_raw(
                         track_uri,
                         LyricsSource::LrclibCached,
@@ -698,6 +760,46 @@ mod tests {
                 res.synced_lrc.is_some() || res.plain_lyrics.is_some(),
                 "Expected synced or plain lyrics from LRCLIB"
             );
+        });
+    }
+
+    #[test]
+    fn negative_lyrics_cache_honors_ttl() {
+        tauri::async_runtime::block_on(async {
+            let db = Arc::new(Database::open_in_memory().unwrap());
+            let uri = "file:///music/obscure.mp3";
+            let now = unix_now_secs();
+
+            // Fresh negative cache suppresses network lookup by returning empty result
+            db.save_cached_lyrics(&CachedLyricsRecord {
+                track_uri: uri.to_string(),
+                source: "none".to_string(),
+                synced_lrc: None,
+                plain_lyrics: None,
+                instrumental: false,
+                offset_ms: 0,
+                fetched_at: now,
+            })
+            .unwrap();
+            let hit = resolve_lyrics_offline_first(&db, None, None, uri, false)
+                .await
+                .expect("Fresh negative cache should return empty result");
+            assert_eq!(hit.source, LyricsSource::None);
+            assert!(hit.lines.is_empty());
+
+            // Expired negative cache returns None so caller retries network
+            db.save_cached_lyrics(&CachedLyricsRecord {
+                track_uri: uri.to_string(),
+                source: "none".to_string(),
+                synced_lrc: None,
+                plain_lyrics: None,
+                instrumental: false,
+                offset_ms: 0,
+                fetched_at: now - NEGATIVE_CACHE_TTL_SECS - 10,
+            })
+            .unwrap();
+            let expired = resolve_lyrics_offline_first(&db, None, None, uri, false).await;
+            assert!(expired.is_none(), "Expired negative cache should trigger retry");
         });
     }
 }

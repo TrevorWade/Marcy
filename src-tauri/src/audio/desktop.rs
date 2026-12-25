@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -23,7 +24,7 @@ use symphonia::core::units::Time;
 use tauri::{AppHandle, Manager, Runtime};
 use walkdir::WalkDir;
 
-use super::dsp::{equal_power_gains, EqualizerDsp, WsolaTimeStretch};
+use super::dsp::{equal_power_gains, soft_limit_interleaved, EqualizerDsp, WsolaTimeStretch};
 use super::{
     AudioBackend, AudioEvent, AudioTrackItem, EqConfig, MediaType, PermissionStatus,
     PlaybackStatus, PlayerController, RemoteCommand,
@@ -234,6 +235,10 @@ struct ActiveDecoder {
     src_channels: usize,
     resample_pos: f64,
     pending_interleaved: Vec<f32>,
+    sample_buf: Option<SampleBuffer<f32>>,
+    sample_buf_rate: u32,
+    sample_buf_channels: usize,
+    consecutive_decode_errors: u32,
     stretch: WsolaTimeStretch,
     eof: bool,
     ready_samples: VecDeque<f32>,
@@ -293,13 +298,20 @@ fn open_decoder(track: &AudioTrackItem, dst_sample_rate: u32) -> Result<ActiveDe
         src_channels,
         resample_pos: 0.0,
         pending_interleaved: Vec::new(),
+        sample_buf: None,
+        sample_buf_rate: 0,
+        sample_buf_channels: 0,
+        consecutive_decode_errors: 0,
         stretch: WsolaTimeStretch::new(dst_sample_rate),
         eof: false,
         ready_samples: VecDeque::new(),
     })
 }
 
-fn setup_cpal_output(shared: Arc<Mutex<SharedAudioBuffer>>) -> Result<(Stream, u32), String> {
+fn setup_cpal_output(
+    shared: Arc<Mutex<SharedAudioBuffer>>,
+    stream_error: Arc<AtomicBool>,
+) -> Result<(Stream, u32), String> {
     let host = cpal::default_host();
     let device = host
         .default_output_device()
@@ -313,7 +325,11 @@ fn setup_cpal_output(shared: Arc<Mutex<SharedAudioBuffer>>) -> Result<(Stream, u
     let sample_format = supported.sample_format();
     let config: StreamConfig = supported.into();
 
-    let err_fn = |err| eprintln!("[Marcy] Audio output stream error: {err}");
+    let err_flag = stream_error.clone();
+    let err_fn = move |err| {
+        eprintln!("[Marcy] Audio output stream error: {err}");
+        err_flag.store(true, Ordering::SeqCst);
+    };
 
     let stream = match sample_format {
         SampleFormat::F32 => device.build_output_stream(
@@ -377,8 +393,10 @@ fn fill_stereo_frames<T: Copy>(
 
     let vol = guard.volume;
     for frame in out.chunks_mut(out_channels) {
-        let l = guard.samples.pop_front().unwrap_or(0.0) * vol;
-        let r = guard.samples.pop_front().unwrap_or(l / vol.max(0.0001)) * vol;
+        let raw_l = guard.samples.pop_front().unwrap_or(0.0);
+        let raw_r = guard.samples.pop_front().unwrap_or(raw_l);
+        let l = raw_l * vol;
+        let r = raw_r * vol;
         if out_channels >= 2 {
             frame[0] = convert(l);
             frame[1] = convert(r);
@@ -403,13 +421,15 @@ fn run_audio_worker<R: Runtime>(
     smtc: Arc<Mutex<Option<MediaControls>>>,
 ) {
     let shared = Arc::new(Mutex::new(SharedAudioBuffer::default()));
-    let (_stream, dst_sample_rate) = match setup_cpal_output(shared.clone()) {
-        Ok(res) => res,
+    let stream_error = Arc::new(AtomicBool::new(false));
+    let (mut stream, mut dst_sample_rate) = match setup_cpal_output(shared.clone(), stream_error.clone()) {
+        Ok((s, sr)) => (Some(s), sr),
         Err(e) => {
             emit_to_controller(&app, AudioEvent::Error { message: e });
-            return;
+            (None, 48_000)
         }
     };
+    let mut last_stream_retry = Instant::now();
 
     let mut active: Option<ActiveDecoder> = None;
     let mut staged_next: Option<AudioTrackItem> = None;
@@ -419,9 +439,41 @@ fn run_audio_worker<R: Runtime>(
     let mut eq_dsp = EqualizerDsp::new(dst_sample_rate, 2);
     let mut last_tick = Instant::now();
     let mut completed_emitted = false;
-    let target_queue_samples = (dst_sample_rate as usize) * 2 / 4; // ~250ms stereo buffer
+    let mut target_queue_samples = (dst_sample_rate as usize) * 2 / 4; // ~250ms stereo buffer
 
     loop {
+        if stream_error.swap(false, Ordering::SeqCst) {
+            stream = None;
+            last_stream_retry = Instant::now();
+        }
+        if stream.is_none() && last_stream_retry.elapsed() >= Duration::from_secs(1) {
+            last_stream_retry = Instant::now();
+            match setup_cpal_output(shared.clone(), stream_error.clone()) {
+                Ok((new_stream, new_sr)) => {
+                    stream = Some(new_stream);
+                    if new_sr != dst_sample_rate {
+                        let old_sr = dst_sample_rate.max(1);
+                        dst_sample_rate = new_sr;
+                        eq_dsp.set_sample_rate(new_sr);
+                        target_queue_samples = (new_sr as usize) * 2 / 4;
+                        if let Some(dec) = active.as_mut() {
+                            dec.stretch = WsolaTimeStretch::new(new_sr);
+                        }
+                        if let Some(cf) = crossfade.as_mut() {
+                            cf.outgoing.stretch = WsolaTimeStretch::new(new_sr);
+                            cf.frames_done = ((cf.frames_done as u64 * new_sr as u64)
+                                / old_sr as u64) as usize;
+                            cf.total_frames = (((cf.total_frames as u64 * new_sr as u64)
+                                / old_sr as u64) as usize)
+                                .max(1);
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[Marcy] Audio output reconnect failed: {e}");
+                }
+            }
+        }
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
                 DesktopCmd::LoadAndPlay {
@@ -544,7 +596,9 @@ fn run_audio_worker<R: Runtime>(
                     };
                     let eff_cf_ms = (crossfade_ms as u64).min(max_cf_ms).min(max_next_ms);
                     let remaining_ms = dec.duration_ms.saturating_sub(dec.position_ms);
-                    if eff_cf_ms >= 200 && remaining_ms <= eff_cf_ms {
+                    let wall_remaining_ms =
+                        ((remaining_ms as f64) / (speed.clamp(0.5, 3.0) as f64)).round() as u64;
+                    if eff_cf_ms >= 200 && wall_remaining_ms <= eff_cf_ms {
                         let next_item = staged_next.take().unwrap();
                         if let Ok(incoming_dec) = open_decoder(&next_item, dst_sample_rate) {
                             let outgoing_dec = active.take().unwrap();
@@ -605,7 +659,11 @@ fn run_audio_worker<R: Runtime>(
                                 mixed.push(out_r * gain_out + in_r * gain_in);
                                 cf.frames_done = (cf.frames_done + 1).min(cf.total_frames);
                             }
-                            eq_dsp.process_interleaved(&mut mixed);
+                            if eq_dsp.is_enabled() {
+                                eq_dsp.process_interleaved(&mut mixed);
+                            } else {
+                                soft_limit_interleaved(&mut mixed);
+                            }
                             shared.lock().unwrap().samples.extend(mixed);
                         }
 
@@ -621,7 +679,11 @@ fn run_audio_worker<R: Runtime>(
                     match ensure_deck_samples(dec, dst_sample_rate, speed, 1024) {
                         Ok(()) if !dec.ready_samples.is_empty() => {
                             let mut chunk: Vec<f32> = dec.ready_samples.drain(..).collect();
-                            eq_dsp.process_interleaved(&mut chunk);
+                            if eq_dsp.is_enabled() {
+                                eq_dsp.process_interleaved(&mut chunk);
+                            } else {
+                                soft_limit_interleaved(&mut chunk);
+                            }
                             shared.lock().unwrap().samples.extend(chunk);
                         }
                         Ok(()) if dec.eof => {
@@ -693,6 +755,7 @@ fn seek_decoder(dec: &mut ActiveDecoder, pos_ms: u64) -> Result<(), String> {
     dec.pending_interleaved.clear();
     dec.ready_samples.clear();
     dec.resample_pos = 0.0;
+    dec.consecutive_decode_errors = 0;
     dec.stretch.reset();
     dec.eof = false;
     dec.position_ms = pos_ms;
@@ -703,6 +766,7 @@ fn decode_next_chunk(
     dec: &mut ActiveDecoder,
     dst_sample_rate: u32,
 ) -> Result<Option<Vec<f32>>, String> {
+    const MAX_CONSECUTIVE_DECODE_ERRORS: u32 = 64;
     loop {
         let packet = match dec.format.next_packet() {
             Ok(pkt) => pkt,
@@ -711,7 +775,16 @@ fn decode_next_chunk(
             {
                 return Ok(None);
             }
+            Err(SymphoniaError::IoError(err))
+                if err.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                continue;
+            }
             Err(SymphoniaError::ResetRequired) => {
+                dec.consecutive_decode_errors = dec.consecutive_decode_errors.saturating_add(1);
+                if dec.consecutive_decode_errors > MAX_CONSECUTIVE_DECODE_ERRORS {
+                    return Err("Decoder reset loop exceeded limit".to_string());
+                }
                 dec.decoder.reset();
                 continue;
             }
@@ -723,8 +796,17 @@ fn decode_next_chunk(
         }
 
         let decoded = match dec.decoder.decode(&packet) {
-            Ok(d) => d,
-            Err(SymphoniaError::DecodeError(_)) => continue,
+            Ok(d) => {
+                dec.consecutive_decode_errors = 0;
+                d
+            }
+            Err(SymphoniaError::DecodeError(err)) => {
+                dec.consecutive_decode_errors = dec.consecutive_decode_errors.saturating_add(1);
+                if dec.consecutive_decode_errors > MAX_CONSECUTIVE_DECODE_ERRORS {
+                    return Err(format!("Too many consecutive decode errors: {err}"));
+                }
+                continue;
+            }
             Err(e) => return Err(format!("Decode error: {e}")),
         };
 
@@ -743,23 +825,65 @@ fn decode_next_chunk(
             dec.position_ms = (time.seconds * 1000) + ((time.frac * 1000.0) as u64);
         }
 
-        let mut sample_buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+        let needed_frames = decoded.capacity();
+        let needed_samples = needed_frames.saturating_mul(dec.src_channels);
+        let needs_realloc = dec.sample_buf.as_ref().is_none_or(|b| {
+            b.capacity() < needed_samples
+                || dec.sample_buf_rate != spec.rate
+                || dec.sample_buf_channels != dec.src_channels
+        });
+        if needs_realloc {
+            dec.sample_buf = Some(SampleBuffer::<f32>::new(needed_frames as u64, spec));
+            dec.sample_buf_rate = spec.rate;
+            dec.sample_buf_channels = dec.src_channels;
+        }
+        let sample_buf = dec.sample_buf.as_mut().unwrap();
         sample_buf.copy_interleaved_ref(decoded);
         let src = sample_buf.samples();
         if src.is_empty() {
             continue;
         }
 
-        // Convert to stereo interleaved
+        // Convert to stereo interleaved (with surround downmix for >2 channels)
         let frames = src.len() / dec.src_channels;
         let mut stereo = Vec::with_capacity(frames * 2);
         for f in 0..frames {
             let base = f * dec.src_channels;
-            let l = src[base];
-            let r = if dec.src_channels >= 2 {
-                src[base + 1]
-            } else {
-                l
+            let (l, r) = match dec.src_channels {
+                1 => (src[base], src[base]),
+                2 => (src[base], src[base + 1]),
+                3 => {
+                    let c = src[base + 2] * 0.707;
+                    (src[base] + c, src[base + 1] + c)
+                }
+                4 => (
+                    src[base] + src[base + 2] * 0.707,
+                    src[base + 1] + src[base + 3] * 0.707,
+                ),
+                5 => {
+                    let c = src[base + 2] * 0.707;
+                    (
+                        src[base] + c + src[base + 3] * 0.707,
+                        src[base + 1] + c + src[base + 4] * 0.707,
+                    )
+                }
+                ch => {
+                    // Assume FL, FR, FC, LFE (omitted), RL, RR, ...
+                    let c = src[base + 2] * 0.707;
+                    let mut out_l = src[base] + c;
+                    let mut out_r = src[base + 1] + c;
+                    if ch >= 6 {
+                        out_l += src[base + 4] * 0.707;
+                        out_r += src[base + 5] * 0.707;
+                    }
+                    let mut extra = 6;
+                    while extra + 1 < ch {
+                        out_l += src[base + extra] * 0.5;
+                        out_r += src[base + extra + 1] * 0.5;
+                        extra += 2;
+                    }
+                    (out_l, out_r)
+                }
             };
             stereo.push(l);
             stereo.push(r);

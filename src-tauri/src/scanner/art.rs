@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::{BufWriter, Cursor};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
@@ -23,11 +24,19 @@ pub struct ArtCache {
     root: PathBuf,
 }
 
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 impl ArtCache {
     pub fn new(root: PathBuf) -> Result<Self, String> {
         std::fs::create_dir_all(&root)
             .map_err(|e| format!("Failed to create artwork cache directory: {e}"))?;
         Ok(Self { root })
+    }
+
+    fn unique_tmp_path(&self, hash: &str) -> PathBuf {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        self.root.join(format!("{hash}.{pid}.{seq}.tmp"))
     }
 
     pub fn store_artwork(&self, raw_bytes: &[u8]) -> Option<String> {
@@ -50,14 +59,18 @@ impl ArtCache {
                 reader.limits(artwork_limits());
                 if let Ok((w, h)) = reader.into_dimensions() {
                     if w > 0 && h > 0 && w <= 512 && h <= 512 {
-                        let tmp_dest = self.root.join(format!("{hash}.tmp"));
+                        let tmp_dest = self.unique_tmp_path(&hash);
                         if std::fs::write(&tmp_dest, raw_bytes).is_ok() {
-                            let _ = std::fs::rename(&tmp_dest, &dest);
+                            if std::fs::rename(&tmp_dest, &dest).is_ok() {
+                                return Some(hash);
+                            }
+                            let _ = std::fs::remove_file(&tmp_dest);
                             if dest.exists() {
                                 return Some(hash);
                             }
+                        } else {
+                            let _ = std::fs::remove_file(&tmp_dest);
                         }
-                        let _ = std::fs::remove_file(&tmp_dest);
                     }
                 }
             }
@@ -75,7 +88,7 @@ impl ArtCache {
         };
         let rgb = resized.to_rgb8();
 
-        let tmp_dest = self.root.join(format!("{hash}.tmp"));
+        let tmp_dest = self.unique_tmp_path(&hash);
         {
             let file = File::create(&tmp_dest).ok()?;
             let mut writer = BufWriter::new(file);

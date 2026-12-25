@@ -250,6 +250,8 @@ pub use models::{
     SpotifyImportRecord, TopSearchResult, TrackRecord,
 };
 
+pub type FileFingerprint = (i64, u64, MediaType, Option<String>);
+
 pub struct Database {
     conn: Mutex<Connection>,
 }
@@ -525,10 +527,10 @@ impl Database {
     pub fn get_folder_file_fingerprints(
         &self,
         folder_id: i64,
-    ) -> Result<HashMap<String, (i64, u64, MediaType)>, String> {
+    ) -> Result<HashMap<String, FileFingerprint>, String> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
-            .prepare("SELECT uri, mtime, size_bytes, media_type FROM tracks WHERE folder_id = ?1")
+            .prepare("SELECT uri, mtime, size_bytes, media_type, lrc_uri FROM tracks WHERE folder_id = ?1")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![folder_id], |row| {
@@ -539,6 +541,7 @@ impl Database {
                         row.get::<_, i64>(1)?,
                         row.get::<_, i64>(2)?.max(0) as u64,
                         parse_media_type(&mt_raw),
+                        row.get::<_, Option<String>>(4)?,
                     ),
                 ))
             })
@@ -886,6 +889,7 @@ impl Database {
                    p.position_ms, p.chapter_index, p.playback_speed, p.updated_at
             FROM audiobook_progress p
             JOIN tracks t ON t.id = p.track_id
+            WHERE t.media_type = 'audiobook'
             ORDER BY p.updated_at DESC
             LIMIT ?1
         ";
@@ -1020,21 +1024,44 @@ impl Database {
         };
 
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
+        let mut global_stmt = conn
             .prepare(
-                "SELECT entity_type, entity_id, bm25(search_fts) AS rank
+                "SELECT entity_type, entity_id
                  FROM search_fts
                  WHERE search_fts MATCH ?1
-                 ORDER BY rank ASC
-                 LIMIT 60",
+                 ORDER BY bm25(search_fts) ASC
+                 LIMIT 1",
+            )
+            .map_err(|e| e.to_string())?;
+        let top_global: Option<(String, String)> = global_stmt
+            .query_row(params![fts_query], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let mut group_stmt = conn
+            .prepare(
+                "SELECT entity_type, entity_id
+                 FROM search_fts
+                 WHERE search_fts MATCH ?1 AND entity_type = ?2
+                 ORDER BY bm25(search_fts) ASC
+                 LIMIT ?3",
             )
             .map_err(|e| e.to_string())?;
 
-        let matches: Vec<(String, String)> = stmt
-            .query_map(params![fts_query], |row| Ok((row.get(0)?, row.get(1)?)))
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
+        let mut matches: Vec<(String, String)> = Vec::with_capacity(65);
+        if let Some(top) = top_global {
+            matches.push(top);
+        }
+        for (entity_type, limit) in [("song", 25i64), ("audiobook", 15i64), ("artist", 12i64), ("album", 12i64)] {
+            let group_rows: Vec<(String, String)> = group_stmt
+                .query_map(params![fts_query, entity_type, limit], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            matches.extend(group_rows);
+        }
 
         let mut results = GroupedSearchResults::default();
         let mut seen_artists = HashSet::new();
@@ -1222,6 +1249,17 @@ impl Database {
         }
 
         tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn update_queue_position(&self, position_ms: u64) -> Result<(), String> {
+        let now = unix_now_secs();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE queue_meta SET current_position_ms = ?1, updated_at = ?2 WHERE id = 1",
+            params![position_ms as i64, now],
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -1641,7 +1679,9 @@ impl Database {
         conn.query_row(
             "SELECT id, folder_id, canonical_key, spotify_url, kind, title, thumbnail_url,
                     last_synced_at, last_added_count, last_skipped_count, created_at
-             FROM spotify_imports WHERE folder_id = ?1",
+             FROM spotify_imports WHERE folder_id = ?1
+             ORDER BY COALESCE(last_synced_at, created_at) DESC, id DESC
+             LIMIT 1",
             params![folder_id],
             Self::row_to_spotify_import,
         )
@@ -2170,5 +2210,160 @@ mod tests {
         .unwrap();
         db.remove_folder(folder.id).unwrap();
         assert!(db.list_spotify_imports().unwrap().is_empty());
+    }
+
+    #[test]
+    fn update_queue_position_only_updates_position() {
+        let db = Database::open_in_memory().unwrap();
+        let track = AudioTrackItem {
+            uri: "/music/test.mp3".into(),
+            file_name: "test.mp3".into(),
+            media_type: MediaType::Music,
+            title: "Test".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            duration_ms: 180_000,
+            size_bytes: 1024,
+        };
+        let state = PersistedQueueState {
+            current_track: Some(track.clone()),
+            current_position_ms: 1_000,
+            shuffle_enabled: true,
+            repeat_mode: "all".into(),
+            context_label: "Playlist".into(),
+            history: vec![],
+            user_queue: vec![track.clone()],
+            context_queue: vec![track],
+            original_order: vec![],
+        };
+        db.save_queue_state(&state).unwrap();
+        db.update_queue_position(42_500).unwrap();
+
+        let loaded = db.load_queue_state().unwrap().unwrap();
+        assert_eq!(loaded.current_position_ms, 42_500);
+        assert!(loaded.shuffle_enabled);
+        assert_eq!(loaded.repeat_mode, "all");
+        assert_eq!(loaded.context_label, "Playlist");
+        assert_eq!(loaded.user_queue.len(), 1);
+        assert_eq!(loaded.context_queue.len(), 1);
+    }
+
+    #[test]
+    fn schema_migration_v0_to_v2_allows_multiple_singles_per_folder() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE folders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                uri_or_path TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK (kind IN ('music', 'audiobook')),
+                last_scanned_at INTEGER
+            );
+            CREATE TABLE spotify_imports (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                folder_id INTEGER NOT NULL UNIQUE REFERENCES folders(id) ON DELETE CASCADE,
+                canonical_key TEXT NOT NULL UNIQUE,
+                spotify_url TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                thumbnail_url TEXT,
+                last_synced_at INTEGER,
+                last_added_count INTEGER NOT NULL DEFAULT 0,
+                last_skipped_count INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
+            );
+            INSERT INTO folders (id, uri_or_path, name, kind) VALUES (1, '/singles', 'Spotify Singles', 'music');
+            INSERT INTO spotify_imports (folder_id, canonical_key, spotify_url, kind, title, created_at)
+                VALUES (1, 'track:aaa', 'https://open.spotify.com/track/aaa', 'track', 'Song A', 100);
+            ",
+        )
+        .unwrap();
+
+        schema::initialize_schema(&conn).unwrap();
+        let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver, 2);
+
+        let db = Database {
+            conn: Mutex::new(conn),
+        };
+        let folder = db.get_folder(1).unwrap().unwrap();
+        assert_eq!(folder.custom_art_hash, None);
+        db.upsert_spotify_import(
+            1,
+            "track:bbb",
+            "https://open.spotify.com/track/bbb",
+            "track",
+            "Song B",
+            None,
+            1,
+            0,
+        )
+        .unwrap();
+        assert_eq!(db.list_spotify_imports().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn search_grouped_does_not_starve_artists_albums_or_audiobooks() {
+        let db = Database::open_in_memory().unwrap();
+        let music_dir = db
+            .upsert_folder("/music", "Music", FolderKind::Music)
+            .unwrap();
+        let book_dir = db
+            .upsert_folder("/books", "Books", FolderKind::Audiobook)
+            .unwrap();
+
+        for i in 0..80 {
+            db.upsert_track_with_chapters(
+                &NewTrackInput {
+                    folder_id: music_dir.id,
+                    uri: format!("/music/starlight_{i}.mp3"),
+                    file_name: format!("starlight_{i}.mp3"),
+                    media_type: MediaType::Music,
+                    title: format!("Starlight Track {i}"),
+                    artist: "Starlight Band".into(),
+                    album_artist: "Starlight Band".into(),
+                    album: "Starlight Album".into(),
+                    track_no: Some(i as u32),
+                    disc_no: None,
+                    duration_ms: 180_000,
+                    art_hash: None,
+                    mtime: 1,
+                    size_bytes: 1000,
+                    lrc_uri: None,
+                },
+                &[],
+            )
+            .unwrap();
+        }
+        db.upsert_track_with_chapters(
+            &NewTrackInput {
+                folder_id: book_dir.id,
+                uri: "/books/starlight_chronicles.m4b".into(),
+                file_name: "starlight_chronicles.m4b".into(),
+                media_type: MediaType::Audiobook,
+                title: "Starlight Chronicles".into(),
+                artist: "Starlight Author".into(),
+                album_artist: "Starlight Author".into(),
+                album: "Starlight Chronicles".into(),
+                track_no: None,
+                disc_no: None,
+                duration_ms: 3600_000,
+                art_hash: None,
+                mtime: 1,
+                size_bytes: 5000,
+                lrc_uri: None,
+            },
+            &[],
+        )
+        .unwrap();
+        db.rebuild_search_index().unwrap();
+
+        let res = db.search_grouped("starlight").unwrap();
+        assert!(!res.songs.is_empty());
+        assert!(!res.artists.is_empty(), "Artist was starved by songs");
+        assert!(!res.albums.is_empty(), "Album was starved by songs");
+        assert!(!res.audiobooks.is_empty(), "Audiobook was starved by songs");
+        assert!(res.top_result.is_some());
     }
 }

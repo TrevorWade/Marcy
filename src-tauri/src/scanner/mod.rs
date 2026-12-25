@@ -347,7 +347,13 @@ where
             .to_string();
         let expected_media_type = classify_media_type(&file_name, folder_kind);
 
-        let meta = entry.metadata().map_err(|e| e.to_string())?;
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("[Marcy] Scanner skipped {} (metadata error): {e}", path.display());
+                continue;
+            }
+        };
         let size_bytes = meta.len();
         let mtime = meta
             .modified()
@@ -356,9 +362,15 @@ where
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
 
+        let lrc_uri = lrc_by_dir_stem.get(&(dir_key, stem)).cloned();
+
         let processed = idx + 1;
-        if let Some(&(prev_mtime, prev_size, prev_media_type)) = existing.get(&uri) {
-            if prev_mtime == mtime && prev_size == size_bytes && prev_media_type == expected_media_type {
+        if let Some((prev_mtime, prev_size, prev_media_type, prev_lrc_uri)) = existing.get(&uri) {
+            if *prev_mtime == mtime
+                && *prev_size == size_bytes
+                && *prev_media_type == expected_media_type
+                && *prev_lrc_uri == lrc_uri
+            {
                 summary.skipped_unchanged += 1;
                 if idx == 0 || processed == total || last_emit.elapsed() >= Duration::from_millis(200) {
                     on_progress(ScanProgressEvent {
@@ -375,9 +387,13 @@ where
             }
         }
 
-        let lrc_uri = lrc_by_dir_stem.get(&(dir_key, stem)).cloned();
-
-        let file = File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+        let file = match File::open(path) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("[Marcy] Scanner skipped {} (open error): {e}", path.display());
+                continue;
+            }
+        };
         let parsed = parse_audio_stream(BufReader::new(file), &file_name, folder_kind, art_cache);
 
         summary.chapters_extracted += parsed.chapters.len();
@@ -525,10 +541,11 @@ fn scan_android_saf_folder<R: Runtime>(
         let expected_media_type = classify_media_type(&entry.file_name, folder_kind);
         let processed = idx + 1;
 
-        if let Some(&(prev_mtime, prev_size, prev_media_type)) = existing.get(&entry.uri) {
-            if prev_mtime == entry.last_modified_ms
-                && prev_size == entry.size_bytes
-                && prev_media_type == expected_media_type
+        if let Some((prev_mtime, prev_size, prev_media_type, prev_lrc_uri)) = existing.get(&entry.uri) {
+            if *prev_mtime == entry.last_modified_ms
+                && *prev_size == entry.size_bytes
+                && *prev_media_type == expected_media_type
+                && *prev_lrc_uri == entry.lrc_uri
             {
                 summary.skipped_unchanged += 1;
                 if idx == 0 || processed == total || last_emit.elapsed() >= Duration::from_millis(200) {
@@ -639,10 +656,10 @@ pub fn import_mediastore_music<R: Runtime>(
         let expected_media_type = classify_media_type(&entry.file_name, FolderKind::Music);
         let processed = idx + 1;
 
-        if let Some(&(prev_mtime, prev_size, prev_media_type)) = existing.get(&entry.uri) {
-            if prev_mtime == entry.last_modified_ms
-                && prev_size == entry.size_bytes
-                && prev_media_type == expected_media_type
+        if let Some((prev_mtime, prev_size, prev_media_type, _prev_lrc_uri)) = existing.get(&entry.uri) {
+            if *prev_mtime == entry.last_modified_ms
+                && *prev_size == entry.size_bytes
+                && *prev_media_type == expected_media_type
             {
                 summary.skipped_unchanged += 1;
                 if idx == 0 || processed == total || last_emit.elapsed() >= Duration::from_millis(200) {
@@ -919,7 +936,7 @@ mod tests {
         assert_eq!(reverted.kind, FolderKind::Audiobook);
         let fp = db.get_folder_file_fingerprints(folder.id).unwrap();
         assert_eq!(fp.len(), 2);
-        assert!(fp.values().all(|(_, _, mt)| *mt == MediaType::Audiobook));
+        assert!(fp.values().all(|(_, _, mt, _)| *mt == MediaType::Audiobook));
 
         // Fingerprints also force rescan instead of skipping if expected media_type disagrees
         scan_desktop_directory(&db, &art_cache, folder.id, &folder_dir, FolderKind::Music)

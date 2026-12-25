@@ -205,8 +205,13 @@ impl<R: Runtime> PlayerController<R> {
         let (resolved_start_ms, resolved_speed) =
             self.resolve_start_state(&track, explicit_start_ms, music_speed);
 
-        let (next_track, eff_cf, snap, q_snap) = {
+        let (next_track, eff_cf, snap, q_snap, prev_state) = {
             let mut guard = self.state.lock().unwrap();
+            let prev_state = (
+                guard.backend_loaded,
+                guard.last_progress_persist,
+                guard.snapshot.clone(),
+            );
             let next_track = guard.queue.peek_next();
             let eff_cf =
                 effective_crossfade_for(&track, next_track.as_ref(), guard.requested_crossfade_ms);
@@ -228,12 +233,23 @@ impl<R: Runtime> PlayerController<R> {
                 eff_cf,
                 guard.snapshot.clone(),
                 guard.queue.snapshot(),
+                prev_state,
             )
         };
 
         let _ = self.backend.set_speed(resolved_speed);
-        self.backend.set_crossfade_ms(eff_cf)?;
-        self.backend.load_and_play(track, resolved_start_ms)?;
+        let load_res = self
+            .backend
+            .set_crossfade_ms(eff_cf)
+            .and_then(|()| self.backend.load_and_play(track, resolved_start_ms));
+        if let Err(err) = load_res {
+            let _ = self.backend.set_speed(prev_state.2.speed);
+            let mut guard = self.state.lock().unwrap();
+            guard.backend_loaded = prev_state.0;
+            guard.last_progress_persist = prev_state.1;
+            guard.snapshot = prev_state.2;
+            return Err(err);
+        }
         let _ = self.backend.stage_next(next_track);
         self.persist_queue_now();
         self.emit_snapshot(&snap);
@@ -320,7 +336,7 @@ impl<R: Runtime> PlayerController<R> {
         let Some(db) = &self.db else {
             return;
         };
-        let (track_opt, pos_ms, speed, persisted) = {
+        let (track_opt, pos_ms, speed) = {
             let mut guard = self.state.lock().unwrap();
             if !force {
                 if let Some(last) = guard.last_progress_persist {
@@ -334,11 +350,10 @@ impl<R: Runtime> PlayerController<R> {
                 guard.snapshot.current_track.clone(),
                 guard.snapshot.position_ms,
                 guard.snapshot.speed,
-                guard.queue.to_persisted(guard.snapshot.position_ms),
             )
         };
 
-        let _ = db.save_queue_state(&persisted);
+        let _ = db.update_queue_position(pos_ms);
 
         let Some(track) = track_opt else {
             return;
