@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Bookmark,
   BookOpen,
@@ -20,6 +20,7 @@ import {
   getTrackChapters,
   listBookmarks,
 } from "../../api/library";
+import { useDialogFocusTrap } from "../../hooks/useDialogFocusTrap";
 import { useMarcyStore } from "../../store/useMarcyStore";
 import { usePlaybackClockStore } from "../../store/usePlaybackClockStore";
 import type { TrackRecord } from "../../api/library";
@@ -49,6 +50,8 @@ function ChaptersBookmarksDrawerContent({ track }: { track: TrackRecord }) {
   const [progress, setProgress] = useState<AudiobookProgress | null>(null);
   const [noteInput, setNoteInput] = useState("");
   const [loading, setLoading] = useState(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useDialogFocusTrap(true, dialogRef, () => openChaptersForTrack(null));
 
   const isPlayingThisBook = playback?.currentTrack?.uri === track.uri;
 
@@ -137,6 +140,8 @@ function ChaptersBookmarksDrawerContent({ track }: { track: TrackRecord }) {
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-label="Audiobook Chapters and Bookmarks"
@@ -310,7 +315,8 @@ function ChaptersBookmarksDrawerContent({ track }: { track: TrackRecord }) {
                   value={noteInput}
                   onChange={(e) => setNoteInput(e.target.value)}
                   placeholder={`Note at ${formatTime(currentPosMs)}...`}
-                  className="min-h-[46px] flex-1 rounded-xl border border-[#2A1619] bg-[#161012] px-3.5 text-xs text-white placeholder-[#A1A1AA] outline-none focus:border-[#EF4444]"
+                  aria-label="Bookmark note"
+                  className="min-h-[46px] flex-1 rounded-xl border border-[#2A1619] bg-[#161012] px-3.5 text-xs text-white placeholder-[#A1A1AA] outline-none focus:border-[#EF4444] focus-visible:ring-2 focus-visible:ring-[#EF4444]/40"
                 />
                 <button
                   type="button"

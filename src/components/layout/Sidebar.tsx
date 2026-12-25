@@ -89,6 +89,7 @@ export function Sidebar() {
               key={id}
               type="button"
               onClick={() => setRoute(id)}
+              aria-current={active ? "page" : undefined}
               className={`flex min-h-[48px] w-full items-center gap-3 rounded-xl px-3.5 text-sm font-semibold transition-colors ${
                 active
                   ? "bg-[#161012] text-white border border-[#2A1619]"

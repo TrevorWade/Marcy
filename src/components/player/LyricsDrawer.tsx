@@ -12,6 +12,7 @@ import {
   type LyricsSource,
   getTrackLyrics,
 } from "../../api/lyrics";
+import { useDialogFocusTrap } from "../../hooks/useDialogFocusTrap";
 import { useMarcyStore } from "../../store/useMarcyStore";
 import { usePlaybackClockStore } from "../../store/usePlaybackClockStore";
 
@@ -51,6 +52,8 @@ function LyricsDrawerContent() {
   const lineRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const programmaticScrollRef = useRef(false);
   const fetchSeqRef = useRef(0);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useDialogFocusTrap(true, dialogRef, () => setLyricsOpen(false));
 
   const track = playback?.currentTrack ?? null;
 
@@ -129,6 +132,8 @@ function LyricsDrawerContent() {
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-label="Time-Synced Lyrics"

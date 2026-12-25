@@ -1,4 +1,6 @@
+import { useRef } from "react";
 import { Activity, X } from "lucide-react";
+import { useDialogFocusTrap } from "../../hooks/useDialogFocusTrap";
 import { useMarcyStore } from "../../store/useMarcyStore";
 
 export function DiagnosticsModal() {
@@ -7,11 +9,15 @@ export function DiagnosticsModal() {
   const appInfo = useMarcyStore((s) => s.appInfo);
   const playback = useMarcyStore((s) => s.playback);
   const eventLogs = useMarcyStore((s) => s.eventLogs);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useDialogFocusTrap(open, dialogRef, () => setDiagnosticsOpen(false));
 
   if (!open) return null;
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-label="Audio Diagnostics"

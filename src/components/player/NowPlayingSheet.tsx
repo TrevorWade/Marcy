@@ -17,6 +17,7 @@ import {
   SkipForward,
   SlidersHorizontal,
 } from "lucide-react";
+import { useDialogFocusTrap } from "../../hooks/useDialogFocusTrap";
 import { useMarcyStore } from "../../store/useMarcyStore";
 import { usePlaybackClockStore } from "../../store/usePlaybackClockStore";
 import { findActiveChapter, formatChapterDisplay } from "../../utils/chapters";
@@ -53,6 +54,8 @@ function NowPlayingSheetContent() {
   const cycleRepeat = useMarcyStore((s) => s.cycleRepeat);
 
   const touchStartY = useRef<number | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useDialogFocusTrap(true, dialogRef, () => setNowPlayingOpen(false));
 
   const track = playback?.currentTrack ?? null;
   const isBook = track?.mediaType === "audiobook";
@@ -103,6 +106,8 @@ function NowPlayingSheetContent() {
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-label="Now Playing"

@@ -13,6 +13,7 @@ import {
   SkipForward,
   SlidersHorizontal,
   Volume2,
+  VolumeX,
 } from "lucide-react";
 import { useMarcyStore } from "../../store/useMarcyStore";
 import { usePlaybackClockStore } from "../../store/usePlaybackClockStore";
@@ -34,6 +35,7 @@ export function DesktopPlayerBar() {
   const toggleShuffle = useMarcyStore((s) => s.toggleShuffle);
   const cycleRepeat = useMarcyStore((s) => s.cycleRepeat);
   const setVolume = useMarcyStore((s) => s.setVolume);
+  const toggleMute = useMarcyStore((s) => s.toggleMute);
 
   const setNowPlayingOpen = useMarcyStore((s) => s.setNowPlayingOpen);
   const setQueueOpen = useMarcyStore((s) => s.setQueueOpen);
@@ -87,6 +89,7 @@ export function DesktopPlayerBar() {
               onClick={() => setNowPlayingOpen(true)}
               className="group relative shrink-0"
               title="Open full-screen Now Playing"
+              aria-label="Open full-screen Now Playing"
             >
               <TrackArtwork
                 artHash={artHash}
@@ -219,6 +222,7 @@ export function DesktopPlayerBar() {
             onClick={openChaptersForCurrent}
             className="flex h-10 items-center gap-1.5 rounded-lg border border-[#2A1619] bg-[#161012] px-2.5 text-xs font-semibold text-[#F87171] transition hover:bg-[#231417]"
             title="Chapters & Bookmarks"
+            aria-label="Audiobook chapters and bookmarks"
           >
             <BookOpen size={16} />
             <span className="hidden lg:inline">Chapters</span>
@@ -269,7 +273,15 @@ export function DesktopPlayerBar() {
         </button>
 
         <div className="ml-1 hidden lg:flex items-center gap-1.5">
-          <Volume2 size={16} className="text-[#A1A1AA]" />
+          <button
+            type="button"
+            onClick={() => void toggleMute()}
+            className="flex h-9 w-9 items-center justify-center rounded-lg text-[#A1A1AA] transition hover:bg-[#161012] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EF4444]"
+            aria-label={volume <= 0.001 ? "Unmute" : "Mute"}
+            title={volume <= 0.001 ? "Unmute (M)" : "Mute (M)"}
+          >
+            {volume <= 0.001 ? <VolumeX size={16} /> : <Volume2 size={16} />}
+          </button>
           <input
             type="range"
             min={0}

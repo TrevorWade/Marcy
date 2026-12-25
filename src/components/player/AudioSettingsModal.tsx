@@ -10,6 +10,7 @@ import {
   X,
 } from "lucide-react";
 import { EQ_BAND_LABELS, type EqConfig, type EqPreset } from "../../api/audio";
+import { useDialogFocusTrap } from "../../hooks/useDialogFocusTrap";
 import { useMarcyStore } from "../../store/useMarcyStore";
 import { formatSpeed } from "../../utils/format";
 
@@ -168,6 +169,8 @@ export function AudioSettingsModal() {
 
   const eqSyncTimer = useRef<number | null>(null);
   const isDraggingEqRef = useRef(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useDialogFocusTrap(open, dialogRef, () => setAudioSettingsOpen(false));
   const latestDraftEqRef = useRef<EqConfig>(DEFAULT_EQ);
   const latestPresetRef = useRef<string | null>(null);
 
@@ -299,6 +302,8 @@ export function AudioSettingsModal() {
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-label="Audio Settings and 10-Band EQ"
@@ -394,7 +399,7 @@ export function AudioSettingsModal() {
                 <path
                   d={svgCurve.linePath}
                   fill="none"
-                  stroke={draftEq.enabled ? "#EF4444" : "#52525B"}
+                  stroke={draftEq.enabled ? "#EF4444" : "#A1A1AA"}
                   strokeWidth="2.5"
                   strokeLinecap="round"
                   strokeLinejoin="round"
@@ -405,7 +410,7 @@ export function AudioSettingsModal() {
                     cx={pt.x}
                     cy={pt.y}
                     r="3.5"
-                    fill={draftEq.enabled ? "#F87171" : "#71717A"}
+                    fill={draftEq.enabled ? "#F87171" : "#A1A1AA"}
                     stroke="#FFFFFF"
                     strokeWidth="1.2"
                   />
@@ -498,7 +503,7 @@ export function AudioSettingsModal() {
                         <button
                           type="button"
                           onClick={() => void deletePreset(preset.name)}
-                          className="pr-2.5 text-white/70 hover:text-white"
+                          className="flex h-9 w-8 items-center justify-center pr-1 text-white hover:text-[#FCA5A5]"
                           aria-label={`Delete preset ${preset.name}`}
                         >
                           <Trash2 size={12} />
@@ -515,7 +520,8 @@ export function AudioSettingsModal() {
                   value={newPresetName}
                   onChange={(e) => setNewPresetName(e.target.value)}
                   placeholder="Save custom preset name..."
-                  className="min-h-[42px] flex-1 rounded-xl border border-[#2A1619] bg-[#161012] px-3 text-xs text-white placeholder-[#A1A1AA] outline-none focus:border-[#EF4444]"
+                  aria-label="Custom EQ preset name"
+                  className="min-h-[42px] flex-1 rounded-xl border border-[#2A1619] bg-[#161012] px-3 text-xs text-white placeholder-[#A1A1AA] outline-none focus:border-[#EF4444] focus-visible:ring-2 focus-visible:ring-[#EF4444]/40"
                 />
                 <button
                   type="button"
@@ -652,6 +658,7 @@ export function AudioSettingsModal() {
                 type="button"
                 role="switch"
                 aria-checked={queueSwipeRightEnabled}
+                aria-label="Swipe right to queue next"
                 onClick={() =>
                   setQueueSwipeRightEnabled(!queueSwipeRightEnabled)
                 }
@@ -680,6 +687,7 @@ export function AudioSettingsModal() {
                 type="button"
                 role="switch"
                 aria-checked={queueSwipeLeftEnabled}
+                aria-label="Swipe left to remove from queue"
                 onClick={() => setQueueSwipeLeftEnabled(!queueSwipeLeftEnabled)}
                 className={`relative h-7 w-12 shrink-0 rounded-full transition ${
                   queueSwipeLeftEnabled ? "bg-[#B91C1C]" : "bg-white/15"

@@ -115,6 +115,7 @@ interface MarcyState {
   selectedArtist: string | null;
   selectedPlaylistFolderId: number | null;
   navHistory: NavSnapshot[];
+  searchFocusSeq: number;
 
   nowPlayingOpen: boolean;
   queueOpen: boolean;
@@ -157,6 +158,7 @@ interface MarcyState {
   playback: PlaybackSnapshot | null;
   currentChapters: ChapterRecord[];
   musicCount: number;
+  lastNonZeroVolume: number;
   queue: QueueSnapshot | null;
   eqPresets: EqPreset[];
   eventLogs: string[];
@@ -203,6 +205,7 @@ interface MarcyState {
   seek: (positionMs: number) => Promise<void>;
   skipBy: (deltaMs: number) => Promise<void>;
   setVolume: (volume: number) => Promise<void>;
+  toggleMute: () => Promise<void>;
   setSpeed: (speed: number) => Promise<void>;
   setCrossfade: (durationMs: number) => Promise<void>;
   applyEq: (config: EqConfig, presetName?: string | null) => Promise<void>;
@@ -225,6 +228,7 @@ interface MarcyState {
 
   // Navigation & Drawer actions
   setRoute: (route: AppRoute) => void;
+  focusSearch: () => void;
   setLibraryTab: (tab: LibraryTab) => void;
   openAlbum: (album: AlbumSummary) => void;
   openArtist: (artistName: string) => void;
@@ -427,6 +431,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
     selectedArtist: null,
     selectedPlaylistFolderId: null,
     navHistory: [],
+    searchFocusSeq: 0,
 
     nowPlayingOpen: false,
     queueOpen: false,
@@ -464,6 +469,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
     playback: null,
     currentChapters: [],
     musicCount: 0,
+    lastNonZeroVolume: 1,
     queue: null,
     eqPresets: [],
     eventLogs: [],
@@ -1007,9 +1013,26 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
     setVolume: async (volume) => {
       try {
         const snap = await playerSetVolume(volume);
+        if (snap.volume > 0.01) {
+          set({ lastNonZeroVolume: snap.volume });
+        }
         applyPlaybackSnapshot(snap);
       } catch (err) {
         set({ error: errorMessage(err) });
+      }
+    },
+
+    toggleMute: async () => {
+      const s = get();
+      const currentVol = s.playback?.volume ?? 1;
+      if (currentVol > 0.001) {
+        if (currentVol > 0.01) {
+          set({ lastNonZeroVolume: currentVol });
+        }
+        await s.setVolume(0);
+      } else {
+        const restore = s.lastNonZeroVolume > 0.01 ? s.lastNonZeroVolume : 1;
+        await s.setVolume(restore);
       }
     },
 
@@ -1190,6 +1213,10 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           navHistory: [...s.navHistory.slice(-29), prev],
         };
       }),
+    focusSearch: () => {
+      get().setRoute("search");
+      set((s) => ({ searchFocusSeq: s.searchFocusSeq + 1 }));
+    },
     setLibraryTab: (tab) =>
       set((s) => {
         if (

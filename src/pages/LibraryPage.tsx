@@ -328,7 +328,7 @@ export function LibraryPage() {
                 type="button"
                 disabled={updatingCover}
                 onClick={() => coverInputRef.current?.click()}
-                className="group relative block rounded-xl focus:outline-none disabled:opacity-60"
+                className="group relative block rounded-xl focus:outline-none focus-visible:ring-2 focus-visible:ring-[#EF4444] disabled:opacity-60"
                 title="Choose custom playlist cover art"
                 aria-label="Choose custom playlist cover art"
               >
@@ -346,9 +346,9 @@ export function LibraryPage() {
               </button>
             </div>
 
-            <h2 className="mt-5 text-2xl font-bold leading-tight tracking-tight text-white sm:text-3xl">
+            <h1 className="mt-5 text-2xl font-bold leading-tight tracking-tight text-white sm:text-3xl">
               {selectedPlaylist.folder.name}
-            </h2>
+            </h1>
 
             <div className="mt-2 flex items-center justify-between gap-3">
               <div className="min-w-0">
@@ -540,9 +540,9 @@ export function LibraryPage() {
               <div className="text-xs font-semibold uppercase tracking-wider text-[#F87171]">
                 Album
               </div>
-              <h2 className="mt-1 text-2xl font-bold text-white sm:text-3xl">
+              <h1 className="mt-1 text-2xl font-bold text-white sm:text-3xl">
                 {selectedAlbum.album}
-              </h2>
+              </h1>
               <p className="mt-1 text-sm text-[#A1A1AA]">
                 {selectedAlbum.albumArtist} · {albumTracks.length} songs ·{" "}
                 {formatLongDuration(selectedAlbum.totalDurationMs)}
@@ -618,8 +618,9 @@ export function LibraryPage() {
                   <button
                     type="button"
                     onClick={() => void enqueueNext(track)}
-                    className="flex h-11 w-11 items-center justify-center rounded-xl text-[#A1A1AA] hover:bg-[#161012] hover:text-white"
+                    className="flex h-11 w-11 items-center justify-center rounded-xl text-[#A1A1AA] hover:bg-[#161012] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EF4444]"
                     title="Play next"
+                    aria-label={`Play next: ${track.title}`}
                   >
                     <ListPlus size={17} />
                   </button>
@@ -645,9 +646,9 @@ export function LibraryPage() {
               <div className="text-xs font-semibold uppercase tracking-wider text-[#F87171]">
                 Artist
               </div>
-              <h2 className="mt-1 text-2xl font-bold text-white md:text-3xl">
+              <h1 className="mt-1 text-2xl font-bold text-white md:text-3xl">
                 {selectedArtist}
-              </h2>
+              </h1>
               <p className="mt-1 text-xs text-[#A1A1AA]">
                 {pluralize(artistTracks.length, "song")} ·{" "}
                 {pluralize(artistAlbums.length, "album")}
@@ -752,8 +753,9 @@ export function LibraryPage() {
                     <button
                       type="button"
                       onClick={() => void enqueueEnd(track)}
-                      className="flex h-11 w-11 items-center justify-center rounded-xl text-[#A1A1AA] hover:bg-[#161012] hover:text-white"
+                      className="flex h-11 w-11 items-center justify-center rounded-xl text-[#A1A1AA] hover:bg-[#161012] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EF4444]"
                       title="Add to queue"
+                      aria-label={`Add to queue: ${track.title}`}
                     >
                       <ListEnd size={17} />
                     </button>
@@ -1344,6 +1346,7 @@ export function LibraryPage() {
                 type="button"
                 role="switch"
                 aria-checked={queueSwipeRightEnabled}
+                aria-label="Swipe right to queue next"
                 onClick={() =>
                   setQueueSwipeRightEnabled(!queueSwipeRightEnabled)
                 }
@@ -1372,6 +1375,7 @@ export function LibraryPage() {
                 type="button"
                 role="switch"
                 aria-checked={queueSwipeLeftEnabled}
+                aria-label="Swipe left to remove from queue"
                 onClick={() => setQueueSwipeLeftEnabled(!queueSwipeLeftEnabled)}
                 className={`relative h-7 w-12 shrink-0 rounded-full transition ${
                   queueSwipeLeftEnabled ? "bg-[#B91C1C]" : "bg-white/15"

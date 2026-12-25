@@ -25,6 +25,7 @@ import {
   X,
 } from "lucide-react";
 import type { AudioTrackItem } from "../../api/audio";
+import { useDialogFocusTrap } from "../../hooks/useDialogFocusTrap";
 import { useMarcyStore } from "../../store/useMarcyStore";
 import { formatTime } from "../../utils/format";
 import { TrackArtwork } from "../common/TrackArtwork";
@@ -277,6 +278,8 @@ function QueueDrawerContent() {
 
   const [visibleCount, setVisibleCount] = useState(100);
   const [anyDragging, setAnyDragging] = useState(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useDialogFocusTrap(true, dialogRef, () => setQueueOpen(false));
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
@@ -333,6 +336,8 @@ function QueueDrawerContent() {
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-label="Play Queue"

@@ -14,6 +14,7 @@ import { QueueDrawer } from "./components/player/QueueDrawer";
 import { HomePage } from "./pages/HomePage";
 import { LibraryPage } from "./pages/LibraryPage";
 import { SearchPage } from "./pages/SearchPage";
+import { hasOpenDialog } from "./hooks/useDialogFocusTrap";
 import { useMarcyStore } from "./store/useMarcyStore";
 
 declare global {
@@ -34,8 +35,84 @@ export function App() {
   useEffect(() => {
     window.__marcyHandleBack = () => handleBack();
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        handleBack();
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toUpperCase() ?? "";
+      const isEditable =
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        Boolean(target?.isContentEditable);
+
+      if (isEditable) return;
+
+      // Global search shortcut (when no modal dialog is open)
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        (e.key.toLowerCase() === "k" || e.key.toLowerCase() === "f") &&
+        !hasOpenDialog()
+      ) {
+        e.preventDefault();
+        useMarcyStore.getState().focusSearch();
+        return;
+      }
+
+      if (hasOpenDialog()) return;
+
+      const store = useMarcyStore.getState();
+      if (!store.playback?.currentTrack) return;
+      const isBook = store.playback.currentTrack.mediaType === "audiobook";
+      const isInteractiveControl = Boolean(
+        target?.closest?.(
+          'button, a, summary, [role="button"], [role="switch"], [role="slider"], [role="checkbox"], [role="radio"], [role="tab"], [role="menuitem"], [role="option"], [role="link"], [role="combobox"]'
+        )
+      );
+
+      if (
+        e.code === "Space" &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !e.shiftKey
+      ) {
+        if (isInteractiveControl || e.repeat) return;
+        e.preventDefault();
+        void store.togglePlayPause();
+        return;
+      }
+
+      if (
+        (e.key === "ArrowLeft" || e.key === "ArrowRight") &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey
+      ) {
+        if (target?.closest?.('[role="slider"]')) return;
+        e.preventDefault();
+        if (e.shiftKey) {
+          if (e.repeat) return;
+          if (e.key === "ArrowRight") void store.nextChapter();
+          else void store.previousChapter();
+        } else {
+          const step = isBook ? 15000 : 5000;
+          void store.skipBy(e.key === "ArrowRight" ? step : -step);
+        }
+        return;
+      }
+
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && !e.repeat) {
+        const k = e.key.toLowerCase();
+        if (k === "m") {
+          e.preventDefault();
+          void store.toggleMute();
+        } else if (k === "n") {
+          e.preventDefault();
+          void store.nextChapter();
+        } else if (k === "p") {
+          e.preventDefault();
+          void store.previousChapter();
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);

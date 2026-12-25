@@ -37,6 +37,7 @@ import {
   startSpotifyImport,
   uninstallImporterTools,
 } from "../../api/importer";
+import { useDialogFocusTrap } from "../../hooks/useDialogFocusTrap";
 import { useMarcyStore } from "../../store/useMarcyStore";
 import { formatRelativeDate } from "../../utils/format";
 
@@ -114,6 +115,8 @@ export function SpotifyImportModal() {
   const [savingSettings, setSavingSettings] = useState(false);
 
   const previewSeqRef = useRef(0);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useDialogFocusTrap(open, dialogRef, () => setSpotifyImportOpen(false));
 
   // Sync draft settings whenever store settings load
   useEffect(() => {
@@ -394,6 +397,8 @@ export function SpotifyImportModal() {
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-label="Import from Spotify"
@@ -805,7 +810,8 @@ export function SpotifyImportModal() {
                     disabled={isJobRunning}
                     onChange={(e) => setUrlInput(e.target.value)}
                     placeholder="https://open.spotify.com/playlist/... (or just click Paste & Import above)"
-                    className="h-11 w-full rounded-xl border border-[#2A1619] bg-black px-3.5 text-xs text-white placeholder:text-[#71717A] focus:border-[#EF4444] focus:outline-none disabled:opacity-50"
+                    aria-label="Spotify playlist, album, or track URL"
+                    className="h-11 w-full rounded-xl border border-[#2A1619] bg-black px-3.5 text-xs text-white placeholder:text-[#A1A1AA] focus:border-[#EF4444] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#EF4444]/40 disabled:opacity-50"
                   />
                 </form>
 
@@ -1048,7 +1054,7 @@ export function SpotifyImportModal() {
                             Show all
                           </button>
                         ) : (
-                          <span className="text-[#71717A]">
+                          <span className="text-[#A1A1AA]">
                             Click a card above to filter
                           </span>
                         )}
@@ -1056,7 +1062,7 @@ export function SpotifyImportModal() {
 
                       <div className="max-h-52 overflow-y-auto rounded-xl border border-[#2A1619] bg-black/60 p-2 space-y-1 marcy-scroll">
                         {filteredEvents.length === 0 ? (
-                          <div className="px-2 py-3 text-center text-xs text-[#71717A]">
+                          <div className="px-2 py-3 text-center text-xs text-[#A1A1AA]">
                             {eventFilter === "downloaded"
                               ? "No newly added tracks yet."
                               : eventFilter === "skipped"
@@ -1224,7 +1230,7 @@ export function SpotifyImportModal() {
                     <h3 className="text-xs font-bold uppercase tracking-wider text-[#A1A1AA]">
                       Imported Spotify Playlists ({spotifyImports.length})
                     </h3>
-                    <span className="text-[11px] text-[#71717A]">
+                    <span className="text-[11px] text-[#A1A1AA]">
                       Sync skips existing &amp; downloads new songs
                     </span>
                   </div>
@@ -1287,9 +1293,9 @@ export function SpotifyImportModal() {
                 {settingsExpanded && (
                   <div className="border-t border-[#2A1619]/70 p-4 space-y-4">
                     <div>
-                      <label className="block text-xs font-semibold text-white">
+                      <div className="block text-xs font-semibold text-white">
                         Import Folder Root
-                      </label>
+                      </div>
                       <div className="mt-1.5 flex items-center gap-2">
                         <div className="min-w-0 flex-1 truncate rounded-xl border border-[#2A1619] bg-black px-3 py-2.5 text-xs text-[#A1A1AA]">
                           {effectiveDownloadRoot}
@@ -1306,10 +1312,14 @@ export function SpotifyImportModal() {
                     </div>
 
                     <div>
-                      <label className="block text-xs font-semibold text-white">
+                      <div id="marcy-audio-format-label" className="block text-xs font-semibold text-white">
                         Audio Format
-                      </label>
-                      <div className="mt-1.5 flex flex-wrap gap-2">
+                      </div>
+                      <div
+                        role="group"
+                        aria-labelledby="marcy-audio-format-label"
+                        className="mt-1.5 flex flex-wrap gap-2"
+                      >
                         {AUDIO_FORMATS.map((fmt) => {
                           const active =
                             draftSettings.audioFormat.toLowerCase() === fmt;
@@ -1351,6 +1361,7 @@ export function SpotifyImportModal() {
                       </p>
                       <div className="grid gap-2 sm:grid-cols-2">
                         <input
+                          id="marcy-spotify-client-id"
                           type="text"
                           value={draftSettings.spotifyClientId}
                           onChange={(e) =>
@@ -1360,9 +1371,11 @@ export function SpotifyImportModal() {
                             }))
                           }
                           placeholder="Client ID (optional)"
-                          className="h-9 rounded-lg border border-[#2A1619] bg-black px-3 text-xs text-white placeholder:text-[#71717A] focus:border-[#EF4444] focus:outline-none"
+                          aria-label="Spotify Client ID (optional)"
+                          className="h-9 rounded-lg border border-[#2A1619] bg-black px-3 text-xs text-white placeholder:text-[#A1A1AA] focus:border-[#EF4444] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#EF4444]/40"
                         />
                         <input
+                          id="marcy-spotify-client-secret"
                           type="password"
                           value={draftSettings.spotifyClientSecret}
                           onChange={(e) =>
@@ -1372,7 +1385,8 @@ export function SpotifyImportModal() {
                             }))
                           }
                           placeholder="Client Secret (optional)"
-                          className="h-9 rounded-lg border border-[#2A1619] bg-black px-3 text-xs text-white placeholder:text-[#71717A] focus:border-[#EF4444] focus:outline-none"
+                          aria-label="Spotify Client Secret (optional)"
+                          className="h-9 rounded-lg border border-[#2A1619] bg-black px-3 text-xs text-white placeholder:text-[#A1A1AA] focus:border-[#EF4444] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#EF4444]/40"
                         />
                       </div>
                     </div>

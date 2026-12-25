@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   BookOpen,
   Disc3,
@@ -27,6 +27,14 @@ export function SearchPage() {
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [retrySeq, setRetrySeq] = useState(0);
+  const searchFocusSeq = useMarcyStore((s) => s.searchFocusSeq);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (searchFocusSeq > 0) {
+      searchInputRef.current?.focus();
+    }
+  }, [searchFocusSeq]);
 
   const currentUri = useMarcyStore(
     (s) => s.playback?.currentTrack?.uri ?? null
@@ -180,10 +188,12 @@ export function SearchPage() {
             className="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-[#A1A1AA]"
           />
           <input
+            ref={searchInputRef}
             type="search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Songs, artists, albums, or audiobooks..."
+            aria-label="Search library"
             className="min-h-[52px] w-full rounded-2xl border border-[#2A1619] bg-[#161012] pl-11 pr-12 text-sm text-white placeholder-[#A1A1AA] outline-none transition focus:border-[#EF4444] focus:ring-2 focus:ring-[#EF4444]/30"
           />
           {query && (

@@ -29,7 +29,11 @@ export function ToastBanner() {
   return (
     <div className="pointer-events-none fixed inset-x-3 bottom-[152px] z-40 flex flex-col gap-2 md:inset-x-auto md:right-6 md:bottom-[104px] md:w-[380px]">
       {scanProgress && (
-        <div className="pointer-events-auto rounded-xl border border-[#2A1619] bg-[#161012]/95 px-3.5 py-2.5 shadow-2xl backdrop-blur-md">
+        <div
+          role="status"
+          aria-live="polite"
+          className="pointer-events-auto rounded-xl border border-[#2A1619] bg-[#161012]/95 px-3.5 py-2.5 shadow-2xl backdrop-blur-md"
+        >
           <div className="flex items-center justify-between gap-2 text-xs font-medium text-white">
             <span className="flex items-center gap-2 truncate">
               <Loader2 size={14} className="shrink-0 animate-spin text-[#EF4444]" />
@@ -53,8 +57,12 @@ export function ToastBanner() {
       )}
 
       {error && (
-        <div className="pointer-events-auto flex items-start justify-between gap-2 rounded-xl border border-[#EF4444]/60 bg-[#1F0C0E]/95 px-3.5 py-2.5 text-xs text-white shadow-2xl backdrop-blur-md">
-          <div className="flex items-start gap-2">
+        <div
+          role="alert"
+          aria-live="assertive"
+          className="pointer-events-auto flex items-start justify-between gap-2 rounded-xl border border-[#EF4444]/60 bg-[#1F0C0E]/95 px-3.5 py-2 text-xs text-white shadow-2xl backdrop-blur-md"
+        >
+          <div className="flex items-start gap-2 py-1">
             <AlertCircle
               size={16}
               className="mt-0.5 shrink-0 text-[#F87171]"
@@ -64,16 +72,20 @@ export function ToastBanner() {
           <button
             type="button"
             onClick={clearBanner}
-            className="shrink-0 rounded-lg p-1 text-[#A1A1AA] hover:bg-white/10 hover:text-white"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[#A1A1AA] hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EF4444]"
             aria-label="Dismiss error"
           >
-            <X size={14} />
+            <X size={15} />
           </button>
         </div>
       )}
 
       {!error && notice && !scanProgress && (
-        <div className="pointer-events-auto flex items-center justify-between gap-2 rounded-xl border border-[#2A1619] bg-[#161012]/95 px-3.5 py-2.5 text-xs text-white shadow-2xl backdrop-blur-md">
+        <div
+          role="status"
+          aria-live="polite"
+          className="pointer-events-auto flex items-center justify-between gap-2 rounded-xl border border-[#2A1619] bg-[#161012]/95 px-3.5 py-1.5 text-xs text-white shadow-2xl backdrop-blur-md"
+        >
           <div className="flex items-center gap-2 truncate">
             <CheckCircle2 size={15} className="shrink-0 text-[#F87171]" />
             <span className="truncate">{notice}</span>
@@ -81,10 +93,10 @@ export function ToastBanner() {
           <button
             type="button"
             onClick={clearBanner}
-            className="shrink-0 rounded-lg p-1 text-[#A1A1AA] hover:bg-white/10 hover:text-white"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[#A1A1AA] hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EF4444]"
             aria-label="Dismiss notice"
           >
-            <X size={14} />
+            <X size={15} />
           </button>
         </div>
       )}

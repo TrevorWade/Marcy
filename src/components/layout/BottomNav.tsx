@@ -24,6 +24,7 @@ export function BottomNav() {
               key={id}
               type="button"
               onClick={() => setRoute(id)}
+              aria-current={active ? "page" : undefined}
               className={`flex min-h-[54px] flex-col items-center justify-center gap-1 transition-colors ${
                 active ? "text-white" : "text-[#A1A1AA] hover:text-white"
               }`}
