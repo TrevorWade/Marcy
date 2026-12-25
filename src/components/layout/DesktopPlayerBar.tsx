@@ -1,6 +1,7 @@
 import { type CSSProperties, useMemo } from "react";
 import {
   BookOpen,
+  Heart,
   ListOrdered,
   Maximize2,
   Mic2,
@@ -26,9 +27,11 @@ export function DesktopPlayerBar() {
   const currentChapters = useMarcyStore((s) => s.currentChapters);
   const queue = useMarcyStore((s) => s.queue);
   const tracksByUri = useMarcyStore((s) => s.tracksByUri);
+  const favoriteTrackIds = useMarcyStore((s) => s.favoriteTrackIds);
   const displayPositionMs = usePlaybackClockStore((s) => s.displayPositionMs);
 
   const togglePlayPause = useMarcyStore((s) => s.togglePlayPause);
+  const toggleFavorite = useMarcyStore((s) => s.toggleFavorite);
   const nextChapter = useMarcyStore((s) => s.nextChapter);
   const previousChapter = useMarcyStore((s) => s.previousChapter);
   const seek = useMarcyStore((s) => s.seek);
@@ -61,7 +64,9 @@ export function DesktopPlayerBar() {
       : track?.durationMs ?? 0;
   const upNextCount =
     (queue?.userQueue.length ?? 0) + (queue?.contextQueue.length ?? 0);
-  const artHash = track ? tracksByUri[track.uri]?.artHash ?? null : null;
+  const trackRecord = track ? tracksByUri[track.uri] ?? null : null;
+  const artHash = trackRecord?.artHash ?? null;
+  const isLiked = trackRecord ? Boolean(favoriteTrackIds[trackRecord.id]) : false;
   const speed = playback?.speed ?? 1;
   const eqEnabled = Boolean(playback?.eq.enabled);
   const volume = playback?.volume ?? 1;
@@ -116,6 +121,20 @@ export function DesktopPlayerBar() {
                   : track.artist || track.album || "Unknown Artist"}
               </div>
             </div>
+            {trackRecord && (
+              <button
+                type="button"
+                onClick={() => void toggleFavorite(trackRecord.id)}
+                className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition hover:bg-white/10 ${
+                  isLiked ? "text-[#EF4444]" : "text-[#A1A1AA] hover:text-white"
+                }`}
+                aria-label={isLiked ? "Remove from Liked Songs" : "Add to Liked Songs"}
+                aria-pressed={isLiked}
+                title={isLiked ? "Unlike" : "Like"}
+              >
+                <Heart size={17} className={isLiked ? "fill-[#EF4444]" : ""} />
+              </button>
+            )}
           </>
         ) : (
           <div className="text-xs text-[#A1A1AA]">

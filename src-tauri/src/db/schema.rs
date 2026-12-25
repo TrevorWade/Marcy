@@ -154,6 +154,31 @@ pub fn initialize_schema(conn: &Connection) -> rusqlite::Result<()> {
 
         CREATE INDEX IF NOT EXISTS idx_spotify_imports_key ON spotify_imports(canonical_key);
         CREATE INDEX IF NOT EXISTS idx_spotify_imports_folder ON spotify_imports(folder_id);
+
+        CREATE TABLE IF NOT EXISTS favorites (
+            track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_favorites_created ON favorites(created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS user_playlists (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            custom_art_hash TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS user_playlist_tracks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            playlist_id INTEGER NOT NULL REFERENCES user_playlists(id) ON DELETE CASCADE,
+            track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL,
+            added_at INTEGER NOT NULL,
+            UNIQUE(playlist_id, track_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_user_playlist_tracks_order ON user_playlist_tracks(playlist_id, position ASC);
         ",
     )?;
 
@@ -230,6 +255,38 @@ pub fn initialize_schema(conn: &Connection) -> rusqlite::Result<()> {
         }
 
         conn.pragma_update(None, "user_version", 2i64)?;
+    }
+
+    if user_version < 3 {
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS favorites (
+                track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_favorites_created ON favorites(created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS user_playlists (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                custom_art_hash TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS user_playlist_tracks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                playlist_id INTEGER NOT NULL REFERENCES user_playlists(id) ON DELETE CASCADE,
+                track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL,
+                added_at INTEGER NOT NULL,
+                UNIQUE(playlist_id, track_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_user_playlist_tracks_order ON user_playlist_tracks(playlist_id, position ASC);
+            ",
+        )?;
+        conn.pragma_update(None, "user_version", 3i64)?;
     }
 
     Ok(())

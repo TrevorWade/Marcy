@@ -247,7 +247,7 @@ pub use models::{
     classify_media_type, AlbumSummary, ArtistSummary, AudiobookProgress, BookmarkRecord,
     ChapterRecord, FolderKind, FolderRecord, GroupedSearchResults, ImporterSettings,
     NewChapterInput, NewTrackInput, RecentAudiobook, ScanProgressEvent, ScanSummary,
-    SpotifyImportRecord, TopSearchResult, TrackRecord,
+    SpotifyImportRecord, TopSearchResult, TrackRecord, UserPlaylistSummary,
 };
 
 pub type FileFingerprint = (i64, u64, MediaType, Option<String>);
@@ -1744,6 +1744,330 @@ impl Database {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
+
+    // ---------- Favorites ("Liked Songs") ----------
+
+    pub fn toggle_favorite(&self, track_id: i64) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let deleted = conn
+            .execute("DELETE FROM favorites WHERE track_id = ?1", params![track_id])
+            .map_err(|e| e.to_string())?;
+        if deleted > 0 {
+            return Ok(false);
+        }
+        conn.execute(
+            "INSERT INTO favorites (track_id, created_at) VALUES (?1, ?2)",
+            params![track_id, unix_now_secs()],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    pub fn list_favorite_track_ids(&self) -> Result<Vec<i64>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare("SELECT track_id FROM favorites ORDER BY created_at DESC, track_id DESC")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn list_favorite_tracks(&self) -> Result<Vec<TrackRecord>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let sql = format!(
+            "{TRACK_SELECT_SQL}
+             JOIN favorites f ON f.track_id = t.id
+             ORDER BY f.created_at DESC, t.id DESC"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], row_to_track)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    // ---------- Editable User Playlists ----------
+
+    fn load_user_playlist_summary(
+        conn: &Connection,
+        playlist_id: i64,
+    ) -> Result<Option<UserPlaylistSummary>, String> {
+        let base: Option<UserPlaylistSummary> = conn
+            .query_row(
+                "SELECT p.id, p.name, p.description, p.custom_art_hash, p.created_at, p.updated_at,
+                        COUNT(pt.track_id) AS tc,
+                        COALESCE(SUM(t.duration_ms), 0) AS total_dur
+                 FROM user_playlists p
+                 LEFT JOIN user_playlist_tracks pt ON pt.playlist_id = p.id
+                 LEFT JOIN tracks t ON t.id = pt.track_id
+                 WHERE p.id = ?1
+                 GROUP BY p.id",
+                params![playlist_id],
+                |row| {
+                    Ok(UserPlaylistSummary {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        description: row.get(2)?,
+                        custom_art_hash: row.get(3)?,
+                        created_at: row.get(4)?,
+                        updated_at: row.get(5)?,
+                        track_count: row.get::<_, i64>(6)?.max(0) as u32,
+                        total_duration_ms: row.get::<_, i64>(7)?.max(0) as u64,
+                        art_hashes: Vec::new(),
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let Some(mut summary) = base else {
+            return Ok(None);
+        };
+
+        let mut art_stmt = conn
+            .prepare(
+                "SELECT t.art_hash
+                 FROM user_playlist_tracks pt
+                 JOIN tracks t ON t.id = pt.track_id
+                 WHERE pt.playlist_id = ?1 AND t.art_hash IS NOT NULL AND t.art_hash != ''
+                 GROUP BY t.art_hash
+                 ORDER BY MIN(pt.position) ASC
+                 LIMIT 4",
+            )
+            .map_err(|e| e.to_string())?;
+        summary.art_hashes = art_stmt
+            .query_map(params![summary.id], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+
+        Ok(Some(summary))
+    }
+
+    pub fn create_user_playlist(
+        &self,
+        name: &str,
+        description: &str,
+    ) -> Result<UserPlaylistSummary, String> {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return Err("Playlist name cannot be empty.".to_string());
+        }
+        let now = unix_now_secs();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO user_playlists (name, description, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?3)",
+            params![clean, description.trim(), now],
+        )
+        .map_err(|e| e.to_string())?;
+        let id = conn.last_insert_rowid();
+        Self::load_user_playlist_summary(&conn, id)?
+            .ok_or_else(|| "Failed to load created playlist.".to_string())
+    }
+
+    pub fn rename_user_playlist(
+        &self,
+        playlist_id: i64,
+        name: &str,
+    ) -> Result<UserPlaylistSummary, String> {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return Err("Playlist name cannot be empty.".to_string());
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = conn
+            .execute(
+                "UPDATE user_playlists SET name = ?1, updated_at = ?2 WHERE id = ?3",
+                params![clean, unix_now_secs(), playlist_id],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed == 0 {
+            return Err(format!("Playlist {playlist_id} not found."));
+        }
+        Self::load_user_playlist_summary(&conn, playlist_id)?
+            .ok_or_else(|| format!("Playlist {playlist_id} not found."))
+    }
+
+    pub fn delete_user_playlist(&self, playlist_id: i64) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("DELETE FROM user_playlists WHERE id = ?1", params![playlist_id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn set_user_playlist_custom_art(
+        &self,
+        playlist_id: i64,
+        art_hash: Option<&str>,
+    ) -> Result<UserPlaylistSummary, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = conn
+            .execute(
+                "UPDATE user_playlists SET custom_art_hash = ?1, updated_at = ?2 WHERE id = ?3",
+                params![art_hash, unix_now_secs(), playlist_id],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed == 0 {
+            return Err(format!("Playlist {playlist_id} not found."));
+        }
+        Self::load_user_playlist_summary(&conn, playlist_id)?
+            .ok_or_else(|| format!("Playlist {playlist_id} not found."))
+    }
+
+    pub fn list_user_playlists(&self) -> Result<Vec<UserPlaylistSummary>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let ids: Vec<i64> = {
+            let mut stmt = conn
+                .prepare("SELECT id FROM user_playlists ORDER BY updated_at DESC, id DESC")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, i64>(0))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(summary) = Self::load_user_playlist_summary(&conn, id)? {
+                out.push(summary);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_user_playlist_tracks(&self, playlist_id: i64) -> Result<Vec<TrackRecord>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let sql = format!(
+            "{TRACK_SELECT_SQL}
+             JOIN user_playlist_tracks pt ON pt.track_id = t.id
+             WHERE pt.playlist_id = ?1
+             ORDER BY pt.position ASC, pt.id ASC"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![playlist_id], row_to_track)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn add_track_to_playlist(&self, playlist_id: i64, track_id: i64) -> Result<bool, String> {
+        let now = unix_now_secs();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let next_pos: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM user_playlist_tracks WHERE playlist_id = ?1",
+                params![playlist_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let inserted = conn
+            .execute(
+                "INSERT INTO user_playlist_tracks (playlist_id, track_id, position, added_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(playlist_id, track_id) DO NOTHING",
+                params![playlist_id, track_id, next_pos, now],
+            )
+            .map_err(|e| e.to_string())?;
+        if inserted > 0 {
+            conn.execute(
+                "UPDATE user_playlists SET updated_at = ?1 WHERE id = ?2",
+                params![now, playlist_id],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub fn remove_track_from_playlist(&self, playlist_id: i64, track_id: i64) -> Result<(), String> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM user_playlist_tracks WHERE playlist_id = ?1 AND track_id = ?2",
+            params![playlist_id, track_id],
+        )
+        .map_err(|e| e.to_string())?;
+        let remaining: Vec<i64> = {
+            let mut stmt = tx
+                .prepare("SELECT track_id FROM user_playlist_tracks WHERE playlist_id = ?1 ORDER BY position ASC, id ASC")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![playlist_id], |row| row.get::<_, i64>(0))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        {
+            let mut upd = tx
+                .prepare("UPDATE user_playlist_tracks SET position = ?1 WHERE playlist_id = ?2 AND track_id = ?3")
+                .map_err(|e| e.to_string())?;
+            for (pos, tid) in remaining.iter().enumerate() {
+                upd.execute(params![pos as i64, playlist_id, tid])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.execute(
+            "UPDATE user_playlists SET updated_at = ?1 WHERE id = ?2",
+            params![unix_now_secs(), playlist_id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn reorder_playlist_track(
+        &self,
+        playlist_id: i64,
+        from_index: usize,
+        to_index: usize,
+    ) -> Result<(), String> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut track_ids: Vec<i64> = {
+            let mut stmt = tx
+                .prepare("SELECT track_id FROM user_playlist_tracks WHERE playlist_id = ?1 ORDER BY position ASC, id ASC")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![playlist_id], |row| row.get::<_, i64>(0))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        if from_index >= track_ids.len() || to_index >= track_ids.len() {
+            return Err(format!(
+                "Playlist reorder index out of bounds ({from_index} -> {to_index}, len={})",
+                track_ids.len()
+            ));
+        }
+        if from_index == to_index {
+            return Ok(());
+        }
+        let moved = track_ids.remove(from_index);
+        track_ids.insert(to_index, moved);
+        {
+            let mut upd = tx
+                .prepare("UPDATE user_playlist_tracks SET position = ?1 WHERE playlist_id = ?2 AND track_id = ?3")
+                .map_err(|e| e.to_string())?;
+            for (pos, tid) in track_ids.iter().enumerate() {
+                upd.execute(params![pos as i64, playlist_id, tid])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.execute(
+            "UPDATE user_playlists SET updated_at = ?1 WHERE id = ?2",
+            params![unix_now_secs(), playlist_id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
 }
 
 pub fn build_fts_prefix_query(raw: &str) -> Option<String> {
@@ -2282,7 +2606,7 @@ mod tests {
 
         schema::initialize_schema(&conn).unwrap();
         let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(ver, 2);
+        assert_eq!(ver, 3);
 
         let db = Database {
             conn: Mutex::new(conn),
@@ -2365,5 +2689,141 @@ mod tests {
         assert!(!res.albums.is_empty(), "Album was starved by songs");
         assert!(!res.audiobooks.is_empty(), "Audiobook was starved by songs");
         assert!(res.top_result.is_some());
+    }
+
+    #[test]
+    fn schema_migration_v2_to_v3_creates_favorites_and_user_playlists() {
+        let conn = Connection::open_in_memory().unwrap();
+        schema::initialize_schema(&conn).unwrap();
+        conn.pragma_update(None, "user_version", 2i64).unwrap();
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS user_playlist_tracks;
+             DROP TABLE IF EXISTS user_playlists;
+             DROP TABLE IF EXISTS favorites;",
+        )
+        .unwrap();
+
+        schema::initialize_schema(&conn).unwrap();
+        let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver, 3);
+
+        let table_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('favorites', 'user_playlists', 'user_playlist_tracks')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(table_count, 3);
+    }
+
+    #[test]
+    fn favorites_toggle_list_and_cascade() {
+        let db = Database::open_in_memory().unwrap();
+        let folder = db.upsert_folder("/fav", "Fav", FolderKind::Music).unwrap();
+        let t1 = db
+            .upsert_track_with_chapters(
+                &NewTrackInput {
+                    folder_id: folder.id,
+                    uri: "/fav/1.mp3".into(),
+                    file_name: "1.mp3".into(),
+                    media_type: MediaType::Music,
+                    title: "One".into(),
+                    artist: "A".into(),
+                    album_artist: "A".into(),
+                    album: "Alb".into(),
+                    track_no: Some(1),
+                    disc_no: None,
+                    duration_ms: 100_000,
+                    art_hash: None,
+                    mtime: 1,
+                    size_bytes: 100,
+                    lrc_uri: None,
+                },
+                &[],
+            )
+            .unwrap();
+
+        assert!(db.toggle_favorite(t1).unwrap());
+        assert_eq!(db.list_favorite_track_ids().unwrap(), vec![t1]);
+        assert_eq!(db.list_favorite_tracks().unwrap().len(), 1);
+        assert!(!db.toggle_favorite(t1).unwrap());
+        assert!(db.list_favorite_track_ids().unwrap().is_empty());
+
+        assert!(db.toggle_favorite(t1).unwrap());
+        db.remove_folder(folder.id).unwrap();
+        assert!(db.list_favorite_track_ids().unwrap().is_empty());
+    }
+
+    #[test]
+    fn user_playlists_crud_reorder_and_cascade() {
+        let db = Database::open_in_memory().unwrap();
+        let folder = db.upsert_folder("/pl", "Music", FolderKind::Music).unwrap();
+        let mut ids = Vec::new();
+        for i in 1..=3 {
+            ids.push(
+                db.upsert_track_with_chapters(
+                    &NewTrackInput {
+                        folder_id: folder.id,
+                        uri: format!("/pl/{i}.mp3"),
+                        file_name: format!("{i}.mp3"),
+                        media_type: MediaType::Music,
+                        title: format!("Song {i}"),
+                        artist: "Artist".into(),
+                        album_artist: "Artist".into(),
+                        album: "Album".into(),
+                        track_no: Some(i),
+                        disc_no: None,
+                        duration_ms: 60_000 * i as u64,
+                        art_hash: Some(format!("hash{i}")),
+                        mtime: 1,
+                        size_bytes: 100,
+                        lrc_uri: None,
+                    },
+                    &[],
+                )
+                .unwrap(),
+            );
+        }
+
+        assert!(db.create_user_playlist("   ", "").is_err());
+        let pl = db.create_user_playlist("Night Drive", "Late night").unwrap();
+        assert_eq!(pl.name, "Night Drive");
+        assert!(db.add_track_to_playlist(pl.id, ids[0]).unwrap());
+        assert!(!db.add_track_to_playlist(pl.id, ids[0]).unwrap()); // idempotent
+        assert!(db.add_track_to_playlist(pl.id, ids[1]).unwrap());
+        assert!(db.add_track_to_playlist(pl.id, ids[2]).unwrap());
+
+        db.reorder_playlist_track(pl.id, 2, 0).unwrap();
+        let tracks = db.get_user_playlist_tracks(pl.id).unwrap();
+        assert_eq!(
+            tracks.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![ids[2], ids[0], ids[1]]
+        );
+
+        let renamed = db.rename_user_playlist(pl.id, "Midnight Drive").unwrap();
+        assert_eq!(renamed.name, "Midnight Drive");
+        assert_eq!(renamed.track_count, 3);
+        assert_eq!(renamed.total_duration_ms, 360_000);
+        assert_eq!(renamed.art_hashes.len(), 3);
+
+        let with_art = db
+            .set_user_playlist_custom_art(pl.id, Some("custom123"))
+            .unwrap();
+        assert_eq!(with_art.custom_art_hash.as_deref(), Some("custom123"));
+
+        db.remove_track_from_playlist(pl.id, ids[0]).unwrap();
+        assert_eq!(
+            db.get_user_playlist_tracks(pl.id)
+                .unwrap()
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![ids[2], ids[1]]
+        );
+
+        db.delete_user_playlist(pl.id).unwrap();
+        assert!(db.list_user_playlists().unwrap().is_empty());
+        assert!(db.get_user_playlist_tracks(pl.id).unwrap().is_empty());
     }
 }

@@ -247,3 +247,17 @@ pub struct SpotifyImportRecord {
     pub last_skipped_count: u32,
     pub created_at: i64,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserPlaylistSummary {
+    pub id: i64,
+    pub name: String,
+    pub description: String,
+    pub custom_art_hash: Option<String>,
+    pub track_count: u32,
+    pub total_duration_ms: u64,
+    pub art_hashes: Vec<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}

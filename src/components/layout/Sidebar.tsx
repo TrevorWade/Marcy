@@ -4,6 +4,7 @@ import {
   Disc3,
   Download,
   FolderOpen,
+  Heart,
   Home,
   Library,
   ListMusic,
@@ -29,6 +30,11 @@ export function Sidebar() {
   const musicCount = useMarcyStore((s) => s.musicCount);
   const setRoute = useMarcyStore((s) => s.setRoute);
   const setLibraryTab = useMarcyStore((s) => s.setLibraryTab);
+  const openLikedSongs = useMarcyStore((s) => s.openLikedSongs);
+  const selectedLikedSongs = useMarcyStore((s) => s.selectedLikedSongs);
+  const favoriteCount = useMarcyStore(
+    (s) => Object.keys(s.favoriteTrackIds).length
+  );
   const shuffleAllMusic = useMarcyStore((s) => s.shuffleAllMusic);
   const setAudioSettingsOpen = useMarcyStore((s) => s.setAudioSettingsOpen);
   const rescanAll = useMarcyStore((s) => s.rescanAll);
@@ -146,8 +152,30 @@ export function Sidebar() {
           Browse Library
         </div>
         <div className="space-y-1">
+          <button
+            type="button"
+            onClick={() => openLikedSongs()}
+            className={`flex min-h-[42px] w-full items-center justify-between gap-2 rounded-xl px-3 text-sm transition-colors ${
+              activeRoute === "library" && selectedLikedSongs
+                ? "bg-[#161012] text-[#F87171] font-semibold"
+                : "text-[#A1A1AA] hover:bg-[#110C0D] hover:text-white"
+            }`}
+          >
+            <span className="flex items-center gap-3 truncate">
+              <Heart size={17} className="text-[#EF4444] fill-[#EF4444]" />
+              <span className="truncate">Liked Songs</span>
+            </span>
+            {favoriteCount > 0 && (
+              <span className="text-xs tabular-nums text-[#A1A1AA]">
+                {favoriteCount}
+              </span>
+            )}
+          </button>
           {libraryShortcuts.map(({ id, label, icon: Icon }) => {
-            const active = activeRoute === "library" && libraryTab === id;
+            const active =
+              activeRoute === "library" &&
+              libraryTab === id &&
+              !(id === "playlists" && selectedLikedSongs);
             return (
               <button
                 key={id}

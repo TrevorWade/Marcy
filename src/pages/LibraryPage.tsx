@@ -10,9 +10,11 @@ import {
   CheckCircle2,
   Download,
   FolderPlus,
+  Heart,
   ListEnd,
   ListPlus,
   Play,
+  Plus,
   RefreshCw,
   RotateCcw,
   ShieldAlert,
@@ -22,6 +24,7 @@ import {
 } from "lucide-react";
 import { PlaylistCoverGrid } from "../components/common/PlaylistCoverGrid";
 import { TrackArtwork } from "../components/common/TrackArtwork";
+import { UserPlaylistView } from "../components/library/UserPlaylistView";
 import { type LibraryTab, useMarcyStore } from "../store/useMarcyStore";
 import { formatChapterNum, pluralize } from "../utils/chapters";
 import {
@@ -49,12 +52,16 @@ export function LibraryPage() {
   const selectedPlaylistFolderId = useMarcyStore(
     (s) => s.selectedPlaylistFolderId
   );
+  const selectedUserPlaylistId = useMarcyStore((s) => s.selectedUserPlaylistId);
+  const selectedLikedSongs = useMarcyStore((s) => s.selectedLikedSongs);
 
   const tracks = useMarcyStore((s) => s.tracks);
   const albums = useMarcyStore((s) => s.albums);
   const artists = useMarcyStore((s) => s.artists);
   const folders = useMarcyStore((s) => s.folders);
   const spotifyImports = useMarcyStore((s) => s.spotifyImports);
+  const userPlaylists = useMarcyStore((s) => s.userPlaylists);
+  const favoriteTrackIds = useMarcyStore((s) => s.favoriteTrackIds);
   const recentBooks = useMarcyStore((s) => s.recentBooks);
   const permissions = useMarcyStore((s) => s.permissions);
   const isAndroid = useMarcyStore((s) => s.isAndroid);
@@ -67,6 +74,10 @@ export function LibraryPage() {
   const openAlbum = useMarcyStore((s) => s.openAlbum);
   const openArtist = useMarcyStore((s) => s.openArtist);
   const openPlaylist = useMarcyStore((s) => s.openPlaylist);
+  const openLikedSongs = useMarcyStore((s) => s.openLikedSongs);
+  const openUserPlaylist = useMarcyStore((s) => s.openUserPlaylist);
+  const createUserPlaylist = useMarcyStore((s) => s.createUserPlaylist);
+  const toggleFavorite = useMarcyStore((s) => s.toggleFavorite);
   const clearDrilldown = useMarcyStore((s) => s.clearDrilldown);
   const playContext = useMarcyStore((s) => s.playContext);
   const shuffleContext = useMarcyStore((s) => s.shuffleContext);
@@ -94,6 +105,8 @@ export function LibraryPage() {
   const setError = useMarcyStore((s) => s.setError);
   const coverInputRef = useRef<HTMLInputElement | null>(null);
   const [updatingCover, setUpdatingCover] = useState(false);
+  const [showNewPlaylist, setShowNewPlaylist] = useState(false);
+  const [newPlaylistName, setNewPlaylistName] = useState("");
   const queueSwipeRightEnabled = useMarcyStore(
     (s) => s.queueSwipeRightEnabled
   );
@@ -135,6 +148,18 @@ export function LibraryPage() {
       null
     );
   }, [folderPlaylists, selectedPlaylistFolderId]);
+
+  const selectedUserPlaylist = useMemo(() => {
+    if (selectedUserPlaylistId === null) return null;
+    return (
+      userPlaylists.find((p) => p.id === selectedUserPlaylistId) ?? null
+    );
+  }, [userPlaylists, selectedUserPlaylistId]);
+
+  const likedTracks = useMemo(
+    () => tracks.filter((t) => Boolean(favoriteTrackIds[t.id])),
+    [tracks, favoriteTrackIds]
+  );
 
   const selectedPlaylistSpotify = selectedPlaylist
     ? spotifyImportByFolderId.get(selectedPlaylist.folder.id) ?? null
@@ -225,7 +250,11 @@ export function LibraryPage() {
     (!permissions.audioGranted || !permissions.notificationsGranted);
 
   const isDrilldown = Boolean(
-    selectedPlaylist || selectedAlbum || selectedArtist
+    selectedPlaylist ||
+      selectedUserPlaylist ||
+      selectedLikedSongs ||
+      selectedAlbum ||
+      selectedArtist
   );
 
   return (
@@ -274,7 +303,137 @@ export function LibraryPage() {
       )}
 
       {/* Folder Playlist Detail Drill-down (Spotify-Faithful Full-Screen + Virtualized) */}
-      {selectedPlaylist ? (
+      {selectedUserPlaylist ? (
+        <UserPlaylistView playlist={selectedUserPlaylist} />
+      ) : selectedLikedSongs ? (
+        <div className="relative min-h-0 flex-1 overflow-y-auto bg-black marcy-scroll">
+          <div className="sticky top-0 z-10 flex items-center gap-2 bg-[#1D070B]/90 px-3 py-2 backdrop-blur-md">
+            <button
+              type="button"
+              onClick={clearDrilldown}
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-white transition hover:bg-white/10"
+              aria-label="Back"
+            >
+              <ArrowLeft size={20} />
+            </button>
+            <span className="truncate text-sm font-semibold text-white/90">
+              Liked Songs
+            </span>
+          </div>
+          <div className="bg-gradient-to-b from-[#450A0A] via-[#170609] to-black px-5 pt-3 pb-5 md:px-8">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-center gap-4">
+                <div className="flex h-20 w-20 sm:h-28 sm:w-28 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-[#EF4444] to-[#7F1D1D] shadow-[0_16px_40px_rgba(185,28,28,0.45)]">
+                  <Heart size={40} className="fill-white text-white" />
+                </div>
+                <div>
+                  <div className="text-xs font-semibold uppercase tracking-wider text-[#F87171]">
+                    Smart Playlist
+                  </div>
+                  <h1 className="text-2xl font-bold text-white sm:text-3xl">
+                    Liked Songs
+                  </h1>
+                  <div className="mt-1 text-xs text-[#A1A1AA]">
+                    {pluralize(likedTracks.length, "track")}
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={likedTracks.length === 0}
+                  onClick={() => void shuffleContext(likedTracks, "Liked Songs")}
+                  className="flex h-11 w-11 items-center justify-center rounded-full bg-white/10 text-[#F87171] hover:bg-white/15 disabled:opacity-40"
+                  aria-label="Shuffle Liked Songs"
+                >
+                  <Shuffle size={19} />
+                </button>
+                <button
+                  type="button"
+                  disabled={likedTracks.length === 0}
+                  onClick={() =>
+                    void playContext(likedTracks, 0, false, "Liked Songs")
+                  }
+                  className="flex h-12 w-12 items-center justify-center rounded-full bg-[#B91C1C] text-white shadow-lg hover:bg-[#991B1B] disabled:opacity-40"
+                  aria-label="Play Liked Songs"
+                >
+                  <Play size={22} className="ml-0.5 fill-white" />
+                </button>
+              </div>
+            </div>
+          </div>
+          <div className="px-4 pb-24 pt-2 md:px-8 md:pb-8">
+            {likedTracks.length === 0 ? (
+              <div className="rounded-2xl border border-[#2A1619] bg-[#110C0D] p-6 text-center text-sm text-[#A1A1AA]">
+                Tap the heart icon on any song or audiobook to save it here.
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {likedTracks.map((track, idx) => {
+                  const isCurrent = currentUri === track.uri;
+                  return (
+                    <div
+                      key={track.id}
+                      className="flex min-h-[62px] items-center gap-2 rounded-xl border border-[#2A1619]/60 bg-[#110C0D] px-2.5 py-1.5 hover:bg-[#161012]"
+                    >
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void playContext(
+                            likedTracks,
+                            idx,
+                            false,
+                            "Liked Songs"
+                          )
+                        }
+                        className="flex min-w-0 flex-1 items-center gap-3 text-left"
+                      >
+                        <TrackArtwork
+                          artHash={track.artHash}
+                          mediaType={track.mediaType}
+                          className="h-11 w-11 shrink-0"
+                          rounded="lg"
+                          isPlaying={isCurrent}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div
+                            className={`truncate text-sm font-semibold ${
+                              isCurrent ? "text-[#F87171]" : "text-white"
+                            }`}
+                          >
+                            {track.title}
+                          </div>
+                          <div className="truncate text-xs text-[#A1A1AA]">
+                            {track.artist || "Unknown Artist"} ·{" "}
+                            {formatTime(track.durationMs)}
+                          </div>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void toggleFavorite(track.id)}
+                        className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[#EF4444] hover:bg-white/10"
+                        aria-label={`Remove ${track.title} from Liked Songs`}
+                        aria-pressed="true"
+                      >
+                        <Heart size={16} className="fill-[#EF4444]" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void enqueueNext(track)}
+                        className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[#A1A1AA] hover:bg-white/10 hover:text-white"
+                        aria-label={`Play ${track.title} next`}
+                      >
+                        <ListPlus size={17} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      ) : selectedPlaylist ? (
         <div
           ref={playlistScrollRef}
           className="relative min-h-0 flex-1 overflow-y-auto bg-black marcy-scroll"
@@ -766,108 +925,193 @@ export function LibraryPage() {
           </section>
         </div>
       ) : libraryTab === "playlists" ? (
-        /* Folder Playlists Grid */
-        <div className="flex-1 overflow-y-auto px-4 pt-4 pb-8 md:px-8 marcy-scroll space-y-4">
+        /* Playlists Grid: Liked Songs + Custom Playlists + Folder Playlists */
+        <div className="flex-1 overflow-y-auto px-4 pt-4 pb-24 md:px-8 md:pb-8 marcy-scroll space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-semibold text-[#A1A1AA]">
-              {pluralize(folderPlaylists.length, "playlist")}
+              {pluralize(userPlaylists.length + folderPlaylists.length + 1, "playlist")}
             </span>
-            <button
-              type="button"
-              onClick={() => setSpotifyImportOpen(true)}
-              className="flex min-h-[40px] items-center gap-2 rounded-full border border-[#2A1619] bg-[#110C0D] px-4 text-xs font-bold text-white transition hover:bg-[#161012]"
-            >
-              <Download size={14} className="text-[#EF4444]" />
-              <span>Import from Spotify</span>
-            </button>
-          </div>
-
-          {folderPlaylists.length === 0 ? (
-            <div className="rounded-2xl border border-[#2A1619] bg-[#110C0D] p-6 text-center space-y-3">
-              <div>
-                <div className="text-sm font-semibold text-white">
-                  No music folder playlists yet
-                </div>
-                <p className="mt-1 text-xs text-[#A1A1AA]">
-                  Each music folder you add in{" "}
-                  <button
-                    type="button"
-                    onClick={() => setLibraryTab("folders")}
-                    className="font-semibold text-[#F87171] underline"
-                  >
-                    Folders
-                  </button>{" "}
-                  becomes a playlist automatically — or import one from Spotify.
-                </p>
-              </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowNewPlaylist((v) => !v)}
+                className="flex min-h-[40px] items-center gap-1.5 rounded-full bg-[#B91C1C] px-4 text-xs font-bold text-white transition hover:bg-[#991B1B]"
+              >
+                <Plus size={14} />
+                <span>New Playlist</span>
+              </button>
               <button
                 type="button"
                 onClick={() => setSpotifyImportOpen(true)}
-                className="inline-flex min-h-[42px] items-center gap-2 rounded-xl bg-[#B91C1C] px-4 text-xs font-bold text-white transition hover:bg-[#991B1B]"
+                className="flex min-h-[40px] items-center gap-2 rounded-full border border-[#2A1619] bg-[#110C0D] px-4 text-xs font-bold text-white transition hover:bg-[#161012]"
               >
-                <Download size={15} />
+                <Download size={14} className="text-[#EF4444]" />
                 <span>Import from Spotify</span>
               </button>
             </div>
-          ) : (
-            <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 lg:grid-cols-5">
-              {folderPlaylists.map((pl) => {
-                const isSpotify = spotifyImportByFolderId.has(pl.folder.id);
-                return (
-                  <div
-                    key={pl.folder.id}
-                    className="rounded-2xl border border-[#2A1619] bg-[#110C0D] p-3 transition hover:bg-[#161012]"
+          </div>
+
+          {showNewPlaylist && (
+            <div className="flex gap-2 rounded-2xl border border-[#2A1619] bg-[#110C0D] p-3">
+              <input
+                type="text"
+                value={newPlaylistName}
+                onChange={(e) => setNewPlaylistName(e.target.value)}
+                onKeyDown={async (e) => {
+                  if (e.key === "Escape") {
+                    setShowNewPlaylist(false);
+                    setNewPlaylistName("");
+                    return;
+                  }
+                  if (e.key === "Enter" && newPlaylistName.trim()) {
+                    const created = await createUserPlaylist(newPlaylistName.trim());
+                    if (created) {
+                      setNewPlaylistName("");
+                      setShowNewPlaylist(false);
+                      openUserPlaylist(created.id);
+                    }
+                  }
+                }}
+                placeholder="Playlist name (e.g., Midnight Drive)..."
+                aria-label="New playlist name"
+                autoFocus
+                className="min-h-[42px] flex-1 rounded-xl border border-[#2A1619] bg-[#161012] px-3 text-xs text-white placeholder-[#A1A1AA] outline-none focus:border-[#EF4444]"
+              />
+              <button
+                type="button"
+                disabled={!newPlaylistName.trim()}
+                onClick={async () => {
+                  const created = await createUserPlaylist(newPlaylistName.trim());
+                  if (created) {
+                    setNewPlaylistName("");
+                    setShowNewPlaylist(false);
+                    openUserPlaylist(created.id);
+                  }
+                }}
+                className="min-h-[42px] rounded-xl bg-[#B91C1C] px-4 text-xs font-bold text-white hover:bg-[#991B1B] disabled:opacity-40"
+              >
+                Create
+              </button>
+            </div>
+          )}
+
+          <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 lg:grid-cols-5">
+            {/* Pinned Liked Songs Card */}
+            <div className="rounded-2xl border border-[#991B1B]/50 bg-[#140A0C] p-3 transition hover:bg-[#1C0E11]">
+              <button
+                type="button"
+                onClick={() => openLikedSongs()}
+                className="block w-full text-left"
+              >
+                <div className="flex aspect-square w-full items-center justify-center rounded-xl bg-gradient-to-br from-[#EF4444] via-[#B91C1C] to-[#450A0A] shadow-lg">
+                  <Heart size={40} className="fill-white text-white" />
+                </div>
+                <div className="mt-2.5 truncate text-sm font-bold text-white">
+                  Liked Songs
+                </div>
+                <div className="truncate text-xs text-[#A1A1AA]">
+                  {pluralize(likedTracks.length, "track")}
+                </div>
+              </button>
+            </div>
+
+            {/* Editable User Playlists */}
+            {userPlaylists.map((pl) => (
+              <div
+                key={`user-${pl.id}`}
+                className="rounded-2xl border border-[#2A1619] bg-[#110C0D] p-3 transition hover:bg-[#161012]"
+              >
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => openUserPlaylist(pl.id)}
+                    className="block w-full text-left"
                   >
-                    <div className="relative">
-                      <button
-                        type="button"
-                        onClick={() => openPlaylist(pl.folder.id)}
-                        className="block w-full text-left"
-                      >
-                        <PlaylistCoverGrid
-                          artHashes={pl.artHashes}
-                          customArtHash={pl.customArtHash}
-                          className="aspect-square w-full"
-                          iconSize={34}
-                          rounded="xl"
-                        />
-                      </button>
-                      {isSpotify && (
-                        <span className="pointer-events-none absolute left-2 top-2 rounded-full border border-emerald-500/40 bg-black/75 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-emerald-300 backdrop-blur-sm">
-                          Spotify
-                        </span>
-                      )}
-                      <button
-                        type="button"
-                        disabled={pl.tracks.length === 0}
-                        onClick={() =>
-                          void shuffleContext(pl.tracks, pl.folder.name)
-                        }
-                        className="absolute bottom-2 right-2 flex h-10 w-10 items-center justify-center rounded-full bg-[#B91C1C] text-white shadow-lg transition hover:bg-[#991B1B] active:scale-95 disabled:opacity-40"
-                        title={`True Shuffle ${pl.folder.name}`}
-                        aria-label={`Shuffle ${pl.folder.name}`}
-                      >
-                        <Shuffle size={16} />
-                      </button>
-                    </div>
+                    <PlaylistCoverGrid
+                      artHashes={pl.artHashes}
+                      customArtHash={pl.customArtHash}
+                      className="aspect-square w-full"
+                      iconSize={34}
+                      rounded="xl"
+                    />
+                  </button>
+                  <span className="pointer-events-none absolute left-2 top-2 rounded-full border border-[#EF4444]/40 bg-black/75 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-[#F87171] backdrop-blur-sm">
+                    Custom
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => openUserPlaylist(pl.id)}
+                  className="mt-2.5 block w-full text-left"
+                >
+                  <div className="truncate text-sm font-bold text-white">
+                    {pl.name}
+                  </div>
+                  <div className="truncate text-xs text-[#A1A1AA]">
+                    {pluralize(pl.trackCount, "song")} ·{" "}
+                    {formatLongDuration(pl.totalDurationMs)}
+                  </div>
+                </button>
+              </div>
+            ))}
+
+            {/* Folder Playlists */}
+            {folderPlaylists.map((pl) => {
+              const isSpotify = spotifyImportByFolderId.has(pl.folder.id);
+              return (
+                <div
+                  key={pl.folder.id}
+                  className="rounded-2xl border border-[#2A1619] bg-[#110C0D] p-3 transition hover:bg-[#161012]"
+                >
+                  <div className="relative">
                     <button
                       type="button"
                       onClick={() => openPlaylist(pl.folder.id)}
-                      className="mt-2.5 block w-full text-left"
+                      className="block w-full text-left"
                     >
-                      <div className="truncate text-sm font-bold text-white">
-                        {pl.folder.name}
-                      </div>
-                      <div className="truncate text-xs text-[#A1A1AA]">
-                        {pluralize(pl.tracks.length, "song")} ·{" "}
-                        {formatLongDuration(pl.totalDurationMs)}
-                      </div>
+                      <PlaylistCoverGrid
+                        artHashes={pl.artHashes}
+                        customArtHash={pl.customArtHash}
+                        className="aspect-square w-full"
+                        iconSize={34}
+                        rounded="xl"
+                      />
+                    </button>
+                    {isSpotify && (
+                      <span className="pointer-events-none absolute left-2 top-2 rounded-full border border-emerald-500/40 bg-black/75 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-emerald-300 backdrop-blur-sm">
+                        Spotify
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      disabled={pl.tracks.length === 0}
+                      onClick={() =>
+                        void shuffleContext(pl.tracks, pl.folder.name)
+                      }
+                      className="absolute bottom-2 right-2 flex h-10 w-10 items-center justify-center rounded-full bg-[#B91C1C] text-white shadow-lg transition hover:bg-[#991B1B] active:scale-95 disabled:opacity-40"
+                      title={`True Shuffle ${pl.folder.name}`}
+                      aria-label={`Shuffle ${pl.folder.name}`}
+                    >
+                      <Shuffle size={16} />
                     </button>
                   </div>
-                );
-              })}
-            </div>
-          )}
+                  <button
+                    type="button"
+                    onClick={() => openPlaylist(pl.folder.id)}
+                    className="mt-2.5 block w-full text-left"
+                  >
+                    <div className="truncate text-sm font-bold text-white">
+                      {pl.folder.name}
+                    </div>
+                    <div className="truncate text-xs text-[#A1A1AA]">
+                      {pluralize(pl.tracks.length, "song")} ·{" "}
+                      {formatLongDuration(pl.totalDurationMs)}
+                    </div>
+                  </button>
+                </div>
+              );
+            })}
+          </div>
         </div>
       ) : libraryTab === "songs" ? (
         /* Songs Tab (Virtualized) */
@@ -975,6 +1219,29 @@ export function LibraryPage() {
                       <span className="hidden sm:inline text-xs tabular-nums text-[#A1A1AA]">
                         {formatTime(song.durationMs)}
                       </span>
+
+                      <button
+                        type="button"
+                        onClick={() => void toggleFavorite(song.id)}
+                        className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition hover:bg-white/10 ${
+                          favoriteTrackIds[song.id]
+                            ? "text-[#EF4444]"
+                            : "text-[#A1A1AA] hover:text-white"
+                        }`}
+                        aria-label={
+                          favoriteTrackIds[song.id]
+                            ? `Remove ${song.title} from Liked Songs`
+                            : `Add ${song.title} to Liked Songs`
+                        }
+                        aria-pressed={Boolean(favoriteTrackIds[song.id])}
+                      >
+                        <Heart
+                          size={16}
+                          className={
+                            favoriteTrackIds[song.id] ? "fill-[#EF4444]" : ""
+                          }
+                        />
+                      </button>
 
                       <button
                         type="button"

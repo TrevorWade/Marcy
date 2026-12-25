@@ -17,7 +17,7 @@ use audio::{
 use db::{
     AlbumSummary, ArtistSummary, AudiobookProgress, BookmarkRecord, ChapterRecord, Database,
     FolderKind, FolderRecord, GroupedSearchResults, ImporterSettings, RecentAudiobook, ScanSummary,
-    SpotifyImportRecord, TrackRecord,
+    SpotifyImportRecord, TrackRecord, UserPlaylistSummary,
 };
 use importer::{ImporterStatus, SpotifyImporter, SpotifyUrlPreview, UninstallImporterResult};
 use queue::QueueSnapshot;
@@ -398,6 +398,106 @@ async fn list_bookmarks(
 #[tauri::command]
 async fn delete_bookmark(db: State<'_, Arc<Database>>, bookmark_id: i64) -> Result<(), String> {
     db.delete_bookmark(bookmark_id)
+}
+
+#[tauri::command]
+fn toggle_favorite(db: State<'_, Arc<Database>>, track_id: i64) -> Result<bool, String> {
+    db.toggle_favorite(track_id)
+}
+
+#[tauri::command]
+fn list_favorite_track_ids(db: State<'_, Arc<Database>>) -> Result<Vec<i64>, String> {
+    db.list_favorite_track_ids()
+}
+
+#[tauri::command]
+fn list_favorite_tracks(db: State<'_, Arc<Database>>) -> Result<Vec<TrackRecord>, String> {
+    db.list_favorite_tracks()
+}
+
+#[tauri::command]
+fn create_user_playlist(
+    db: State<'_, Arc<Database>>,
+    name: String,
+    description: Option<String>,
+) -> Result<UserPlaylistSummary, String> {
+    db.create_user_playlist(&name, description.as_deref().unwrap_or(""))
+}
+
+#[tauri::command]
+fn rename_user_playlist(
+    db: State<'_, Arc<Database>>,
+    playlist_id: i64,
+    name: String,
+) -> Result<UserPlaylistSummary, String> {
+    db.rename_user_playlist(playlist_id, &name)
+}
+
+#[tauri::command]
+fn delete_user_playlist(db: State<'_, Arc<Database>>, playlist_id: i64) -> Result<(), String> {
+    db.delete_user_playlist(playlist_id)
+}
+
+#[tauri::command]
+async fn set_user_playlist_custom_art(
+    db: State<'_, Arc<Database>>,
+    art_cache: State<'_, Arc<ArtCache>>,
+    playlist_id: i64,
+    image_bytes: Option<Vec<u8>>,
+) -> Result<UserPlaylistSummary, String> {
+    let hash_opt = match image_bytes {
+        Some(bytes) if !bytes.is_empty() => {
+            let art_clone = art_cache.inner().clone();
+            let hash = tauri::async_runtime::spawn_blocking(move || art_clone.store_artwork(&bytes))
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Unsupported or unreadable image format".to_string())?;
+            Some(hash)
+        }
+        _ => None,
+    };
+    db.set_user_playlist_custom_art(playlist_id, hash_opt.as_deref())
+}
+
+#[tauri::command]
+fn list_user_playlists(db: State<'_, Arc<Database>>) -> Result<Vec<UserPlaylistSummary>, String> {
+    db.list_user_playlists()
+}
+
+#[tauri::command]
+fn get_user_playlist_tracks(
+    db: State<'_, Arc<Database>>,
+    playlist_id: i64,
+) -> Result<Vec<TrackRecord>, String> {
+    db.get_user_playlist_tracks(playlist_id)
+}
+
+#[tauri::command]
+fn add_track_to_playlist(
+    db: State<'_, Arc<Database>>,
+    playlist_id: i64,
+    track_id: i64,
+) -> Result<bool, String> {
+    db.add_track_to_playlist(playlist_id, track_id)
+}
+
+#[tauri::command]
+fn remove_track_from_playlist(
+    db: State<'_, Arc<Database>>,
+    playlist_id: i64,
+    track_id: i64,
+) -> Result<(), String> {
+    db.remove_track_from_playlist(playlist_id, track_id)
+}
+
+#[tauri::command]
+fn reorder_playlist_track(
+    db: State<'_, Arc<Database>>,
+    playlist_id: i64,
+    from_index: usize,
+    to_index: usize,
+) -> Result<(), String> {
+    db.reorder_playlist_track(playlist_id, from_index, to_index)
 }
 
 #[tauri::command]
@@ -847,6 +947,18 @@ pub fn run() {
             add_bookmark,
             list_bookmarks,
             delete_bookmark,
+            toggle_favorite,
+            list_favorite_track_ids,
+            list_favorite_tracks,
+            create_user_playlist,
+            rename_user_playlist,
+            delete_user_playlist,
+            set_user_playlist_custom_art,
+            list_user_playlists,
+            get_user_playlist_tracks,
+            add_track_to_playlist,
+            remove_track_from_playlist,
+            reorder_playlist_track,
             play_track_at,
             player_play,
             player_pause,

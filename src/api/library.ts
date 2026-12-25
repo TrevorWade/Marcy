@@ -78,6 +78,18 @@ export interface AlbumSummary {
   artHash: string | null;
 }
 
+export interface UserPlaylistSummary {
+  id: number;
+  name: string;
+  description: string;
+  customArtHash: string | null;
+  trackCount: number;
+  totalDurationMs: number;
+  artHashes: string[];
+  createdAt: number;
+  updatedAt: number;
+}
+
 export type TopSearchResult =
   | { kind: "song"; track: TrackRecord }
   | { kind: "audiobook"; track: TrackRecord }
@@ -211,6 +223,52 @@ export const listBookmarks = (trackId: number) =>
 
 export const deleteBookmark = (bookmarkId: number) =>
   invoke<void>("delete_bookmark", { bookmarkId });
+
+export const toggleFavorite = (trackId: number) =>
+  invoke<boolean>("toggle_favorite", { trackId });
+
+export const listFavoriteTrackIds = () =>
+  invoke<number[]>("list_favorite_track_ids");
+
+export const listFavoriteTracks = () =>
+  invoke<TrackRecord[]>("list_favorite_tracks");
+
+export const createUserPlaylist = (name: string, description = "") =>
+  invoke<UserPlaylistSummary>("create_user_playlist", { name, description });
+
+export const renameUserPlaylist = (playlistId: number, name: string) =>
+  invoke<UserPlaylistSummary>("rename_user_playlist", { playlistId, name });
+
+export const deleteUserPlaylist = (playlistId: number) =>
+  invoke<void>("delete_user_playlist", { playlistId });
+
+export const setUserPlaylistCustomArt = (
+  playlistId: number,
+  imageBytes: number[] | null
+) =>
+  invoke<UserPlaylistSummary>("set_user_playlist_custom_art", {
+    playlistId,
+    imageBytes,
+  });
+
+export const listUserPlaylists = () =>
+  invoke<UserPlaylistSummary[]>("list_user_playlists");
+
+export const getUserPlaylistTracks = (playlistId: number) =>
+  invoke<TrackRecord[]>("get_user_playlist_tracks", { playlistId });
+
+export const addTrackToPlaylist = (playlistId: number, trackId: number) =>
+  invoke<boolean>("add_track_to_playlist", { playlistId, trackId });
+
+export const removeTrackFromPlaylist = (playlistId: number, trackId: number) =>
+  invoke<void>("remove_track_from_playlist", { playlistId, trackId });
+
+export const reorderPlaylistTrack = (
+  playlistId: number,
+  fromIndex: number,
+  toIndex: number
+) =>
+  invoke<void>("reorder_playlist_track", { playlistId, fromIndex, toIndex });
 
 export const onScanProgress = (
   cb: (event: ScanProgressEvent) => void

@@ -40,22 +40,33 @@ import {
   type RecentAudiobook,
   type ScanProgressEvent,
   type TrackRecord,
+  type UserPlaylistSummary,
   addAndScanFolder,
+  addTrackToPlaylist,
+  createUserPlaylist as apiCreateUserPlaylist,
+  deleteUserPlaylist as apiDeleteUserPlaylist,
   getLibraryAlbums,
   getLibraryArtists,
   getLibraryTracks,
   getTrackChapters,
   importMediaStoreToLibrary,
+  listFavoriteTrackIds,
   listFolders,
   listRecentAudiobooks,
   listRecentlyPlayed,
+  listUserPlaylists,
   onLibraryUpdated,
   onScanProgress,
   removeFolder,
+  removeTrackFromPlaylist,
+  renameUserPlaylist as apiRenameUserPlaylist,
+  reorderPlaylistTrack,
   scanAllFolders,
   setFolderCustomArt,
   setFolderKind,
+  setUserPlaylistCustomArt,
   toAudioTrackItem,
+  toggleFavorite as apiToggleFavorite,
 } from "../api/library";
 import {
   type ImporterSettings,
@@ -105,6 +116,8 @@ export interface NavSnapshot {
   selectedAlbum: AlbumSummary | null;
   selectedArtist: string | null;
   selectedPlaylistFolderId: number | null;
+  selectedUserPlaylistId: number | null;
+  selectedLikedSongs: boolean;
 }
 
 interface MarcyState {
@@ -114,6 +127,8 @@ interface MarcyState {
   selectedAlbum: AlbumSummary | null;
   selectedArtist: string | null;
   selectedPlaylistFolderId: number | null;
+  selectedUserPlaylistId: number | null;
+  selectedLikedSongs: boolean;
   navHistory: NavSnapshot[];
   searchFocusSeq: number;
 
@@ -142,6 +157,8 @@ interface MarcyState {
   albums: AlbumSummary[];
   recentBooks: RecentAudiobook[];
   recentlyPlayed: TrackRecord[];
+  favoriteTrackIds: Record<number, true>;
+  userPlaylists: UserPlaylistSummary[];
   spotifyImports: SpotifyImportRecord[];
   importerStatus: ImporterStatus | null;
   importerSettings: ImporterSettings | null;
@@ -180,6 +197,33 @@ interface MarcyState {
     folderId: number,
     imageBytes: number[] | null
   ) => Promise<void>;
+  toggleFavorite: (trackId: number) => Promise<void>;
+  createUserPlaylist: (
+    name: string,
+    description?: string
+  ) => Promise<UserPlaylistSummary | null>;
+  renameUserPlaylist: (playlistId: number, name: string) => Promise<boolean>;
+  deleteUserPlaylist: (playlistId: number) => Promise<void>;
+  setUserPlaylistCover: (
+    playlistId: number,
+    imageBytes: number[] | null
+  ) => Promise<void>;
+  addTrackToUserPlaylist: (
+    playlistId: number,
+    trackId: number,
+    playlistName?: string
+  ) => Promise<boolean>;
+  removeTrackFromUserPlaylist: (
+    playlistId: number,
+    trackId: number
+  ) => Promise<boolean>;
+  reorderUserPlaylistTrack: (
+    playlistId: number,
+    fromIdx: number,
+    toIdx: number
+  ) => Promise<boolean>;
+  openLikedSongs: () => void;
+  openUserPlaylist: (playlistId: number) => void;
   rescanAll: () => Promise<void>;
   importMediaStore: () => Promise<void>;
   removeFolderById: (folderId: number) => Promise<void>;
@@ -434,6 +478,8 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
     selectedAlbum: null,
     selectedArtist: null,
     selectedPlaylistFolderId: null,
+    selectedUserPlaylistId: null,
+    selectedLikedSongs: false,
     navHistory: [],
     searchFocusSeq: 0,
 
@@ -458,6 +504,8 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
     albums: [],
     recentBooks: [],
     recentlyPlayed: [],
+    favoriteTrackIds: {},
+    userPlaylists: [],
     spotifyImports: [],
     importerStatus: null,
     importerSettings: null,
@@ -662,6 +710,8 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           recentBooks,
           recentlyPlayed,
           spotifyImports,
+          favIds,
+          userPlaylists,
         ] = await Promise.all([
           listFolders(),
           getLibraryTracks(null),
@@ -670,6 +720,8 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           listRecentAudiobooks(12),
           listRecentlyPlayed(16),
           listSpotifyImports().catch(() => []),
+          listFavoriteTrackIds().catch(() => null),
+          listUserPlaylists().catch(() => null),
         ]);
         if (seq !== refreshLibrarySeq) return;
         const tracksByUri: Record<string, TrackRecord> = {};
@@ -678,6 +730,13 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           tracksByUri[t.uri] = t;
           if (t.mediaType === "music") musicCount += 1;
         }
+        const nextFavorites =
+          favIds === null
+            ? get().favoriteTrackIds
+            : favIds.reduce<Record<number, true>>((acc, id) => {
+                acc[id] = true;
+                return acc;
+              }, {});
         set({
           folders,
           tracks,
@@ -688,6 +747,8 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           recentBooks,
           recentlyPlayed,
           spotifyImports,
+          favoriteTrackIds: nextFavorites,
+          userPlaylists: userPlaylists ?? get().userPlaylists,
         });
         const curUri = get().playback?.currentTrack?.uri ?? null;
         if (curUri) {
@@ -805,6 +866,139 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
         });
       } catch (err) {
         set({ error: errorMessage(err) });
+      }
+    },
+
+    toggleFavorite: async (trackId) => {
+      try {
+        const liked = await apiToggleFavorite(trackId);
+        set((s) => {
+          const next = { ...s.favoriteTrackIds };
+          if (liked) next[trackId] = true;
+          else delete next[trackId];
+          return {
+            favoriteTrackIds: next,
+            notice: liked ? "Added to Liked Songs." : "Removed from Liked Songs.",
+            noticeAction: null,
+          };
+        });
+      } catch (err) {
+        set({ error: errorMessage(err) });
+      }
+    },
+
+    createUserPlaylist: async (name, description = "") => {
+      try {
+        const created = await apiCreateUserPlaylist(name, description);
+        const userPlaylists = await listUserPlaylists();
+        set({
+          userPlaylists,
+          notice: `Created playlist "${created.name}".`,
+          noticeAction: null,
+        });
+        return created;
+      } catch (err) {
+        set({ error: errorMessage(err) });
+        return null;
+      }
+    },
+
+    renameUserPlaylist: async (playlistId, name) => {
+      try {
+        const updated = await apiRenameUserPlaylist(playlistId, name);
+        const userPlaylists = await listUserPlaylists();
+        set({
+          userPlaylists,
+          notice: `Renamed playlist to "${updated.name}".`,
+          noticeAction: null,
+        });
+        return true;
+      } catch (err) {
+        set({ error: errorMessage(err) });
+        return false;
+      }
+    },
+
+    deleteUserPlaylist: async (playlistId) => {
+      try {
+        await apiDeleteUserPlaylist(playlistId);
+        const userPlaylists = await listUserPlaylists();
+        set((s) => ({
+          userPlaylists,
+          selectedUserPlaylistId:
+            s.selectedUserPlaylistId === playlistId
+              ? null
+              : s.selectedUserPlaylistId,
+          navHistory: s.navHistory.filter(
+            (h) => h.selectedUserPlaylistId !== playlistId
+          ),
+          notice: "Playlist deleted.",
+          noticeAction: null,
+        }));
+      } catch (err) {
+        set({ error: errorMessage(err) });
+      }
+    },
+
+    setUserPlaylistCover: async (playlistId, imageBytes) => {
+      try {
+        await setUserPlaylistCustomArt(playlistId, imageBytes);
+        const userPlaylists = await listUserPlaylists();
+        set({
+          userPlaylists,
+          notice: imageBytes
+            ? "Playlist cover updated."
+            : "Playlist cover reset to mosaic.",
+          noticeAction: null,
+        });
+      } catch (err) {
+        set({ error: errorMessage(err) });
+      }
+    },
+
+    addTrackToUserPlaylist: async (playlistId, trackId, playlistName) => {
+      try {
+        const added = await addTrackToPlaylist(playlistId, trackId);
+        const userPlaylists = await listUserPlaylists();
+        set({
+          userPlaylists,
+          notice: added
+            ? `Added to ${playlistName ? `"${playlistName}"` : "playlist"}.`
+            : `Already in ${playlistName ? `"${playlistName}"` : "playlist"}.`,
+          noticeAction: null,
+        });
+        return added;
+      } catch (err) {
+        set({ error: errorMessage(err) });
+        return false;
+      }
+    },
+
+    removeTrackFromUserPlaylist: async (playlistId, trackId) => {
+      try {
+        await removeTrackFromPlaylist(playlistId, trackId);
+        const userPlaylists = await listUserPlaylists();
+        set({
+          userPlaylists,
+          notice: "Removed track from playlist.",
+          noticeAction: null,
+        });
+        return true;
+      } catch (err) {
+        set({ error: errorMessage(err) });
+        return false;
+      }
+    },
+
+    reorderUserPlaylistTrack: async (playlistId, fromIdx, toIdx) => {
+      try {
+        await reorderPlaylistTrack(playlistId, fromIdx, toIdx);
+        const userPlaylists = await listUserPlaylists();
+        set({ userPlaylists });
+        return true;
+      } catch (err) {
+        set({ error: errorMessage(err) });
+        return false;
       }
     },
 
@@ -1281,7 +1475,9 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           s.activeRoute === route &&
           !s.selectedAlbum &&
           !s.selectedArtist &&
-          s.selectedPlaylistFolderId === null
+          s.selectedPlaylistFolderId === null &&
+          s.selectedUserPlaylistId === null &&
+          !s.selectedLikedSongs
         ) {
           return s;
         }
@@ -1291,6 +1487,8 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           selectedAlbum: s.selectedAlbum,
           selectedArtist: s.selectedArtist,
           selectedPlaylistFolderId: s.selectedPlaylistFolderId,
+          selectedUserPlaylistId: s.selectedUserPlaylistId,
+          selectedLikedSongs: s.selectedLikedSongs,
         };
         return {
           activeRoute: route,
@@ -1308,7 +1506,9 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           s.libraryTab === tab &&
           !s.selectedAlbum &&
           !s.selectedArtist &&
-          s.selectedPlaylistFolderId === null
+          s.selectedPlaylistFolderId === null &&
+          s.selectedUserPlaylistId === null &&
+          !s.selectedLikedSongs
         ) {
           return s;
         }
@@ -1318,6 +1518,8 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           selectedAlbum: s.selectedAlbum,
           selectedArtist: s.selectedArtist,
           selectedPlaylistFolderId: s.selectedPlaylistFolderId,
+          selectedUserPlaylistId: s.selectedUserPlaylistId,
+          selectedLikedSongs: s.selectedLikedSongs,
         };
         return {
           activeRoute: "library",
@@ -1325,6 +1527,8 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           selectedAlbum: null,
           selectedArtist: null,
           selectedPlaylistFolderId: null,
+          selectedUserPlaylistId: null,
+          selectedLikedSongs: false,
           navHistory: [...s.navHistory.slice(-29), prev],
         };
       }),
@@ -1336,6 +1540,8 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           selectedAlbum: s.selectedAlbum,
           selectedArtist: s.selectedArtist,
           selectedPlaylistFolderId: s.selectedPlaylistFolderId,
+          selectedUserPlaylistId: s.selectedUserPlaylistId,
+          selectedLikedSongs: s.selectedLikedSongs,
         };
         return {
           activeRoute: "library",
@@ -1343,6 +1549,8 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           selectedAlbum: album,
           selectedArtist: null,
           selectedPlaylistFolderId: null,
+          selectedUserPlaylistId: null,
+          selectedLikedSongs: false,
           navHistory: [...s.navHistory.slice(-29), prev],
         };
       }),
@@ -1354,6 +1562,8 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           selectedAlbum: s.selectedAlbum,
           selectedArtist: s.selectedArtist,
           selectedPlaylistFolderId: s.selectedPlaylistFolderId,
+          selectedUserPlaylistId: s.selectedUserPlaylistId,
+          selectedLikedSongs: s.selectedLikedSongs,
         };
         return {
           activeRoute: "library",
@@ -1361,6 +1571,8 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           selectedArtist: artistName,
           selectedAlbum: null,
           selectedPlaylistFolderId: null,
+          selectedUserPlaylistId: null,
+          selectedLikedSongs: false,
           navHistory: [...s.navHistory.slice(-29), prev],
         };
       }),
@@ -1372,11 +1584,59 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           selectedAlbum: s.selectedAlbum,
           selectedArtist: s.selectedArtist,
           selectedPlaylistFolderId: s.selectedPlaylistFolderId,
+          selectedUserPlaylistId: s.selectedUserPlaylistId,
+          selectedLikedSongs: s.selectedLikedSongs,
         };
         return {
           activeRoute: "library",
           libraryTab: "playlists",
           selectedPlaylistFolderId: folderId,
+          selectedUserPlaylistId: null,
+          selectedLikedSongs: false,
+          selectedAlbum: null,
+          selectedArtist: null,
+          navHistory: [...s.navHistory.slice(-29), prev],
+        };
+      }),
+    openLikedSongs: () =>
+      set((s) => {
+        const prev: NavSnapshot = {
+          activeRoute: s.activeRoute,
+          libraryTab: s.libraryTab,
+          selectedAlbum: s.selectedAlbum,
+          selectedArtist: s.selectedArtist,
+          selectedPlaylistFolderId: s.selectedPlaylistFolderId,
+          selectedUserPlaylistId: s.selectedUserPlaylistId,
+          selectedLikedSongs: s.selectedLikedSongs,
+        };
+        return {
+          activeRoute: "library",
+          libraryTab: "playlists",
+          selectedLikedSongs: true,
+          selectedUserPlaylistId: null,
+          selectedPlaylistFolderId: null,
+          selectedAlbum: null,
+          selectedArtist: null,
+          navHistory: [...s.navHistory.slice(-29), prev],
+        };
+      }),
+    openUserPlaylist: (playlistId) =>
+      set((s) => {
+        const prev: NavSnapshot = {
+          activeRoute: s.activeRoute,
+          libraryTab: s.libraryTab,
+          selectedAlbum: s.selectedAlbum,
+          selectedArtist: s.selectedArtist,
+          selectedPlaylistFolderId: s.selectedPlaylistFolderId,
+          selectedUserPlaylistId: s.selectedUserPlaylistId,
+          selectedLikedSongs: s.selectedLikedSongs,
+        };
+        return {
+          activeRoute: "library",
+          libraryTab: "playlists",
+          selectedUserPlaylistId: playlistId,
+          selectedLikedSongs: false,
+          selectedPlaylistFolderId: null,
           selectedAlbum: null,
           selectedArtist: null,
           navHistory: [...s.navHistory.slice(-29), prev],
@@ -1395,6 +1655,8 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           selectedAlbum: null,
           selectedArtist: null,
           selectedPlaylistFolderId: null,
+          selectedUserPlaylistId: null,
+          selectedLikedSongs: false,
         };
       }),
     handleBack: () => {
@@ -1430,7 +1692,9 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
       if (
         s.selectedAlbum !== null ||
         s.selectedArtist !== null ||
-        s.selectedPlaylistFolderId !== null
+        s.selectedPlaylistFolderId !== null ||
+        s.selectedUserPlaylistId !== null ||
+        s.selectedLikedSongs
       ) {
         s.clearDrilldown();
         return true;

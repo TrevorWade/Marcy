@@ -3,6 +3,7 @@ import {
   BookOpen,
   FolderOpen,
   FolderPlus,
+  Heart,
   ListPlus,
   Play,
   RefreshCw,
@@ -33,6 +34,7 @@ export function HomePage() {
   const albums = useMarcyStore((s) => s.albums);
   const recentBooks = useMarcyStore((s) => s.recentBooks);
   const recentlyPlayed = useMarcyStore((s) => s.recentlyPlayed);
+  const favoriteTrackIds = useMarcyStore((s) => s.favoriteTrackIds);
   const scanning = useMarcyStore((s) => s.scanning);
   const isAndroid = useMarcyStore((s) => s.isAndroid);
   const currentUri = useMarcyStore(
@@ -53,6 +55,7 @@ export function HomePage() {
   const openChaptersForTrack = useMarcyStore((s) => s.openChaptersForTrack);
   const openAlbum = useMarcyStore((s) => s.openAlbum);
   const openPlaylist = useMarcyStore((s) => s.openPlaylist);
+  const openLikedSongs = useMarcyStore((s) => s.openLikedSongs);
 
   const musicTracks = useMemo(
     () => tracks.filter((t) => t.mediaType === "music"),
@@ -73,6 +76,11 @@ export function HomePage() {
     [folders, tracks]
   );
 
+  const likedCount = useMemo(
+    () => tracks.reduce((acc, t) => acc + (favoriteTrackIds[t.id] ? 1 : 0), 0),
+    [tracks, favoriteTrackIds]
+  );
+
   // Build Spotify-style 2-column compact quick-access tiles (up to 6)
   const quickTiles = useMemo(() => {
     type Tile =
@@ -80,6 +88,13 @@ export function HomePage() {
           key: string;
           label: string;
           kind: "shuffle";
+          isPlaying: boolean;
+          onClick: () => void;
+        }
+      | {
+          key: string;
+          label: string;
+          kind: "liked";
           isPlaying: boolean;
           onClick: () => void;
         }
@@ -103,6 +118,16 @@ export function HomePage() {
         };
 
     const items: Tile[] = [];
+
+    if (filter !== "audiobooks" && likedCount > 0) {
+      items.push({
+        key: "tile-liked",
+        label: `Liked Songs (${likedCount})`,
+        kind: "liked",
+        isPlaying: false,
+        onClick: () => openLikedSongs(),
+      });
+    }
 
     if (filter !== "audiobooks" && musicTracks.length > 0) {
       items.push({
@@ -181,8 +206,10 @@ export function HomePage() {
     currentUri,
     filter,
     folderPlaylists,
+    likedCount,
     musicTracks.length,
     openAlbum,
+    openLikedSongs,
     openPlaylist,
     playAudiobook,
     playContext,
@@ -333,7 +360,21 @@ export function HomePage() {
       {quickTiles.length > 0 && (
         <section className="mt-4 grid grid-cols-2 gap-2 md:grid-cols-3">
           {quickTiles.map((tile) =>
-            tile.kind === "shuffle" ? (
+            tile.kind === "liked" ? (
+              <button
+                key={tile.key}
+                type="button"
+                onClick={tile.onClick}
+                className="flex min-h-[56px] items-center gap-2.5 overflow-hidden rounded-lg bg-[#1A1214] pr-2.5 text-left transition hover:bg-[#24181B] active:scale-[0.99]"
+              >
+                <div className="flex h-[56px] w-[56px] shrink-0 items-center justify-center bg-gradient-to-br from-[#EF4444] to-[#7F1D1D] text-white">
+                  <Heart size={20} className="fill-white" />
+                </div>
+                <span className="line-clamp-2 text-xs font-bold leading-tight text-white">
+                  {tile.label}
+                </span>
+              </button>
+            ) : tile.kind === "shuffle" ? (
               <button
                 key={tile.key}
                 type="button"

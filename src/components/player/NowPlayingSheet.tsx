@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronRight,
   Gauge,
+  Heart,
   ListOrdered,
   Mic2,
   Pause,
@@ -35,6 +36,7 @@ function NowPlayingSheetContent() {
   const currentChapters = useMarcyStore((s) => s.currentChapters);
   const queue = useMarcyStore((s) => s.queue);
   const tracksByUri = useMarcyStore((s) => s.tracksByUri);
+  const favoriteTrackIds = useMarcyStore((s) => s.favoriteTrackIds);
   const displayPositionMs = usePlaybackClockStore((s) => s.displayPositionMs);
 
   const setNowPlayingOpen = useMarcyStore((s) => s.setNowPlayingOpen);
@@ -42,6 +44,7 @@ function NowPlayingSheetContent() {
   const setLyricsOpen = useMarcyStore((s) => s.setLyricsOpen);
   const setAudioSettingsOpen = useMarcyStore((s) => s.setAudioSettingsOpen);
   const openChaptersForCurrent = useMarcyStore((s) => s.openChaptersForCurrent);
+  const toggleFavorite = useMarcyStore((s) => s.toggleFavorite);
 
   const togglePlayPause = useMarcyStore((s) => s.togglePlayPause);
   const next = useMarcyStore((s) => s.next);
@@ -73,7 +76,9 @@ function NowPlayingSheetContent() {
     (playback?.durationMs ?? 0) > 0
       ? playback!.durationMs
       : track?.durationMs ?? 0;
-  const artHash = track ? tracksByUri[track.uri]?.artHash ?? null : null;
+  const trackRecord = track ? tracksByUri[track.uri] ?? null : null;
+  const artHash = trackRecord?.artHash ?? null;
+  const isLiked = trackRecord ? Boolean(favoriteTrackIds[trackRecord.id]) : false;
   const upNextCount =
     (queue?.userQueue.length ?? 0) + (queue?.contextQueue.length ?? 0);
   const speed = playback?.speed ?? 1;
@@ -168,14 +173,29 @@ function NowPlayingSheetContent() {
 
         {/* Full-Width Spotify Metadata + Controls */}
         <div className="space-y-4 pb-2">
-          {/* Title & Subtitle */}
-          <div>
-            <h2 className="line-clamp-2 text-[22px] font-bold leading-snug tracking-tight text-white">
-              {track?.title ?? "Nothing Playing"}
-            </h2>
-            <p className="mt-0.5 truncate text-sm font-medium text-[#A1A1AA]">
-              {subtitle}
-            </p>
+          {/* Title, Subtitle & Favorite */}
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <h2 className="line-clamp-2 text-[22px] font-bold leading-snug tracking-tight text-white">
+                {track?.title ?? "Nothing Playing"}
+              </h2>
+              <p className="mt-0.5 truncate text-sm font-medium text-[#A1A1AA]">
+                {subtitle}
+              </p>
+            </div>
+            {trackRecord && (
+              <button
+                type="button"
+                onClick={() => void toggleFavorite(trackRecord.id)}
+                className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition hover:bg-white/10 active:scale-95 ${
+                  isLiked ? "text-[#EF4444]" : "text-[#A1A1AA] hover:text-white"
+                }`}
+                aria-label={isLiked ? "Remove from Liked Songs" : "Add to Liked Songs"}
+                aria-pressed={isLiked}
+              >
+                <Heart size={22} className={isLiked ? "fill-[#EF4444]" : ""} />
+              </button>
+            )}
           </div>
 
           {/* Scrubber + Optional Chapter Bar */}
