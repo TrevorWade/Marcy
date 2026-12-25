@@ -34,6 +34,7 @@ object MarcyAudioBridge {
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val loadSeq = AtomicLong(0L)
     private val stageSeq = AtomicLong(0L)
+    private val stageLock = Any()
 
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var controller: MediaController? = null
@@ -78,6 +79,13 @@ object MarcyAudioBridge {
 
     private fun finiteCoerce(v: Float, min: Float, max: Float, fallback: Float): Float {
         return if (v.isFinite()) v.coerceIn(min, max) else fallback
+    }
+
+    fun clearStagedTrack() {
+        synchronized(stageLock) {
+            stageSeq.incrementAndGet()
+            currentStagedTrack = null
+        }
     }
 
     private fun resetController() {
@@ -136,7 +144,13 @@ object MarcyAudioBridge {
                             controller = mc
                             val queued = pendingActions.toList()
                             pendingActions.clear()
-                            queued.forEach { it(mc) }
+                            queued.forEach { queuedAction ->
+                                try {
+                                    queuedAction(mc)
+                                } catch (e: Exception) {
+                                    emitError("MediaController action failed: ${e.message}")
+                                }
+                            }
                         } catch (e: Exception) {
                             resetController()
                             pendingActions.clear()
@@ -222,11 +236,17 @@ object MarcyAudioBridge {
         durationMs: Long = 0L,
         mediaType: String = "music"
     ) {
-        val seq = stageSeq.incrementAndGet()
+        val seq = synchronized(stageLock) { stageSeq.incrementAndGet() }
         if (uri.isNullOrBlank()) {
-            currentStagedTrack = null
+            synchronized(stageLock) {
+                if (seq == stageSeq.get()) {
+                    currentStagedTrack = null
+                }
+            }
             mainHandler.post {
-                MarcyMediaSessionService.activeService?.setStagedNext(null)
+                if (seq == stageSeq.get()) {
+                    MarcyMediaSessionService.activeService?.setStagedNext(null)
+                }
             }
             return
         }
@@ -236,14 +256,21 @@ object MarcyAudioBridge {
         ioExecutor.execute {
             if (seq != stageSeq.get()) return@execute
             val item = buildMediaItem(appContext, uri, title, artist, album)
-            if (seq != stageSeq.get()) return@execute
             val staged = StagedTrackInfo(
                 uri = uri,
                 mediaItem = item,
                 durationMs = durationMs.coerceAtLeast(0L),
                 isAudiobook = isAudiobook
             )
-            currentStagedTrack = staged
+            val accepted = synchronized(stageLock) {
+                if (seq == stageSeq.get()) {
+                    currentStagedTrack = staged
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!accepted) return@execute
             mainHandler.post {
                 if (seq == stageSeq.get()) {
                     MarcyMediaSessionService.activeService?.setStagedNext(staged)

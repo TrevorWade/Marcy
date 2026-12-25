@@ -40,6 +40,11 @@ internal class OpenFdArgs {
 }
 
 @InvokeArg
+internal class ReleaseFolderArgs {
+    lateinit var uri: String
+}
+
+@InvokeArg
 internal class LoadTrackArgs {
     lateinit var uri: String
     var title: String = ""
@@ -195,7 +200,9 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
         try {
             val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
             activity.contentResolver.takePersistableUriPermission(uri, flags)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            invoke.reject("Failed to persist folder permission: ${e.message}")
+            return
         }
         val doc = DocumentFile.fromTreeUri(activity, uri)
         val obj = JSObject().apply {
@@ -203,6 +210,19 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
             put("name", doc?.name ?: uri.lastPathSegment ?: "Selected Folder")
         }
         invoke.resolve(obj)
+    }
+
+    @Command
+    fun releaseFolder(invoke: Invoke) {
+        val args = invoke.parseArgs(ReleaseFolderArgs::class.java)
+        try {
+            val uri = Uri.parse(args.uri)
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
+            activity.contentResolver.releasePersistableUriPermission(uri, flags)
+            invoke.resolve(JSObject().apply { put("released", true) })
+        } catch (e: Exception) {
+            invoke.reject("Failed to release folder permission: ${e.message}")
+        }
     }
 
     @Command
@@ -264,18 +284,32 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
     fun openFileFd(invoke: Invoke) {
         val args = invoke.parseArgs(OpenFdArgs::class.java)
         fdExecutor.execute {
+            var detachedFd: Int? = null
             try {
-                val pfd = activity.contentResolver.openFileDescriptor(Uri.parse(args.uri), "r")
+                val parsedUri = Uri.parse(args.uri)
+                if (parsedUri.scheme != "content") {
+                    invoke.reject("Only content:// URIs are supported by openFileFd")
+                    return@execute
+                }
+                val pfd = activity.contentResolver.openFileDescriptor(parsedUri, "r")
                 if (pfd == null) {
                     invoke.reject("Null ParcelFileDescriptor for ${args.uri}")
                     return@execute
                 }
                 val fd = pfd.detachFd()
+                detachedFd = fd
                 val res = JSObject().apply {
                     put("fd", fd)
                 }
                 invoke.resolve(res)
+                detachedFd = null
             } catch (e: Exception) {
+                detachedFd?.let { fd ->
+                    try {
+                        android.os.ParcelFileDescriptor.adoptFd(fd).close()
+                    } catch (_: Exception) {
+                    }
+                }
                 invoke.reject("Failed to open fd: ${e.message}")
             }
         }
@@ -283,6 +317,15 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun scanMediaStoreAudio(invoke: Invoke) {
+        val readPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_AUDIO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        if (!hasPermission(readPerm)) {
+            invoke.reject("Audio storage permission ($readPerm) not granted")
+            return
+        }
         scanExecutor.execute {
             try {
                 val items = JSArray()
@@ -296,11 +339,22 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
                     MediaStore.Audio.Media.SIZE,
                     MediaStore.Audio.Media.DATE_MODIFIED
                 )
+                val selection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    "(${MediaStore.Audio.Media.IS_MUSIC} != 0 OR ${MediaStore.Audio.Media.IS_AUDIOBOOK} != 0)" +
+                        " AND COALESCE(${MediaStore.Audio.Media.IS_RINGTONE}, 0) = 0" +
+                        " AND COALESCE(${MediaStore.Audio.Media.IS_ALARM}, 0) = 0" +
+                        " AND COALESCE(${MediaStore.Audio.Media.IS_NOTIFICATION}, 0) = 0"
+                } else {
+                    "${MediaStore.Audio.Media.IS_MUSIC} != 0" +
+                        " AND COALESCE(${MediaStore.Audio.Media.IS_RINGTONE}, 0) = 0" +
+                        " AND COALESCE(${MediaStore.Audio.Media.IS_ALARM}, 0) = 0" +
+                        " AND COALESCE(${MediaStore.Audio.Media.IS_NOTIFICATION}, 0) = 0"
+                }
                 val sortOrder = "${MediaStore.Audio.Media.TITLE} ASC"
                 activity.contentResolver.query(
                     MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
                     projection,
-                    null,
+                    selection,
                     null,
                     sortOrder
                 )?.use { cursor ->

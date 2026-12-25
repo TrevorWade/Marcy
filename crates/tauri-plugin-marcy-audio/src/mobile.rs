@@ -54,8 +54,9 @@ impl<R: Runtime> MarcyAudio<R> {
         let cb = Arc::new(on_event);
         let channel = Channel::new(move |body: InvokeResponseBody| {
             if let InvokeResponseBody::Json(raw) = body {
-                if let Ok(evt) = serde_json::from_str::<NativeAudioEvent>(&raw) {
-                    cb(evt);
+                match serde_json::from_str::<NativeAudioEvent>(&raw) {
+                    Ok(evt) => cb(evt),
+                    Err(err) => eprintln!("[Marcy] Failed to parse native audio event: {err}"),
                 }
             }
             Ok(())
@@ -68,7 +69,10 @@ impl<R: Runtime> MarcyAudio<R> {
 
         self.handle
             .run_mobile_plugin::<serde_json::Value>("registerListener", payload)?;
-        self.channels.lock().unwrap().push(channel);
+        self.channels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(channel);
         Ok(())
     }
 

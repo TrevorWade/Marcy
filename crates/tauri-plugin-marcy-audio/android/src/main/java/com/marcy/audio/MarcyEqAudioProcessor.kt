@@ -69,6 +69,7 @@ class MarcyEqAudioProcessor : BaseAudioProcessor() {
         return if (v.isFinite()) v.coerceIn(min, max) else fallback
     }
 
+    @Synchronized
     fun updateConfig(enabled: Boolean, preampDb: Float, bandsDb: FloatArray) {
         val normalized = FloatArray(10) { idx ->
             if (idx < bandsDb.size) finiteCoerce(bandsDb[idx], -12f, 12f, 0f) else 0f
@@ -121,23 +122,33 @@ class MarcyEqAudioProcessor : BaseAudioProcessor() {
         val channels = inputAudioFormat.channelCount.coerceAtLeast(1)
         when (inputAudioFormat.encoding) {
             C.ENCODING_PCM_16BIT -> {
-                var ch = 0
-                while (inputBuffer.remaining() >= 2) {
-                    val sample = inputBuffer.getShort().toDouble() / 32768.0
-                    val y = processSample(sample, ch)
-                    val pcm = (y * 32767.0).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                    out.putShort(pcm.toShort())
-                    ch = if (ch + 1 >= channels) 0 else ch + 1
+                val bytesPerFrame = channels * 2
+                val frames = inputBuffer.remaining() / bytesPerFrame
+                for (f in 0 until frames) {
+                    for (ch in 0 until channels) {
+                        val sample = inputBuffer.getShort().toDouble() / 32768.0
+                        val y = processSample(sample, ch)
+                        val pcm = (y * 32767.0).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                        out.putShort(pcm.toShort())
+                    }
+                }
+                if (inputBuffer.hasRemaining()) {
+                    out.put(inputBuffer)
                 }
             }
 
             C.ENCODING_PCM_FLOAT -> {
-                var ch = 0
-                while (inputBuffer.remaining() >= 4) {
-                    val sample = inputBuffer.getFloat().toDouble()
-                    val y = processSample(sample, ch)
-                    out.putFloat(y.toFloat())
-                    ch = if (ch + 1 >= channels) 0 else ch + 1
+                val bytesPerFrame = channels * 4
+                val frames = inputBuffer.remaining() / bytesPerFrame
+                for (f in 0 until frames) {
+                    for (ch in 0 until channels) {
+                        val sample = inputBuffer.getFloat().toDouble()
+                        val y = processSample(sample, ch)
+                        out.putFloat(y.toFloat())
+                    }
+                }
+                if (inputBuffer.hasRemaining()) {
+                    out.put(inputBuffer)
                 }
             }
 
@@ -166,9 +177,14 @@ class MarcyEqAudioProcessor : BaseAudioProcessor() {
         if (snap.version == appliedVersion && sr == appliedSampleRate) {
             return
         }
+        val wasEnabled = currentEnabled
         appliedVersion = snap.version
         appliedSampleRate = sr
         currentEnabled = snap.enabled
+        if (!wasEnabled && currentEnabled) {
+            z1.fill(0.0)
+            z2.fill(0.0)
+        }
         preampLinear = 10.0.pow(snap.preampDb.toDouble() / 20.0)
 
         val srDouble = sr.toDouble()

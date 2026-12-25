@@ -10,6 +10,5 @@
     @app.tauri.annotation.ActivityCallback <methods>;
 }
 
-# Preserve Media3 ExoPlayer & MediaSession components
--keep class androidx.media3.** { *; }
--dontwarn androidx.media3.**
+# Preserve Media3 components referenced via manifest/reflection
+-keep class androidx.media3.session.MediaButtonReceiver { *; }

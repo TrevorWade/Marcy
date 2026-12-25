@@ -31,11 +31,21 @@ android {
             val props = Properties().apply {
                 keystorePropsFile.inputStream().use { load(it) }
             }
-            create("release") {
-                storeFile = rootProject.file(props.getProperty("storeFile"))
-                storePassword = props.getProperty("storePassword")
-                keyAlias = props.getProperty("keyAlias")
-                keyPassword = props.getProperty("keyPassword")
+            val storeFilePath = props.getProperty("storeFile")?.trim()
+            val storePass = props.getProperty("storePassword")?.trim()
+            val alias = props.getProperty("keyAlias")?.trim()
+            val keyPass = props.getProperty("keyPassword")?.trim()
+            if (!storeFilePath.isNullOrEmpty()
+                && !storePass.isNullOrEmpty()
+                && !alias.isNullOrEmpty()
+                && !keyPass.isNullOrEmpty()
+            ) {
+                create("release") {
+                    storeFile = rootProject.file(storeFilePath)
+                    storePassword = storePass
+                    keyAlias = alias
+                    keyPassword = keyPass
+                }
             }
         }
     }
@@ -98,3 +108,21 @@ dependencies {
 }
 
 apply(from = file("tauri.build.gradle.kts"))
+
+gradle.taskGraph.whenReady {
+    val allowUnsigned = (project.findProperty("allowUnsigned") as? String)?.toBoolean() == true
+    val releaseAppTaskRequested = allTasks.any { task ->
+        task.project == project &&
+            (task.name.startsWith("assemble") || task.name.startsWith("bundle")) &&
+            task.name.endsWith("Release")
+    }
+    if (releaseAppTaskRequested && !allowUnsigned) {
+        val releaseSigning = android.signingConfigs.findByName("release")
+        val storeFile = releaseSigning?.storeFile
+        if (releaseSigning == null || storeFile == null || !storeFile.isFile) {
+            throw org.gradle.api.GradleException(
+                "Release build requires valid keystore.properties with non-blank storeFile, storePassword, keyAlias, and keyPassword pointing to an existing keystore (or pass -PallowUnsigned=true to override)."
+            )
+        }
+    }
+}

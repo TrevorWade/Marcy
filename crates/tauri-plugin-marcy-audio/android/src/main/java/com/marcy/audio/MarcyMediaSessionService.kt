@@ -36,6 +36,14 @@ class MarcyMediaSessionService : MediaSessionService() {
         @Volatile
         var activeService: MarcyMediaSessionService? = null
             private set
+
+        private const val PREFS_RESUME = "marcy_playback_resume"
+        private const val KEY_URI = "uri"
+        private const val KEY_TITLE = "title"
+        private const val KEY_ARTIST = "artist"
+        private const val KEY_ALBUM = "album"
+        private const val KEY_POSITION_MS = "position_ms"
+        private const val KEY_IS_AUDIOBOOK = "is_audiobook"
     }
 
     private val mediaAttrs = AudioAttributes.Builder()
@@ -60,6 +68,8 @@ class MarcyMediaSessionService : MediaSessionService() {
     private var resumeOnFocusGain = false
     private var duckMultiplier = 1.0f
     private var focusRequest: AudioFocusRequest? = null
+    private var focusForAudiobook: Boolean? = null
+    private var lastResumePersistMs: Long = 0L
 
     private var masterVolume: Float = 1.0f
     private var currentSpeed: Float = 1.0f
@@ -94,8 +104,15 @@ class MarcyMediaSessionService : MediaSessionService() {
                 }
 
                 AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                    duckMultiplier = 0.25f
-                    applyActiveVolumeIfNotFading()
+                    if (currentIsAudiobook) {
+                        val shouldResume = resumeOnFocusGain || activePlayer.playWhenReady
+                        hasAudioFocus = false
+                        pauseAllInternal(clearResume = false)
+                        resumeOnFocusGain = shouldResume
+                    } else {
+                        duckMultiplier = 0.25f
+                        applyActiveVolumeIfNotFading()
+                    }
                 }
 
                 AudioManager.AUDIOFOCUS_GAIN -> {
@@ -162,6 +179,10 @@ class MarcyMediaSessionService : MediaSessionService() {
                     lastPositionEmitMs = now
                     MarcyAudioBridge.emitPosition(pos, dur)
                 }
+                if (now - lastResumePersistMs >= 5000L) {
+                    lastResumePersistMs = now
+                    persistResumePosition(pos)
+                }
 
                 maybePreprepareOrCrossfade(p, pos, dur)
                 mainHandler.postDelayed(this, 150L)
@@ -198,12 +219,24 @@ class MarcyMediaSessionService : MediaSessionService() {
                     controller: MediaSession.ControllerInfo
                 ): com.google.common.util.concurrent.ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
                     val item = activePlayer.currentMediaItem
-                    return if (item != null) {
-                        com.google.common.util.concurrent.Futures.immediateFuture(
+                    if (item != null) {
+                        return com.google.common.util.concurrent.Futures.immediateFuture(
                             MediaSession.MediaItemsWithStartPosition(
                                 listOf(item),
                                 0,
                                 activePlayer.currentPosition.coerceAtLeast(0L)
+                            )
+                        )
+                    }
+                    val restored = loadResumeMediaItem()
+                    return if (restored != null) {
+                        val (mediaItem, posMs, isBook) = restored
+                        currentIsAudiobook = isBook
+                        com.google.common.util.concurrent.Futures.immediateFuture(
+                            MediaSession.MediaItemsWithStartPosition(
+                                listOf(mediaItem),
+                                0,
+                                posMs
                             )
                         )
                     } else {
@@ -255,24 +288,35 @@ class MarcyMediaSessionService : MediaSessionService() {
     }
 
     private fun requestAudioFocusIfNeeded(): Int {
-        if (hasAudioFocus) return AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        val wantAudiobook = currentIsAudiobook
+        if (hasAudioFocus && focusForAudiobook == wantAudiobook) {
+            return AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        }
         val result = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             focusRequest?.let {
                 audioManager.abandonAudioFocusRequest(it)
                 focusRequest = null
             }
+            val contentType = if (wantAudiobook) {
+                PlatformAudioAttributes.CONTENT_TYPE_SPEECH
+            } else {
+                PlatformAudioAttributes.CONTENT_TYPE_MUSIC
+            }
             val attrs = PlatformAudioAttributes.Builder()
                 .setUsage(PlatformAudioAttributes.USAGE_MEDIA)
-                .setContentType(PlatformAudioAttributes.CONTENT_TYPE_MUSIC)
+                .setContentType(contentType)
                 .build()
             val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(attrs)
+                .setWillPauseWhenDucked(wantAudiobook)
                 .setAcceptsDelayedFocusGain(true)
                 .setOnAudioFocusChangeListener(focusChangeListener)
                 .build()
             focusRequest = req
+            focusForAudiobook = wantAudiobook
             audioManager.requestAudioFocus(req)
         } else {
+            focusForAudiobook = wantAudiobook
             @Suppress("DEPRECATION")
             audioManager.requestAudioFocus(
                 focusChangeListener,
@@ -285,6 +329,7 @@ class MarcyMediaSessionService : MediaSessionService() {
                 hasAudioFocus = true
                 duckMultiplier = 1.0f
                 resumeOnFocusGain = false
+                applyActiveVolumeIfNotFading()
             }
 
             AudioManager.AUDIOFOCUS_REQUEST_DELAYED -> {
@@ -310,6 +355,50 @@ class MarcyMediaSessionService : MediaSessionService() {
             audioManager.abandonAudioFocus(focusChangeListener)
         }
         hasAudioFocus = false
+        focusForAudiobook = null
+    }
+
+    private fun persistResumeTrack(item: MediaItem, positionMs: Long, isAudiobook: Boolean) {
+        val uri = item.localConfiguration?.uri?.toString() ?: return
+        val meta = item.mediaMetadata
+        getSharedPreferences(PREFS_RESUME, Context.MODE_PRIVATE).edit()
+            .putString(KEY_URI, uri)
+            .putString(KEY_TITLE, meta.title?.toString() ?: "")
+            .putString(KEY_ARTIST, meta.artist?.toString() ?: "")
+            .putString(KEY_ALBUM, meta.albumTitle?.toString() ?: "")
+            .putLong(KEY_POSITION_MS, positionMs.coerceAtLeast(0L))
+            .putBoolean(KEY_IS_AUDIOBOOK, isAudiobook)
+            .apply()
+    }
+
+    private fun persistResumePosition(positionMs: Long) {
+        val item = activePlayer.currentMediaItem ?: return
+        persistResumeTrack(item, positionMs, currentIsAudiobook)
+    }
+
+    private fun loadResumeMediaItem(): Triple<MediaItem, Long, Boolean>? {
+        val prefs = getSharedPreferences(PREFS_RESUME, Context.MODE_PRIVATE)
+        val uriStr = prefs.getString(KEY_URI, null)?.takeIf { it.isNotBlank() } ?: return null
+        val title = prefs.getString(KEY_TITLE, "") ?: ""
+        val artist = prefs.getString(KEY_ARTIST, "") ?: ""
+        val album = prefs.getString(KEY_ALBUM, "") ?: ""
+        val posMs = prefs.getLong(KEY_POSITION_MS, 0L).coerceAtLeast(0L)
+        val isBook = prefs.getBoolean(KEY_IS_AUDIOBOOK, false)
+        val parsedUri = if (uriStr.startsWith("content://") || uriStr.startsWith("file://") || uriStr.startsWith("http")) {
+            android.net.Uri.parse(uriStr)
+        } else {
+            android.net.Uri.fromFile(java.io.File(uriStr))
+        }
+        val meta = androidx.media3.common.MediaMetadata.Builder()
+            .setTitle(title.ifBlank { "Unknown Title" })
+            .setArtist(artist.ifBlank { "Unknown Artist" })
+            .setAlbumTitle(album.ifBlank { "Unknown Album" })
+            .build()
+        val item = MediaItem.Builder()
+            .setUri(parsedUri)
+            .setMediaMetadata(meta)
+            .build()
+        return Triple(item, posMs, isBook)
     }
 
     private fun applyActiveVolumeIfNotFading() {
@@ -330,11 +419,24 @@ class MarcyMediaSessionService : MediaSessionService() {
                 }
             }
 
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                if (exo !== activePlayer) return
+                if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY) {
+                    resumeOnFocusGain = false
+                    cancelCrossfade()
+                    abandonAudioFocusIfHeld()
+                    persistResumePosition(exo.currentPosition)
+                    emitCurrentState(exo)
+                }
+            }
+
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (exo !== activePlayer) return
                 emitCurrentState(exo)
                 if (playbackState == Player.STATE_ENDED) {
                     mainHandler.removeCallbacks(positionTicker)
+                    resumeOnFocusGain = false
+                    abandonAudioFocusIfHeld()
                     MarcyAudioBridge.emitCompleted()
                 }
             }
@@ -361,8 +463,13 @@ class MarcyMediaSessionService : MediaSessionService() {
     fun loadTrackAndPlay(item: MediaItem, isAudiobook: Boolean, startPosMs: Long) {
         cancelCrossfade()
         resetStandby()
+        stagedTrack = null
+        MarcyAudioBridge.clearStagedTrack()
         standbyFailedUri = null
         currentIsAudiobook = isAudiobook
+
+        persistResumeTrack(item, startPosMs, isAudiobook)
+        lastResumePersistMs = SystemClock.elapsedRealtime()
 
         activePlayer.setPlaybackParameters(PlaybackParameters(currentSpeed, 1.0f))
         activePlayer.volume = (masterVolume * duckMultiplier).coerceIn(0f, 1f)
@@ -404,6 +511,10 @@ class MarcyMediaSessionService : MediaSessionService() {
         }
         cancelCrossfade()
         activePlayer.pause()
+        persistResumePosition(activePlayer.currentPosition)
+        if (clearResume) {
+            abandonAudioFocusIfHeld()
+        }
     }
 
     fun seekActive(positionMs: Long) {
@@ -487,10 +598,13 @@ class MarcyMediaSessionService : MediaSessionService() {
         fadingPlayer = outgoing
         currentIsAudiobook = next.isAudiobook
         stagedTrack = null
+        MarcyAudioBridge.clearStagedTrack()
         standbyPreparedUri = null
         standbyFailedUri = null
 
         mediaSession?.setPlayer(MarcyForwardingPlayer(incoming))
+        persistResumeTrack(next.mediaItem, 0L, next.isAudiobook)
+        lastResumePersistMs = SystemClock.elapsedRealtime()
         incoming.play()
 
         val now = SystemClock.elapsedRealtime()
@@ -558,6 +672,9 @@ class MarcyMediaSessionService : MediaSessionService() {
     override fun onDestroy() {
         isDestroyed = true
         resumeOnFocusGain = false
+        if (activePlayer.playbackState != Player.STATE_IDLE) {
+            persistResumePosition(activePlayer.currentPosition)
+        }
         if (activeService === this) {
             activeService = null
         }
@@ -604,6 +721,8 @@ class MarcyMediaSessionService : MediaSessionService() {
             resumeOnFocusGain = false
             cancelCrossfade()
             super.pause()
+            persistResumePosition(activePlayer.currentPosition)
+            abandonAudioFocusIfHeld()
         }
 
         override fun seekTo(positionMs: Long) {
