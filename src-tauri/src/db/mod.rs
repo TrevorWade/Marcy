@@ -11,6 +11,203 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use crate::audio::dsp::builtin_eq_presets;
 use crate::audio::{AudioTrackItem, EqConfig, EqPreset, MediaType};
 
+pub(crate) fn validate_spotify_credential(label: &str, value: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.starts_with('-')
+        || trimmed.len() < 16
+        || trimmed.len() > 64
+        || !trimmed.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return Err(format!(
+            "Invalid {label}: expected 16-64 ASCII letters or digits."
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+mod secret_store {
+    const DPAPI_PREFIX: &str = "dpapi:";
+
+    pub fn is_encrypted(stored: &str) -> bool {
+        stored.starts_with(DPAPI_PREFIX)
+    }
+
+    #[cfg(target_os = "windows")]
+    mod platform {
+        use super::DPAPI_PREFIX;
+        use std::ffi::c_void;
+        use std::ptr;
+
+        const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+        #[repr(C)]
+        struct DataBlob {
+            cb_data: u32,
+            pb_data: *mut u8,
+        }
+
+        #[link(name = "crypt32")]
+        extern "system" {
+            fn CryptProtectData(
+                p_data_in: *const DataBlob,
+                sz_data_descr: *const u16,
+                p_optional_entropy: *const DataBlob,
+                pv_reserved: *mut c_void,
+                p_prompt_struct: *mut c_void,
+                dw_flags: u32,
+                p_data_out: *mut DataBlob,
+            ) -> i32;
+
+            fn CryptUnprotectData(
+                p_data_in: *const DataBlob,
+                ppsz_data_descr: *mut *mut u16,
+                p_optional_entropy: *const DataBlob,
+                pv_reserved: *mut c_void,
+                p_prompt_struct: *mut c_void,
+                dw_flags: u32,
+                p_data_out: *mut DataBlob,
+            ) -> i32;
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+        }
+
+        fn hex_encode(bytes: &[u8]) -> String {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut out = String::with_capacity(bytes.len() * 2);
+            for &b in bytes {
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+            out
+        }
+
+        fn hex_decode(hex: &str) -> Result<Vec<u8>, String> {
+            if !hex.len().is_multiple_of(2) {
+                return Err("Corrupted encrypted secret length.".to_string());
+            }
+            let mut out = Vec::with_capacity(hex.len() / 2);
+            let bytes = hex.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                let hi = (bytes[i] as char)
+                    .to_digit(16)
+                    .ok_or_else(|| "Corrupted encrypted secret hex.".to_string())?;
+                let lo = (bytes[i + 1] as char)
+                    .to_digit(16)
+                    .ok_or_else(|| "Corrupted encrypted secret hex.".to_string())?;
+                out.push(((hi << 4) | lo) as u8);
+                i += 2;
+            }
+            Ok(out)
+        }
+
+        pub fn protect(plaintext: &str) -> Result<String, String> {
+            if plaintext.is_empty() {
+                return Ok(String::new());
+            }
+            let mut input_bytes = plaintext.as_bytes().to_vec();
+            let in_blob = DataBlob {
+                cb_data: u32::try_from(input_bytes.len())
+                    .map_err(|_| "Secret exceeds DPAPI size limit.".to_string())?,
+                pb_data: input_bytes.as_mut_ptr(),
+            };
+            let mut out_blob = DataBlob {
+                cb_data: 0,
+                pb_data: ptr::null_mut(),
+            };
+            let ok = unsafe {
+                CryptProtectData(
+                    &in_blob,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut out_blob,
+                )
+            };
+            if ok == 0 || out_blob.pb_data.is_null() {
+                return Err("Failed to encrypt Spotify client secret with Windows DPAPI.".to_string());
+            }
+            let enc_bytes = unsafe {
+                std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec()
+            };
+            unsafe {
+                LocalFree(out_blob.pb_data as *mut c_void);
+            }
+            Ok(format!("{DPAPI_PREFIX}{}", hex_encode(&enc_bytes)))
+        }
+
+        pub fn unprotect(stored: &str) -> Result<String, String> {
+            if stored.is_empty() {
+                return Ok(String::new());
+            }
+            let Some(hex) = stored.strip_prefix(DPAPI_PREFIX) else {
+                // Legacy plaintext row; caller may re-encrypt in place.
+                return Ok(stored.to_string());
+            };
+            let mut enc_bytes = hex_decode(hex)?;
+            let in_blob = DataBlob {
+                cb_data: u32::try_from(enc_bytes.len())
+                    .map_err(|_| "Encrypted secret exceeds DPAPI size limit.".to_string())?,
+                pb_data: enc_bytes.as_mut_ptr(),
+            };
+            let mut out_blob = DataBlob {
+                cb_data: 0,
+                pb_data: ptr::null_mut(),
+            };
+            let ok = unsafe {
+                CryptUnprotectData(
+                    &in_blob,
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut out_blob,
+                )
+            };
+            if ok == 0 || out_blob.pb_data.is_null() {
+                return Err("Failed to decrypt stored Spotify client secret.".to_string());
+            }
+            let dec_bytes = unsafe {
+                std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec()
+            };
+            unsafe {
+                LocalFree(out_blob.pb_data as *mut c_void);
+            }
+            String::from_utf8(dec_bytes)
+                .map_err(|_| "Decrypted Spotify client secret is not valid UTF-8.".to_string())
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    mod platform {
+        // Non-Windows platforms: Android does not run the desktop Spotify importer.
+        pub fn protect(plaintext: &str) -> Result<String, String> {
+            Ok(plaintext.to_string())
+        }
+
+        pub fn unprotect(stored: &str) -> Result<String, String> {
+            Ok(stored.to_string())
+        }
+    }
+
+    pub fn protect(plaintext: &str) -> Result<String, String> {
+        platform::protect(plaintext)
+    }
+
+    pub fn unprotect(stored: &str) -> Result<String, String> {
+        platform::unprotect(stored)
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedAudioSettings {
@@ -1315,7 +1512,22 @@ impl Database {
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        Ok(row.unwrap_or_default())
+        let mut settings = row.unwrap_or_default();
+        let stored_secret = settings.spotify_client_secret.clone();
+        if !stored_secret.is_empty() {
+            let decrypted = secret_store::unprotect(&stored_secret)?;
+            #[cfg(target_os = "windows")]
+            if !secret_store::is_encrypted(&stored_secret) {
+                if let Ok(encrypted) = secret_store::protect(&decrypted) {
+                    let _ = conn.execute(
+                        "UPDATE importer_settings SET spotify_client_secret = ?1 WHERE id = 1",
+                        params![encrypted],
+                    );
+                }
+            }
+            settings.spotify_client_secret = decrypted;
+        }
+        Ok(settings)
     }
 
     pub fn save_importer_settings(
@@ -1332,11 +1544,21 @@ impl Database {
                 ));
             }
         };
+        let client_id = validate_spotify_credential("Spotify Client ID", &settings.spotify_client_id)?;
+        let client_secret =
+            validate_spotify_credential("Spotify Client Secret", &settings.spotify_client_secret)?;
+        if client_id.is_empty() != client_secret.is_empty() {
+            return Err(
+                "Provide both Spotify Client ID and Client Secret, or leave both blank."
+                    .to_string(),
+            );
+        }
+        let stored_secret = secret_store::protect(&client_secret)?;
         let normalized = ImporterSettings {
             download_root: settings.download_root.trim().to_string(),
             audio_format: normalized_format,
-            spotify_client_id: settings.spotify_client_id.trim().to_string(),
-            spotify_client_secret: settings.spotify_client_secret.trim().to_string(),
+            spotify_client_id: client_id,
+            spotify_client_secret: client_secret,
         };
         let now = unix_now_secs();
         let conn = self.conn.lock().unwrap();
@@ -1354,7 +1576,7 @@ impl Database {
                 normalized.download_root,
                 normalized.audio_format,
                 normalized.spotify_client_id,
-                normalized.spotify_client_secret,
+                stored_secret,
                 now
             ],
         )
@@ -1807,18 +2029,76 @@ mod tests {
         assert_eq!(defaults.audio_format, "mp3");
         assert!(defaults.download_root.is_empty());
 
+        let cid = "0123456789abcdef0123456789abcdef";
+        let sec = "fedcba9876543210fedcba9876543210";
         let saved = db
             .save_importer_settings(&ImporterSettings {
                 download_root: " C:/Music/Imports ".into(),
                 audio_format: "FLAC".into(),
-                spotify_client_id: " cid ".into(),
-                spotify_client_secret: " sec ".into(),
+                spotify_client_id: format!(" {cid} "),
+                spotify_client_secret: format!(" {sec} "),
             })
             .unwrap();
         assert_eq!(saved.download_root, "C:/Music/Imports");
         assert_eq!(saved.audio_format, "flac");
-        assert_eq!(saved.spotify_client_id, "cid");
-        assert_eq!(saved.spotify_client_secret, "sec");
+        assert_eq!(saved.spotify_client_id, cid);
+        assert_eq!(saved.spotify_client_secret, sec);
+
+        // On Windows, raw SQLite row must store DPAPI-encrypted secret, never plaintext.
+        #[cfg(target_os = "windows")]
+        {
+            let raw_secret: String = db
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT spotify_client_secret FROM importer_settings WHERE id = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(raw_secret.starts_with("dpapi:"));
+            assert!(!raw_secret.contains(sec));
+            assert_eq!(db.get_importer_settings().unwrap().spotify_client_secret, sec);
+
+            // Legacy plaintext row remains readable and gets re-encrypted in place.
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE importer_settings SET spotify_client_secret = ?1 WHERE id = 1",
+                    params![sec],
+                )
+                .unwrap();
+            assert_eq!(db.get_importer_settings().unwrap().spotify_client_secret, sec);
+            let migrated_secret: String = db
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT spotify_client_secret FROM importer_settings WHERE id = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(migrated_secret.starts_with("dpapi:"));
+        }
+
+        // Reject invalid / argument-injection / partial credentials.
+        assert!(db
+            .save_importer_settings(&ImporterSettings {
+                spotify_client_id: "--exec=evil000000".into(),
+                spotify_client_secret: sec.into(),
+                ..Default::default()
+            })
+            .is_err());
+        assert!(db
+            .save_importer_settings(&ImporterSettings {
+                spotify_client_id: cid.into(),
+                spotify_client_secret: String::new(),
+                ..Default::default()
+            })
+            .is_err());
 
         assert!(db
             .save_importer_settings(&ImporterSettings {

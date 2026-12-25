@@ -246,9 +246,17 @@ impl EqualizerDsp {
     }
 
     pub fn set_config(&mut self, mut config: EqConfig) {
-        config.preamp_db = config.preamp_db.clamp(-12.0, 12.0);
+        config.preamp_db = if config.preamp_db.is_finite() {
+            config.preamp_db.clamp(-12.0, 12.0)
+        } else {
+            0.0
+        };
         for g in &mut config.bands_db {
-            *g = g.clamp(-12.0, 12.0);
+            *g = if g.is_finite() {
+                g.clamp(-12.0, 12.0)
+            } else {
+                0.0
+            };
         }
         self.config = config;
         // Preserve filter delay lines across coefficient changes so live slider sweeps never click.
@@ -624,6 +632,43 @@ mod tests {
         assert!(
             (est_hz - 440.0).abs() < 35.0,
             "Pitch shifted unexpectedly! Expected ~440Hz, measured {est_hz:.1}Hz"
+        );
+    }
+
+    #[test]
+    fn nan_and_inf_eq_config_sanitized_to_zero_without_silencing() {
+        let sr = 48_000u32;
+        let mut eq = EqualizerDsp::new(sr, 2);
+        eq.set_config(EqConfig {
+            enabled: true,
+            preamp_db: f32::NAN,
+            bands_db: [
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NAN,
+                0.0,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NAN,
+                0.0,
+                f32::NAN,
+            ],
+        });
+
+        let mut stereo: Vec<f32> = (0..1024)
+            .flat_map(|i| {
+                let s = ((2.0 * PI * 440.0 * i as f64 / sr as f64).sin() * 0.4) as f32;
+                [s, s]
+            })
+            .collect();
+        let in_energy: f32 = stereo.iter().map(|s| s * s).sum();
+        eq.process_interleaved(&mut stereo);
+        assert!(stereo.iter().all(|s| s.is_finite()));
+        let out_energy: f32 = stereo.iter().map(|s| s * s).sum();
+        assert!(
+            (out_energy - in_energy).abs() < 0.05 * in_energy,
+            "Expected sanitized flat EQ passthrough, got out_energy={out_energy} vs in_energy={in_energy}"
         );
     }
 }

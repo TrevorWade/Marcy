@@ -65,14 +65,18 @@ class MarcyEqAudioProcessor : BaseAudioProcessor() {
     private var z1 = DoubleArray(0)
     private var z2 = DoubleArray(0)
 
+    private fun finiteCoerce(v: Float, min: Float, max: Float, fallback: Float = 0f): Float {
+        return if (v.isFinite()) v.coerceIn(min, max) else fallback
+    }
+
     fun updateConfig(enabled: Boolean, preampDb: Float, bandsDb: FloatArray) {
         val normalized = FloatArray(10) { idx ->
-            if (idx < bandsDb.size) bandsDb[idx].coerceIn(-12f, 12f) else 0f
+            if (idx < bandsDb.size) finiteCoerce(bandsDb[idx], -12f, 12f, 0f) else 0f
         }
         val ver = versionCounter.incrementAndGet()
         pendingConfig = EqConfigSnapshot(
             enabled = enabled,
-            preampDb = preampDb.coerceIn(-12f, 12f),
+            preampDb = finiteCoerce(preampDb, -12f, 12f, 0f),
             bandsDb = normalized,
             version = ver
         )

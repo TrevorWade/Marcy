@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+const MAX_LRC_TIMESTAMP_MS: u64 = 24 * 60 * 60 * 1_000;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LyricLine {
@@ -76,7 +78,8 @@ pub fn parse_lrc(raw: &str) -> ParsedLrc {
     let mut lines: Vec<LyricLine> = raw_lines
         .into_iter()
         .map(|(raw_ms, text)| {
-            let adjusted = (raw_ms as i64 - offset_ms).max(0) as u64;
+            let raw_i64 = i64::try_from(raw_ms).unwrap_or(i64::MAX);
+            let adjusted = raw_i64.saturating_sub(offset_ms).max(0) as u64;
             LyricLine {
                 time_ms: adjusted,
                 text,
@@ -96,12 +99,14 @@ pub fn parse_lrc(raw: &str) -> ParsedLrc {
 fn parse_timestamp_ms(tag: &str) -> Option<u64> {
     let trimmed = tag.trim();
     let parts: Vec<&str> = trimmed.split(':').collect();
-    match parts.len() {
+    let ms = match parts.len() {
         // [mm:ss], [mm:ss.xx], [mm:ss.xxx]
         2 => {
             let mins: u64 = parts[0].trim().parse().ok()?;
             let (secs, frac_ms) = parse_seconds_and_fraction(parts[1].trim())?;
-            Some(mins * 60_000 + secs * 1_000 + frac_ms)
+            mins.checked_mul(60_000)?
+                .checked_add(secs.checked_mul(1_000)?)?
+                .checked_add(frac_ms)?
         }
         // [hh:mm:ss.xx] or [mm:ss:xx]
         3 => {
@@ -109,14 +114,20 @@ fn parse_timestamp_ms(tag: &str) -> Option<u64> {
             let b: u64 = parts[1].trim().parse().ok()?;
             if parts[2].contains('.') {
                 let (secs, frac_ms) = parse_seconds_and_fraction(parts[2].trim())?;
-                Some(a * 3_600_000 + b * 60_000 + secs * 1_000 + frac_ms)
+                a.checked_mul(3_600_000)?
+                    .checked_add(b.checked_mul(60_000)?)?
+                    .checked_add(secs.checked_mul(1_000)?)?
+                    .checked_add(frac_ms)?
             } else {
                 let frac_ms = parse_fraction_digits(parts[2].trim())?;
-                Some(a * 60_000 + b * 1_000 + frac_ms)
+                a.checked_mul(60_000)?
+                    .checked_add(b.checked_mul(1_000)?)?
+                    .checked_add(frac_ms)?
             }
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    (ms <= MAX_LRC_TIMESTAMP_MS).then_some(ms)
 }
 
 fn parse_seconds_and_fraction(raw: &str) -> Option<(u64, u64)> {
@@ -197,5 +208,23 @@ mod tests {
     fn negative_offset_delays_timestamps() {
         let parsed = parse_lrc("[offset:-300]\n[00:01.00]Line 1");
         assert_eq!(parsed.lines[0].time_ms, 1_300);
+    }
+
+    #[test]
+    fn handles_extreme_timestamps_and_offsets_without_panicking() {
+        let sample = "\
+[99999999999999999:00.00]Overflow two-part
+[99999999999:99:99.999]Overflow three-part
+[offset:-9223372036854775808]
+[00:05.00]Valid with min offset";
+        let parsed_min = parse_lrc(sample);
+        assert_eq!(parsed_min.lines.len(), 1);
+        assert_eq!(parsed_min.lines[0].text, "Valid with min offset");
+        assert_eq!(parsed_min.lines[0].time_ms, i64::MAX as u64);
+
+        let parsed_max = parse_lrc("[offset:9223372036854775807]\n[00:05.00]Valid with max offset");
+        assert_eq!(parsed_max.lines.len(), 1);
+        assert_eq!(parsed_max.lines[0].text, "Valid with max offset");
+        assert_eq!(parsed_max.lines[0].time_ms, 0);
     }
 }

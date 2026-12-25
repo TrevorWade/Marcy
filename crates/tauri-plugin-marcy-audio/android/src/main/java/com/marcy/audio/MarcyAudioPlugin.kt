@@ -122,14 +122,14 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
     fun openBatteryOptimizationSettings(invoke: Invoke) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                val requestIntent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                    data = Uri.parse("package:${activity.packageName}")
-                }
+                val listIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
                 try {
-                    activity.startActivity(requestIntent)
-                } catch (_: Exception) {
-                    val listIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
                     activity.startActivity(listIntent)
+                } catch (_: Exception) {
+                    val detailsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                        data = Uri.parse("package:${activity.packageName}")
+                    }
+                    activity.startActivity(detailsIntent)
                 }
             }
             invoke.resolve(JSObject().apply { put("opened", true) })

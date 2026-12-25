@@ -477,7 +477,11 @@ impl<R: Runtime> PlayerController<R> {
     }
 
     pub fn set_volume(&self, gain: f32) -> Result<PlaybackSnapshot, String> {
-        let clamped = gain.clamp(0.0, 1.0);
+        let clamped = if gain.is_finite() {
+            gain.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         self.backend.set_volume(clamped)?;
         let snap = {
             let mut guard = self.state.lock().unwrap();
@@ -489,7 +493,11 @@ impl<R: Runtime> PlayerController<R> {
     }
 
     pub fn set_speed(&self, rate: f32) -> Result<PlaybackSnapshot, String> {
-        let clamped = rate.clamp(0.5, 3.0);
+        let clamped = if rate.is_finite() {
+            rate.clamp(0.5, 3.0)
+        } else {
+            1.0
+        };
         self.backend.set_speed(clamped)?;
         let (is_audiobook, snap) = {
             let mut guard = self.state.lock().unwrap();
@@ -542,9 +550,17 @@ impl<R: Runtime> PlayerController<R> {
         mut config: EqConfig,
         preset_name: Option<String>,
     ) -> Result<PlaybackSnapshot, String> {
-        config.preamp_db = config.preamp_db.clamp(-12.0, 12.0);
+        config.preamp_db = if config.preamp_db.is_finite() {
+            config.preamp_db.clamp(-12.0, 12.0)
+        } else {
+            0.0
+        };
         for g in &mut config.bands_db {
-            *g = g.clamp(-12.0, 12.0);
+            *g = if g.is_finite() {
+                g.clamp(-12.0, 12.0)
+            } else {
+                0.0
+            };
         }
         self.backend.set_eq(config.clone())?;
         let snap = {

@@ -483,25 +483,38 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
       let cancelled = false;
       const unlisteners: UnlistenFn[] = [];
 
+      const attach = async (promise: Promise<UnlistenFn>) => {
+        const unlisten = await promise;
+        if (cancelled) {
+          try {
+            unlisten();
+          } catch {
+            // ignore cleanup errors
+          }
+        } else {
+          unlisteners.push(unlisten);
+        }
+      };
+
       const bindAll = async () => {
         try {
-          unlisteners.push(
-            await onPlaybackState((snap) => {
+          await attach(
+            onPlaybackState((snap) => {
               if (!cancelled) applyPlaybackSnapshot(snap);
             })
           );
-          unlisteners.push(
-            await onQueueUpdated((q) => {
+          await attach(
+            onQueueUpdated((q) => {
               if (!cancelled) set({ queue: q });
             })
           );
-          unlisteners.push(
-            await onAudioEvent((evt) => {
+          await attach(
+            onAudioEvent((evt) => {
               if (!cancelled) handleAudioEvent(evt);
             })
           );
-          unlisteners.push(
-            await onScanProgress((evt) => {
+          await attach(
+            onScanProgress((evt) => {
               if (cancelled) return;
               if (evt.phase === "done") {
                 set({ scanProgress: null, scanning: false });
@@ -510,22 +523,22 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
               }
             })
           );
-          unlisteners.push(
-            await onLibraryUpdated(() => {
+          await attach(
+            onLibraryUpdated(() => {
               if (!cancelled) {
                 void get().refreshLibrary();
               }
             })
           );
-          unlisteners.push(
-            await onSpotifySetupProgress((evt) => {
+          await attach(
+            onSpotifySetupProgress((evt) => {
               if (!cancelled) {
                 set({ spotifySetupProgress: evt });
               }
             })
           );
-          unlisteners.push(
-            await onSpotifyImportProgress((evt) => {
+          await attach(
+            onSpotifyImportProgress((evt) => {
               if (cancelled) return;
               const prevJobId = get().spotifyImportProgress?.jobId ?? null;
               const isNewJob = prevJobId !== evt.jobId;
@@ -616,9 +629,9 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
         cancelled = true;
         window.removeEventListener("focus", onWindowFocus);
         window.clearInterval(timer);
-        for (const unlisten of unlisteners) {
+        while (unlisteners.length > 0) {
           try {
-            unlisten();
+            unlisteners.pop()?.();
           } catch {
             // ignore cleanup errors
           }

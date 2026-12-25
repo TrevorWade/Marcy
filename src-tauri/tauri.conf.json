@@ -25,7 +25,7 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost https://asset.localhost marcy-art: http://marcy-art.localhost https://marcy-art.localhost https://*.scdn.co https://*.spotifycdn.com data: blob:; font-src 'self' data:; media-src 'self' blob: data:; connect-src ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'; base-uri 'self'"
     }
   },
   "bundle": {

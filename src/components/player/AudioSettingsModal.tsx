@@ -641,7 +641,7 @@ export function AudioSettingsModal() {
                     <p className="mt-0.5 text-[11px] leading-relaxed text-[#A1A1AA]">
                       {batteryOptimizationIgnored
                         ? "Unrestricted battery access active. Playback stays alive with screen off and Bluetooth car controls."
-                        : "Battery optimization may pause playback when your screen turns off. Allow Unrestricted battery usage for uninterrupted driving."}
+                        : "Marcy uses Android's foreground media service for screen-off and car playback. If your device's battery saver still interrupts audio, open Battery Optimization Settings to set Marcy to Unrestricted."}
                     </p>
                   </div>
                 </div>
@@ -663,7 +663,7 @@ export function AudioSettingsModal() {
                   className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[#B91C1C] px-4 text-xs font-bold text-white transition hover:bg-[#991B1B]"
                 >
                   <BatteryCharging size={15} />
-                  <span>Allow Unrestricted Battery</span>
+                  <span>Open Battery Optimization Settings</span>
                 </button>
               )}
             </section>

@@ -67,15 +67,18 @@ class MarcyMediaSessionService : MediaSessionService() {
     private var currentIsAudiobook: Boolean = false
     private var stagedTrack: MarcyAudioBridge.StagedTrackInfo? = null
     private var standbyPreparedUri: String? = null
+    private var standbyFailedUri: String? = null
 
     private var fadeStartMs: Long = 0L
     private var fadeTriggerMs: Long = 0L
     private var fadeDurationMs: Long = 0L
     private var fadeStartedAudio: Boolean = false
     private var lastPositionEmitMs: Long = 0L
+    private var isDestroyed: Boolean = false
 
     private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         mainHandler.post {
+            if (isDestroyed) return@post
             when (focusChange) {
                 AudioManager.AUDIOFOCUS_LOSS -> {
                     hasAudioFocus = false
@@ -84,9 +87,10 @@ class MarcyMediaSessionService : MediaSessionService() {
                 }
 
                 AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                    val shouldResume = resumeOnFocusGain || activePlayer.playWhenReady
                     hasAudioFocus = false
-                    resumeOnFocusGain = activePlayer.playWhenReady
-                    pauseAll()
+                    pauseAllInternal(clearResume = false)
+                    resumeOnFocusGain = shouldResume
                 }
 
                 AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
@@ -250,15 +254,20 @@ class MarcyMediaSessionService : MediaSessionService() {
             }
     }
 
-    private fun requestAudioFocusIfNeeded(): Boolean {
-        if (hasAudioFocus) return true
+    private fun requestAudioFocusIfNeeded(): Int {
+        if (hasAudioFocus) return AudioManager.AUDIOFOCUS_REQUEST_GRANTED
         val result = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            focusRequest?.let {
+                audioManager.abandonAudioFocusRequest(it)
+                focusRequest = null
+            }
             val attrs = PlatformAudioAttributes.Builder()
                 .setUsage(PlatformAudioAttributes.USAGE_MEDIA)
                 .setContentType(PlatformAudioAttributes.CONTENT_TYPE_MUSIC)
                 .build()
             val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(attrs)
+                .setAcceptsDelayedFocusGain(true)
                 .setOnAudioFocusChangeListener(focusChangeListener)
                 .build()
             focusRequest = req
@@ -271,18 +280,32 @@ class MarcyMediaSessionService : MediaSessionService() {
                 AudioManager.AUDIOFOCUS_GAIN
             )
         }
-        hasAudioFocus = (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
-        if (hasAudioFocus) {
-            duckMultiplier = 1.0f
+        when (result) {
+            AudioManager.AUDIOFOCUS_REQUEST_GRANTED -> {
+                hasAudioFocus = true
+                duckMultiplier = 1.0f
+                resumeOnFocusGain = false
+            }
+
+            AudioManager.AUDIOFOCUS_REQUEST_DELAYED -> {
+                hasAudioFocus = false
+                resumeOnFocusGain = true
+            }
+
+            else -> {
+                hasAudioFocus = false
+                resumeOnFocusGain = false
+            }
         }
-        return hasAudioFocus
+        return result
     }
 
     private fun abandonAudioFocusIfHeld() {
-        if (!hasAudioFocus) return
+        if (!hasAudioFocus && focusRequest == null) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
-        } else {
+            focusRequest = null
+        } else if (hasAudioFocus) {
             @Suppress("DEPRECATION")
             audioManager.abandonAudioFocus(focusChangeListener)
         }
@@ -317,6 +340,17 @@ class MarcyMediaSessionService : MediaSessionService() {
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                if (exo === standbyPlayer && exo !== fadingPlayer) {
+                    val failedUri = standbyPreparedUri
+                    if (failedUri != null) {
+                        standbyFailedUri = failedUri
+                    }
+                    resetStandby()
+                    MarcyAudioBridge.emitError(
+                        "Pre-load failed for next track: ${error.message ?: error.errorCodeName}"
+                    )
+                    return
+                }
                 if (exo !== activePlayer) return
                 cancelCrossfade()
                 MarcyAudioBridge.emitError(error.message ?: "ExoPlayer error (${error.errorCodeName})")
@@ -327,18 +361,24 @@ class MarcyMediaSessionService : MediaSessionService() {
     fun loadTrackAndPlay(item: MediaItem, isAudiobook: Boolean, startPosMs: Long) {
         cancelCrossfade()
         resetStandby()
+        standbyFailedUri = null
         currentIsAudiobook = isAudiobook
-        requestAudioFocusIfNeeded()
 
         activePlayer.setPlaybackParameters(PlaybackParameters(currentSpeed, 1.0f))
         activePlayer.volume = (masterVolume * duckMultiplier).coerceIn(0f, 1f)
         activePlayer.setMediaItem(item, startPosMs.coerceAtLeast(0L))
         activePlayer.prepare()
-        activePlayer.play()
+        if (requestAudioFocusIfNeeded() == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            activePlayer.play()
+        } else {
+            activePlayer.pause()
+            emitCurrentState(activePlayer)
+        }
     }
 
     fun setStagedNext(staged: MarcyAudioBridge.StagedTrackInfo?) {
         stagedTrack = staged
+        standbyFailedUri = null
         if (staged == null || (standbyPreparedUri != null && standbyPreparedUri != staged.uri)) {
             if (fadingPlayer == null) {
                 resetStandby()
@@ -347,11 +387,21 @@ class MarcyMediaSessionService : MediaSessionService() {
     }
 
     fun playActive() {
-        requestAudioFocusIfNeeded()
-        activePlayer.play()
+        if (requestAudioFocusIfNeeded() == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            activePlayer.play()
+        } else {
+            emitCurrentState(activePlayer)
+        }
     }
 
     fun pauseAll() {
+        pauseAllInternal(clearResume = true)
+    }
+
+    private fun pauseAllInternal(clearResume: Boolean) {
+        if (clearResume) {
+            resumeOnFocusGain = false
+        }
         cancelCrossfade()
         activePlayer.pause()
     }
@@ -362,12 +412,12 @@ class MarcyMediaSessionService : MediaSessionService() {
     }
 
     fun setMasterVolume(volume: Float) {
-        masterVolume = volume.coerceIn(0f, 1f)
+        masterVolume = if (volume.isFinite()) volume.coerceIn(0f, 1f) else 1f
         applyActiveVolumeIfNotFading()
     }
 
     fun setPlaybackSpeed(speed: Float) {
-        currentSpeed = speed.coerceIn(0.5f, 3.0f)
+        currentSpeed = if (speed.isFinite()) speed.coerceIn(0.5f, 3.0f) else 1.0f
         activePlayer.setPlaybackParameters(PlaybackParameters(currentSpeed, 1.0f))
         if (fadingPlayer == null) {
             standbyPlayer.setPlaybackParameters(PlaybackParameters(currentSpeed, 1.0f))
@@ -396,6 +446,7 @@ class MarcyMediaSessionService : MediaSessionService() {
     private fun maybePreprepareOrCrossfade(cur: ExoPlayer, posMs: Long, durMs: Long) {
         if (fadingPlayer != null) return
         val next = stagedTrack ?: return
+        if (standbyFailedUri != null && standbyFailedUri == next.uri) return
         val effCfMs = computeEffectiveCrossfadeMs(durMs, next)
         if (effCfMs < 200) return
 
@@ -437,6 +488,7 @@ class MarcyMediaSessionService : MediaSessionService() {
         currentIsAudiobook = next.isAudiobook
         stagedTrack = null
         standbyPreparedUri = null
+        standbyFailedUri = null
 
         mediaSession?.setPlayer(MarcyForwardingPlayer(incoming))
         incoming.play()
@@ -504,11 +556,12 @@ class MarcyMediaSessionService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        isDestroyed = true
+        resumeOnFocusGain = false
         if (activeService === this) {
             activeService = null
         }
-        mainHandler.removeCallbacks(positionTicker)
-        mainHandler.removeCallbacks(fadeTicker)
+        mainHandler.removeCallbacksAndMessages(null)
         abandonAudioFocusIfHeld()
         mediaSession?.run {
             release()
@@ -540,11 +593,15 @@ class MarcyMediaSessionService : MediaSessionService() {
         }
 
         override fun play() {
-            requestAudioFocusIfNeeded()
-            super.play()
+            if (requestAudioFocusIfNeeded() == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                super.play()
+            } else {
+                emitCurrentState(activePlayer)
+            }
         }
 
         override fun pause() {
+            resumeOnFocusGain = false
             cancelCrossfade()
             super.pause()
         }

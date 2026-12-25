@@ -8,9 +8,7 @@ pub mod scanner;
 use std::sync::Arc;
 
 use serde::Serialize;
-#[cfg(target_os = "android")]
-use tauri::RunEvent;
-use tauri::{AppHandle, Emitter, Manager, State, Wry};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, Wry};
 
 use audio::{
     AudioTrackItem, EqConfig, EqPreset, MediaType, PermissionStatus, PersistedFolder,
@@ -887,6 +885,11 @@ pub fn run() {
         .expect("error while building tauri application");
 
     app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            if let Some(imp) = app_handle.try_state::<Arc<importer::SpotifyImporter>>() {
+                let _ = importer::cancel_spotify_import(&imp);
+            }
+        }
         #[cfg(target_os = "android")]
         if let RunEvent::ActivityRequested { activity_id, .. } = event {
             let _ = tauri::WebviewWindowBuilder::new(
@@ -897,7 +900,5 @@ pub fn run() {
             .activity_id(activity_id)
             .build();
         }
-        #[cfg(not(target_os = "android"))]
-        let _ = (app_handle, event);
     });
 }

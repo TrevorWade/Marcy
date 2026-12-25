@@ -74,36 +74,80 @@ object MarcyAudioBridge {
         eventSink = sink
     }
 
+    private const val MAX_ARTWORK_RAW_BYTES = 20 * 1024 * 1024
+
+    private fun finiteCoerce(v: Float, min: Float, max: Float, fallback: Float): Float {
+        return if (v.isFinite()) v.coerceIn(min, max) else fallback
+    }
+
+    private fun resetController() {
+        val fut = controllerFuture
+        controller = null
+        controllerFuture = null
+        if (fut != null) {
+            MediaController.releaseFuture(fut)
+        }
+    }
+
     private fun withController(context: Context, action: (MediaController) -> Unit) {
         val appContext = context.applicationContext
         mainHandler.post {
             val current = controller
-            if (current != null && current.isConnected) {
-                action(current)
-                return@post
+            if (current != null) {
+                if (current.isConnected) {
+                    action(current)
+                    return@post
+                }
+                resetController()
             }
 
             pendingActions.add(action)
             if (controllerFuture == null) {
-                val token = SessionToken(
-                    appContext,
-                    ComponentName(appContext, MarcyMediaSessionService::class.java)
-                )
-                val future = MediaController.Builder(appContext, token).buildAsync()
-                controllerFuture = future
-                future.addListener({
-                    try {
-                        val mc = future.get()
-                        controller = mc
-                        val queued = pendingActions.toList()
-                        pendingActions.clear()
-                        queued.forEach { it(mc) }
-                    } catch (e: Exception) {
-                        controllerFuture = null
-                        pendingActions.clear()
-                        emitError("Failed to connect MediaController: ${e.message}")
-                    }
-                }, ContextCompat.getMainExecutor(appContext))
+                try {
+                    val token = SessionToken(
+                        appContext,
+                        ComponentName(appContext, MarcyMediaSessionService::class.java)
+                    )
+                    val future = MediaController.Builder(appContext, token)
+                        .setListener(object : MediaController.Listener {
+                            override fun onDisconnected(mc: MediaController) {
+                                mainHandler.post {
+                                    if (controller === mc) {
+                                        resetController()
+                                    }
+                                }
+                            }
+                        })
+                        .buildAsync()
+                    controllerFuture = future
+                    future.addListener({
+                        if (controllerFuture !== future) {
+                            MediaController.releaseFuture(future)
+                            return@addListener
+                        }
+                        try {
+                            val mc = future.get()
+                            if (!mc.isConnected) {
+                                resetController()
+                                pendingActions.clear()
+                                emitError("MediaController disconnected during startup")
+                                return@addListener
+                            }
+                            controller = mc
+                            val queued = pendingActions.toList()
+                            pendingActions.clear()
+                            queued.forEach { it(mc) }
+                        } catch (e: Exception) {
+                            resetController()
+                            pendingActions.clear()
+                            emitError("Failed to connect MediaController: ${e.message}")
+                        }
+                    }, ContextCompat.getMainExecutor(appContext))
+                } catch (e: Exception) {
+                    resetController()
+                    pendingActions.clear()
+                    emitError("Failed to start MediaController: ${e.message}")
+                }
             }
         }
     }
@@ -242,7 +286,7 @@ object MarcyAudioBridge {
     }
 
     fun setVolume(volume: Float) {
-        val clamped = volume.coerceIn(0f, 1f)
+        val clamped = finiteCoerce(volume, 0f, 1f, 1f)
         currentMasterVolume = clamped
         mainHandler.post {
             MarcyMediaSessionService.activeService?.setMasterVolume(clamped)
@@ -251,7 +295,7 @@ object MarcyAudioBridge {
     }
 
     fun setSpeed(speed: Float) {
-        val clamped = speed.coerceIn(0.5f, 3.0f)
+        val clamped = finiteCoerce(speed, 0.5f, 3.0f, 1.0f)
         currentSpeed = clamped
         mainHandler.post {
             MarcyMediaSessionService.activeService?.setPlaybackSpeed(clamped)
@@ -269,9 +313,9 @@ object MarcyAudioBridge {
 
     fun setEq(enabled: Boolean, preampDb: Float, bandsDb: FloatArray) {
         val normalized = FloatArray(10) { i ->
-            if (i < bandsDb.size) bandsDb[i].coerceIn(-12f, 12f) else 0f
+            if (i < bandsDb.size) finiteCoerce(bandsDb[i], -12f, 12f, 0f) else 0f
         }
-        val clampedPreamp = preampDb.coerceIn(-12f, 12f)
+        val clampedPreamp = finiteCoerce(preampDb, -12f, 12f, 0f)
         eqEnabled = enabled
         eqPreampDb = clampedPreamp
         eqBandsDb = normalized
@@ -287,8 +331,22 @@ object MarcyAudioBridge {
                 retriever.setDataSource(uriString)
             }
             val raw = retriever.embeddedPicture ?: return null
-            val decoded = BitmapFactory.decodeByteArray(raw, 0, raw.size) ?: return null
+            if (raw.isEmpty() || raw.size > MAX_ARTWORK_RAW_BYTES) return null
+
             val maxDim = 512
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+            var sampleSize = 1
+            while ((bounds.outWidth / sampleSize) > maxDim * 2 || (bounds.outHeight / sampleSize) > maxDim * 2) {
+                sampleSize *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            val decoded = BitmapFactory.decodeByteArray(raw, 0, raw.size, decodeOpts) ?: return null
             val w = decoded.width
             val h = decoded.height
             val scaled = if (w > maxDim || h > maxDim) {
@@ -306,6 +364,8 @@ object MarcyAudioBridge {
             scaled.recycle()
             out.toByteArray()
         } catch (_: Exception) {
+            null
+        } catch (_: OutOfMemoryError) {
             null
         } finally {
             try {

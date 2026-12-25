@@ -139,6 +139,76 @@ impl SpotifyImporter {
     }
 }
 
+const MAX_SPOTDL_DOWNLOAD_BYTES: u64 = 150 * 1024 * 1024;
+const MAX_SPOTDL_CHECKSUM_BYTES: usize = 64 * 1024;
+const MAX_THUMBNAIL_DOWNLOAD_BYTES: usize = 10 * 1024 * 1024;
+const SPOTDL_RELEASE_DOWNLOAD_PATH_PREFIX: &str =
+    "/spotDL/spotify-downloader/releases/download/";
+
+fn is_allowed_spotify_redirect_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    matches!(
+        h.as_str(),
+        "open.spotify.com" | "play.spotify.com" | "spotify.link" | "spoti.fi" | "spotify.app.link"
+    )
+}
+
+fn is_allowed_spotify_cdn_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    if h.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    h == "scdn.co"
+        || h.ends_with(".scdn.co")
+        || h == "spotifycdn.com"
+        || h.ends_with(".spotifycdn.com")
+}
+
+fn is_allowed_github_download_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    matches!(
+        h.as_str(),
+        "github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com"
+    )
+}
+
+fn validate_spotdl_download_url(url: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|_| "Invalid spotDL download URL.".to_string())?;
+    if parsed.scheme() != "https"
+        || parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || !parsed
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
+        || !parsed.path().starts_with(SPOTDL_RELEASE_DOWNLOAD_PATH_PREFIX)
+    {
+        return Err("Refusing to download spotDL from an untrusted URL.".to_string());
+    }
+    Ok(())
+}
+
+fn validate_spotify_thumbnail_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https"
+        || parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if !is_allowed_spotify_cdn_host(host) {
+        return None;
+    }
+    Some(parsed.to_string())
+}
+
 fn http_client() -> &'static Client {
     static CLIENT: OnceLock<Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
@@ -148,10 +218,106 @@ fn http_client() -> &'static Client {
         );
         Client::builder()
             .user_agent(ua)
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .build()
-            .unwrap_or_else(|_| Client::new())
+            .expect("failed to build HTTP client")
     })
+}
+
+fn spotify_redirect_client() -> &'static Client {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        let ua = format!(
+            "Marcy/{} (https://github.com/TrevorWade/Marcy)",
+            env!("CARGO_PKG_VERSION")
+        );
+        let policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("Too many redirects while resolving Spotify link.");
+            }
+            let url = attempt.url();
+            if url.scheme() == "https"
+                && url.port().is_none()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.host_str().is_some_and(is_allowed_spotify_redirect_host)
+            {
+                attempt.follow()
+            } else {
+                attempt.error("Blocked redirect outside allowed Spotify domains.")
+            }
+        });
+        Client::builder()
+            .user_agent(ua)
+            .redirect(policy)
+            .timeout(Duration::from_secs(15))
+            .build()
+            .expect("failed to build Spotify redirect HTTP client")
+    })
+}
+
+fn build_spotdl_download_client(timeout_secs: u64) -> Result<Client, String> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many redirects while downloading spotDL.");
+        }
+        let url = attempt.url();
+        if url.scheme() == "https"
+            && url.port().is_none()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.host_str().is_some_and(is_allowed_github_download_host)
+        {
+            attempt.follow()
+        } else {
+            attempt.error("Blocked redirect outside allowed GitHub release hosts.")
+        }
+    });
+    Client::builder()
+        .user_agent(format!(
+            "Marcy/{} (https://github.com/TrevorWade/Marcy)",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .redirect(policy)
+        .timeout(Duration::from_secs(timeout_secs))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+fn build_thumbnail_client() -> Result<Client, String> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 3 {
+            return attempt.error("Too many redirects while fetching thumbnail.");
+        }
+        let url = attempt.url();
+        if url.scheme() == "https"
+            && url.port().is_none()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.host_str().is_some_and(is_allowed_spotify_cdn_host)
+        {
+            attempt.follow()
+        } else {
+            attempt.error("Blocked thumbnail redirect outside Spotify CDN.")
+        }
+    });
+    Client::builder()
+        .user_agent(format!(
+            "Marcy/{} (https://github.com/TrevorWade/Marcy)",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .redirect(policy)
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_os = "android"))]
+impl Drop for SpotifyImporter {
+    fn drop(&mut self) {
+        let _ = platform::cancel_import(self);
+    }
 }
 
 pub fn parse_spotify_url(raw: &str) -> Result<ParsedSpotifyTarget, String> {
@@ -439,7 +605,7 @@ async fn resolve_spotify_target(raw_url: &str) -> Result<ParsedSpotifyUrl, Strin
     match parse_spotify_url(raw_url)? {
         ParsedSpotifyTarget::Direct(parsed) => Ok(parsed),
         ParsedSpotifyTarget::ShortLink(short_url) => {
-            let resp = http_client()
+            let resp = spotify_redirect_client()
                 .get(&short_url)
                 .send()
                 .await
@@ -493,7 +659,9 @@ pub async fn preview_spotify_url(
         .map(|o| o.title.trim().to_string())
         .filter(|t| !t.is_empty())
         .unwrap_or(default_title);
-    let thumbnail_url = oembed.and_then(|o| o.thumbnail_url.filter(|s| !s.trim().is_empty()));
+    let thumbnail_url = oembed
+        .and_then(|o| o.thumbnail_url)
+        .and_then(|s| validate_spotify_thumbnail_url(&s));
 
     let existing = db.find_spotify_import_by_key(&parsed.canonical_key)?;
     let (existing_folder_id, existing_folder_name, last_synced_at) = match existing {
@@ -822,28 +990,183 @@ mod platform {
     }
 
     #[derive(Deserialize)]
-    struct GitHubAsset {
-        name: String,
-        browser_download_url: String,
+    pub(super) struct GitHubAsset {
+        pub(super) name: String,
+        pub(super) browser_download_url: String,
+        #[serde(default)]
+        pub(super) digest: Option<String>,
     }
 
-    fn select_windows_asset(assets: &[GitHubAsset]) -> Option<&GitHubAsset> {
+    fn is_valid_sha256_hex(s: &str) -> bool {
+        s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
+    }
+
+    pub(super) fn parse_asset_sha256_digest(asset: &GitHubAsset) -> Option<String> {
+        let raw = asset.digest.as_deref()?.trim();
+        let hex = raw
+            .strip_prefix("sha256:")
+            .or_else(|| raw.strip_prefix("SHA256:"))?;
+        is_valid_sha256_hex(hex).then(|| hex.to_ascii_lowercase())
+    }
+
+    pub(super) fn find_checksum_in_text(
+        text: &str,
+        asset_name: &str,
+        allow_bare_hash: bool,
+    ) -> Option<String> {
+        let target_lower = asset_name.trim().to_ascii_lowercase();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let mut parts = trimmed.split_whitespace();
+            let first = parts.next()?;
+            let second = parts.next();
+            if let Some(name) = second {
+                let normalized_name = name
+                    .trim_start_matches('*')
+                    .trim_start_matches("./")
+                    .to_ascii_lowercase();
+                if normalized_name == target_lower && is_valid_sha256_hex(first) {
+                    return Some(first.to_ascii_lowercase());
+                }
+            } else if allow_bare_hash && is_valid_sha256_hex(first) {
+                return Some(first.to_ascii_lowercase());
+            }
+        }
+        None
+    }
+
+    async fn read_body_capped(mut resp: reqwest::Response, max_bytes: usize) -> Option<Vec<u8>> {
+        if resp.content_length().unwrap_or(0) > max_bytes as u64 {
+            return None;
+        }
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp.chunk().await.ok()? {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                return None;
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Some(buf)
+    }
+
+    fn hex_lower(bytes: &[u8]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
+
+    async fn resolve_expected_sha256(
+        asset: &GitHubAsset,
+        all_assets: &[GitHubAsset],
+    ) -> Result<String, String> {
+        if let Some(d) = parse_asset_sha256_digest(asset) {
+            return Ok(d);
+        }
+
+        let cs_client = build_spotdl_download_client(30)?;
+        let asset_lower = asset.name.to_ascii_lowercase();
+        let exact_names = [
+            format!("{asset_lower}.sha256"),
+            format!("{asset_lower}.sha256sum"),
+        ];
+        let mut candidates: Vec<(&GitHubAsset, bool)> = Vec::new();
+        for a in all_assets {
+            let n = a.name.to_ascii_lowercase();
+            if exact_names.iter().any(|e| e == &n) {
+                candidates.push((a, true));
+            }
+        }
+        for a in all_assets {
+            let n = a.name.to_ascii_lowercase();
+            if matches!(
+                n.as_str(),
+                "sha256sums" | "sha256sums.txt" | "checksums.txt" | "sha256sum.txt"
+            ) {
+                candidates.push((a, false));
+            }
+        }
+
+        for (cs, allow_bare) in candidates {
+            if validate_spotdl_download_url(&cs.browser_download_url).is_ok() {
+                if let Ok(resp) = cs_client.get(&cs.browser_download_url).send().await {
+                    if resp.status().is_success() {
+                        if let Some(bytes) = read_body_capped(resp, MAX_SPOTDL_CHECKSUM_BYTES).await
+                        {
+                            let text = String::from_utf8_lossy(&bytes);
+                            if let Some(d) =
+                                find_checksum_in_text(&text, &asset.name, allow_bare)
+                            {
+                                return Ok(d);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Err(
+            "GitHub release did not publish a SHA-256 digest for spotDL; refusing to run an unverified binary. Install spotDL manually with `pip install spotdl` or `uv tool install spotdl`."
+                .to_string(),
+        )
+    }
+
+    fn cleanup_stale_cred_dirs(tools_root: &Path) {
+        if let Ok(entries) = std::fs::read_dir(tools_root) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with("job-cred-") {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+    }
+
+    struct PartFileGuard {
+        path: PathBuf,
+        armed: bool,
+    }
+
+    impl Drop for PartFileGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    struct TempDirCleanup(PathBuf);
+
+    impl Drop for TempDirCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub(super) fn select_windows_asset(assets: &[GitHubAsset]) -> Option<&GitHubAsset> {
         assets
             .iter()
             .find(|a| {
                 let n = a.name.to_ascii_lowercase();
-                n.ends_with(".exe") && n.contains("win32")
+                n.starts_with("spotdl") && n.ends_with(".exe") && n.contains("win32")
             })
             .or_else(|| {
                 assets.iter().find(|a| {
                     let n = a.name.to_ascii_lowercase();
-                    n.ends_with(".exe") && n.contains("win")
+                    n.starts_with("spotdl") && n.ends_with(".exe") && n.contains("win64")
                 })
             })
             .or_else(|| {
-                assets
-                    .iter()
-                    .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
+                assets.iter().find(|a| {
+                    let n = a.name.to_ascii_lowercase();
+                    n.starts_with("spotdl") && n.ends_with(".exe") && n.contains("win")
+                })
             })
     }
 
@@ -919,8 +1242,19 @@ mod platform {
                 .map_err(|e| format!("Failed to parse GitHub release metadata: {e}"))?;
 
             let asset = select_windows_asset(&release.assets).ok_or_else(|| {
-                "No Windows .exe asset found in the latest spotDL release.".to_string()
+                "No Windows spotDL .exe asset found in the latest release.".to_string()
             })?;
+
+            validate_spotdl_download_url(&asset.browser_download_url).inspect_err(|msg| {
+                emit_setup(&app, "error", msg, None);
+            })?;
+
+            let dl_client = build_spotdl_download_client(300)?;
+            let expected_sha256 = resolve_expected_sha256(asset, &release.assets)
+                .await
+                .inspect_err(|msg| {
+                    emit_setup(&app, "error", msg, None);
+                })?;
 
             emit_setup(
                 &app,
@@ -928,15 +1262,6 @@ mod platform {
                 format!("Downloading {} ({})...", asset.name, release.tag_name),
                 Some(15),
             );
-
-            let dl_client = Client::builder()
-                .user_agent(format!(
-                    "Marcy/{} (https://github.com/TrevorWade/Marcy)",
-                    env!("CARGO_PKG_VERSION")
-                ))
-                .timeout(Duration::from_secs(300))
-                .build()
-                .map_err(|e| e.to_string())?;
 
             let mut resp = dl_client
                 .get(&asset.browser_download_url)
@@ -951,21 +1276,39 @@ mod platform {
             }
 
             let total_bytes = resp.content_length().unwrap_or(0);
+            if total_bytes > MAX_SPOTDL_DOWNLOAD_BYTES {
+                let msg = "spotDL download exceeds the 150 MB safety limit.".to_string();
+                emit_setup(&app, "error", &msg, None);
+                return Err(msg);
+            }
+
             let final_path = tools_root.join("spotdl.exe");
             let part_path = tools_root.join("spotdl.exe.part");
+            let mut part_guard = PartFileGuard {
+                path: part_path.clone(),
+                armed: true,
+            };
             let mut file = tokio_or_std_write_file(&part_path)?;
             let mut downloaded: u64 = 0;
             let mut last_pct: u8 = 15;
+            let mut hasher = sha2::Sha256::new();
 
             while let Some(chunk) = resp
                 .chunk()
                 .await
                 .map_err(|e| format!("Download interrupted: {e}"))?
             {
+                use sha2::Digest;
                 use std::io::Write;
+                downloaded = downloaded.saturating_add(chunk.len() as u64);
+                if downloaded > MAX_SPOTDL_DOWNLOAD_BYTES {
+                    let msg = "spotDL download exceeded the 150 MB safety limit.".to_string();
+                    emit_setup(&app, "error", &msg, None);
+                    return Err(msg);
+                }
+                hasher.update(&chunk);
                 file.write_all(&chunk)
                     .map_err(|e| format!("Failed writing spotdl.exe: {e}"))?;
-                downloaded += chunk.len() as u64;
                 if total_bytes > 0 {
                     let pct = (15 + ((downloaded * 55) / total_bytes)).min(70) as u8;
                     if pct >= last_pct + 4 || pct == 70 {
@@ -985,11 +1328,22 @@ mod platform {
             }
             drop(file);
 
+            use sha2::Digest;
+            let actual_sha256 = hex_lower(&hasher.finalize());
+            if actual_sha256 != expected_sha256 {
+                let msg = format!(
+                    "spotDL SHA-256 integrity check failed (expected {expected_sha256}, got {actual_sha256})."
+                );
+                emit_setup(&app, "error", &msg, None);
+                return Err(msg);
+            }
+
             if final_path.exists() {
                 let _ = std::fs::remove_file(&final_path);
             }
             std::fs::rename(&part_path, &final_path)
                 .map_err(|e| format!("Failed to finalize spotdl.exe: {e}"))?;
+            part_guard.armed = false;
         }
 
         // Check FFmpeg next
@@ -1226,20 +1580,37 @@ mod platform {
         }
         #[cfg(not(target_os = "windows"))]
         {
+            let pgid = format!("-{pid}");
             let mut cmd = Command::new("kill");
-            cmd.args(["-TERM", &pid.to_string()])
+            cmd.args(["-TERM", "--", &pgid])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            let _ = cmd.status();
+            let ok = cmd.status().is_ok_and(|s| s.success());
+            if !ok {
+                let mut fallback = Command::new("kill");
+                fallback
+                    .args(["-TERM", "--", &pid.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                let _ = fallback.status();
+            }
         }
     }
 
     pub fn cancel_import(importer: &SpotifyImporter) -> Result<bool, String> {
-        let job_opt = importer.active_job.lock().unwrap().clone();
+        let job_opt = importer
+            .active_job
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if let Some(job) = job_opt {
-            job.cancel_flag.store(true, Ordering::SeqCst);
-            if let Some(pid) = *job.child_pid.lock().unwrap() {
+            let pid_opt = {
+                job.cancel_flag.store(true, Ordering::SeqCst);
+                *job.child_pid.lock().unwrap_or_else(|e| e.into_inner())
+            };
+            if let Some(pid) = pid_opt {
                 terminate_process_tree(pid);
             }
             return Ok(true);
@@ -1305,7 +1676,11 @@ mod platform {
         impl Drop for JobGuard {
             fn drop(&mut self) {
                 if self.armed {
-                    let mut guard = self.importer.active_job.lock().unwrap();
+                    let mut guard = self
+                        .importer
+                        .active_job
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     if guard.as_ref().is_some_and(|j| j.job_id == self.job_id) {
                         *guard = None;
                     }
@@ -1418,11 +1793,21 @@ mod platform {
             preview.title.clone()
         };
 
-        // Pre-fetch thumbnail bytes asynchronously before handing off to blocking worker
-        let thumbnail_bytes = if let Some(ref thumb_url) = preview.thumbnail_url {
-            match http_client().get(thumb_url).send().await {
-                Ok(resp) if resp.status().is_success() => resp.bytes().await.ok().map(|b| b.to_vec()),
-                _ => None,
+        // Pre-fetch thumbnail bytes asynchronously using a CDN-allowlisted client and size cap
+        let thumbnail_bytes = if let Some(valid_thumb_url) = preview
+            .thumbnail_url
+            .as_deref()
+            .and_then(validate_spotify_thumbnail_url)
+        {
+            if let Ok(client) = build_thumbnail_client() {
+                match client.get(&valid_thumb_url).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        read_body_capped(resp, MAX_THUMBNAIL_DOWNLOAD_BYTES).await
+                    }
+                    _ => None,
+                }
+            } else {
+                None
             }
         } else {
             None
@@ -1599,13 +1984,111 @@ mod platform {
             cmd.arg("--ffmpeg").arg(ff);
         }
 
-        if !settings.spotify_client_id.trim().is_empty()
-            && !settings.spotify_client_secret.trim().is_empty()
+        let mut _cred_temp_guard: Option<TempDirCleanup> = None;
+        if let Some(tools_root) = tools_dir(&app) {
+            cleanup_stale_cred_dirs(&tools_root);
+        }
+        let client_id = crate::db::validate_spotify_credential(
+            "Spotify Client ID",
+            &settings.spotify_client_id,
+        )
+        .unwrap_or_default();
+        let client_secret = crate::db::validate_spotify_credential(
+            "Spotify Client Secret",
+            &settings.spotify_client_secret,
+        )
+        .unwrap_or_default();
+
+        if !client_id.is_empty() && !client_secret.is_empty() {
+            let base_root = tools_dir(&app).unwrap_or_else(std::env::temp_dir);
+            let temp_home = base_root.join(format!(
+                "job-cred-{job_id}-{}",
+                std::process::id()
+            ));
+            let spotdl_cfg_dir = temp_home.join(".spotdl");
+            let xdg_cfg_dir = temp_home.join(".config").join("spotdl");
+            let write_res = (|| -> Result<(), String> {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+                    let mut db = std::fs::DirBuilder::new();
+                    db.recursive(true).mode(0o700);
+                    db.create(&spotdl_cfg_dir).map_err(|e| e.to_string())?;
+                    db.create(&xdg_cfg_dir).map_err(|e| e.to_string())?;
+                    let cfg_json = serde_json::json!({
+                        "client_id": client_id,
+                        "client_secret": client_secret,
+                        "load_config": true
+                    });
+                    let cfg_bytes = serde_json::to_vec(&cfg_json).map_err(|e| e.to_string())?;
+                    for dir in [&spotdl_cfg_dir, &xdg_cfg_dir] {
+                        let mut f = std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .mode(0o600)
+                            .open(dir.join("config.json"))
+                            .map_err(|e| e.to_string())?;
+                        std::io::Write::write_all(&mut f, &cfg_bytes).map_err(|e| e.to_string())?;
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    std::fs::create_dir_all(&spotdl_cfg_dir).map_err(|e| e.to_string())?;
+                    let cfg_json = serde_json::json!({
+                        "client_id": client_id,
+                        "client_secret": client_secret,
+                        "load_config": true
+                    });
+                    let cfg_bytes = serde_json::to_vec(&cfg_json).map_err(|e| e.to_string())?;
+                    std::fs::write(spotdl_cfg_dir.join("config.json"), cfg_bytes)
+                        .map_err(|e| e.to_string())?;
+                }
+                let _ = &xdg_cfg_dir;
+                Ok(())
+            })();
+
+            match write_res {
+                Ok(()) => {
+                    _cred_temp_guard = Some(TempDirCleanup(temp_home.clone()));
+                    cmd.arg("--config")
+                        .env("SPOTIPY_CLIENT_ID", &client_id)
+                        .env("SPOTIPY_CLIENT_SECRET", &client_secret)
+                        .env("HOME", &temp_home)
+                        .env("USERPROFILE", &temp_home)
+                        .env("XDG_CONFIG_HOME", temp_home.join(".config"));
+                }
+                Err(e) => {
+                    let err = format!("Failed creating temporary Spotify config: {e}");
+                    emit_import(
+                        &app,
+                        SpotifyImportProgressEvent {
+                            job_id,
+                            phase: "error".to_string(),
+                            message: err.clone(),
+                            playlist_title,
+                            spotify_url: preview.canonical_url,
+                            folder_id: Some(folder.id),
+                            folder_path: Some(folder_path_str),
+                            total_tracks: None,
+                            downloaded_count: 0,
+                            skipped_count: 0,
+                            failed_count: 0,
+                            current_track: None,
+                            recent_event: None,
+                            log_line: None,
+                            is_resync,
+                            error: Some(err),
+                        },
+                    );
+                    return;
+                }
+            }
+        }
+
+        #[cfg(unix)]
         {
-            cmd.arg("--client-id")
-                .arg(settings.spotify_client_id.trim())
-                .arg("--client-secret")
-                .arg(settings.spotify_client_secret.trim());
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
         }
 
         let mut child = match cmd.spawn() {
@@ -1637,7 +2120,15 @@ mod platform {
             }
         };
 
-        *job.child_pid.lock().unwrap() = Some(child.id());
+        let pid = child.id();
+        let should_kill = {
+            let mut pid_guard = job.child_pid.lock().unwrap_or_else(|e| e.into_inner());
+            *pid_guard = Some(pid);
+            job.cancel_flag.load(Ordering::SeqCst)
+        };
+        if should_kill {
+            terminate_process_tree(pid);
+        }
 
         let (tx, rx) = mpsc::channel::<String>();
         let stdout_handle = child.stdout.take().map(|out| {
@@ -2151,5 +2642,88 @@ mod tests {
             parse_spotdl_line("AudioProviderError: YT-DLP download error - HTTP Error 429"),
             SpotdlLineAction::Failed(_)
         ));
+    }
+
+    #[test]
+    fn validates_spotify_redirect_and_thumbnail_allowlists() {
+        assert!(is_allowed_spotify_redirect_host("open.spotify.com"));
+        assert!(is_allowed_spotify_redirect_host("spotify.link"));
+        assert!(!is_allowed_spotify_redirect_host("evil-spotify.com"));
+        assert!(!is_allowed_spotify_redirect_host("127.0.0.1"));
+
+        assert!(validate_spotify_thumbnail_url("https://i.scdn.co/image/abc").is_some());
+        assert!(validate_spotify_thumbnail_url("https://image-cdn-ak.spotifycdn.com/image/abc").is_some());
+        assert!(validate_spotify_thumbnail_url("http://i.scdn.co/image/abc").is_none());
+        assert!(validate_spotify_thumbnail_url("https://169.254.169.254/latest/meta-data").is_none());
+        assert!(validate_spotify_thumbnail_url("javascript:alert(1)").is_none());
+        assert!(validate_spotify_thumbnail_url("https://user:pass@i.scdn.co/image/abc").is_none());
+        assert!(validate_spotify_thumbnail_url("https://evilscdn.co/image/abc").is_none());
+    }
+
+    #[test]
+    fn validates_spotdl_release_url_and_sha256_integrity_helpers() {
+        assert!(validate_spotdl_download_url(
+            "https://github.com/spotDL/spotify-downloader/releases/download/v4.2.10/spotdl-4.2.10-win32.exe"
+        )
+        .is_ok());
+        assert!(validate_spotdl_download_url("https://evil.example/spotdl-win32.exe").is_err());
+        assert!(validate_spotdl_download_url(
+            "http://github.com/spotDL/spotify-downloader/releases/download/v4.2.10/spotdl-win32.exe"
+        )
+        .is_err());
+        assert!(validate_spotdl_download_url(
+            "https://github.com/spotDL/spotify-downloader/releases/download/../../attacker/repo/releases/download/v1/spotdl-win32.exe"
+        )
+        .is_err());
+        assert!(validate_spotdl_download_url(
+            "https://github.com:8443/spotDL/spotify-downloader/releases/download/v4.2.10/spotdl-win32.exe"
+        )
+        .is_err());
+
+        #[cfg(not(target_os = "android"))]
+        {
+            let good_assets = vec![
+                platform::GitHubAsset {
+                    name: "other-tool.exe".into(),
+                    browser_download_url: "https://github.com/spotDL/spotify-downloader/releases/download/v4.2.10/other-tool.exe".into(),
+                    digest: None,
+                },
+                platform::GitHubAsset {
+                    name: "spotdl-4.2.10-win32.exe".into(),
+                    browser_download_url: "https://github.com/spotDL/spotify-downloader/releases/download/v4.2.10/spotdl-4.2.10-win32.exe".into(),
+                    digest: Some(format!("sha256:{}", "a".repeat(64))),
+                },
+            ];
+            let picked = platform::select_windows_asset(&good_assets).unwrap();
+            assert_eq!(picked.name, "spotdl-4.2.10-win32.exe");
+            assert_eq!(
+                platform::parse_asset_sha256_digest(picked).unwrap(),
+                "a".repeat(64)
+            );
+
+            let bad_only = vec![platform::GitHubAsset {
+                name: "unrelated.exe".into(),
+                browser_download_url: "https://github.com/spotDL/spotify-downloader/releases/download/v4.2.10/unrelated.exe".into(),
+                digest: None,
+            }];
+            assert!(platform::select_windows_asset(&bad_only).is_none());
+
+            let cs_text = format!(
+                "{}  ./spotdl-4.2.10-win32.exe\n{}  spotdl-linux\n",
+                "b".repeat(64),
+                "c".repeat(64)
+            );
+            assert_eq!(
+                platform::find_checksum_in_text(&cs_text, "spotdl-4.2.10-win32.exe", false).unwrap(),
+                "b".repeat(64)
+            );
+            assert!(platform::find_checksum_in_text(&cs_text, "missing.exe", false).is_none());
+            // Bare hash only allowed for dedicated per-asset checksum files
+            assert!(platform::find_checksum_in_text(&"d".repeat(64), "spotdl-4.2.10-win32.exe", false).is_none());
+            assert_eq!(
+                platform::find_checksum_in_text(&"d".repeat(64), "spotdl-4.2.10-win32.exe", true).unwrap(),
+                "d".repeat(64)
+            );
+        }
     }
 }

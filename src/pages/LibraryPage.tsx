@@ -1302,7 +1302,7 @@ export function LibraryPage() {
                     <p className="mt-0.5 text-xs text-[#A1A1AA]">
                       {batteryOptimizationIgnored
                         ? "Unrestricted battery access active for uninterrupted screen-off & Bluetooth car playback."
-                        : "Disable battery optimization so Android never pauses Marcy during screen-off driving."}
+                        : "Marcy uses Android's foreground media service for screen-off & car playback. If your device still interrupts audio, open Battery Optimization Settings to set Marcy to Unrestricted."}
                     </p>
                   </div>
                 </div>
@@ -1323,7 +1323,7 @@ export function LibraryPage() {
                   className="flex min-h-[44px] items-center gap-2 rounded-xl bg-[#B91C1C] px-4 text-xs font-bold text-white hover:bg-[#991B1B]"
                 >
                   <BatteryCharging size={15} />
-                  <span>Allow Unrestricted Battery</span>
+                  <span>Open Battery Optimization Settings</span>
                 </button>
               )}
             </section>

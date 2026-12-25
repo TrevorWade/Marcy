@@ -4,8 +4,20 @@ use std::path::{Path, PathBuf};
 
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::ImageReader;
+use image::{ImageReader, Limits};
 use sha2::{Digest, Sha256};
+
+const MAX_ARTWORK_INPUT_BYTES: usize = 20 * 1024 * 1024;
+const MAX_ARTWORK_DIMENSION: u32 = 8192;
+const MAX_ARTWORK_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+
+fn artwork_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_ARTWORK_DIMENSION);
+    limits.max_image_height = Some(MAX_ARTWORK_DIMENSION);
+    limits.max_alloc = Some(MAX_ARTWORK_DECODE_ALLOC_BYTES);
+    limits
+}
 
 pub struct ArtCache {
     root: PathBuf,
@@ -19,7 +31,7 @@ impl ArtCache {
     }
 
     pub fn store_artwork(&self, raw_bytes: &[u8]) -> Option<String> {
-        if raw_bytes.is_empty() {
+        if raw_bytes.is_empty() || raw_bytes.len() > MAX_ARTWORK_INPUT_BYTES {
             return None;
         }
         let mut hasher = Sha256::new();
@@ -34,7 +46,8 @@ impl ArtCache {
 
         // Fast-path: already-compact JPEG artwork within 512x512 doesn't need full pixel decode/re-encode
         if raw_bytes.len() <= 250_000 && raw_bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-            if let Ok(reader) = ImageReader::new(Cursor::new(raw_bytes)).with_guessed_format() {
+            if let Ok(mut reader) = ImageReader::new(Cursor::new(raw_bytes)).with_guessed_format() {
+                reader.limits(artwork_limits());
                 if let Ok((w, h)) = reader.into_dimensions() {
                     if w > 0 && h > 0 && w <= 512 && h <= 512 {
                         let tmp_dest = self.root.join(format!("{hash}.tmp"));
@@ -50,7 +63,11 @@ impl ArtCache {
             }
         }
 
-        let img = image::load_from_memory(raw_bytes).ok()?;
+        let mut reader = ImageReader::new(Cursor::new(raw_bytes))
+            .with_guessed_format()
+            .ok()?;
+        reader.limits(artwork_limits());
+        let img = reader.decode().ok()?;
         let resized = if img.width() > 512 || img.height() > 512 {
             img.resize(512, 512, FilterType::Triangle)
         } else {
@@ -141,5 +158,55 @@ mod tests {
             .into_dimensions()
             .unwrap();
         assert!(w <= 512 && h <= 512);
+    }
+
+    #[test]
+    fn rejects_oversized_raw_artwork_input() {
+        let dir = tempdir().unwrap();
+        let cache = ArtCache::new(dir.path().to_path_buf()).unwrap();
+        let oversized = vec![0u8; MAX_ARTWORK_INPUT_BYTES + 1];
+        assert!(cache.store_artwork(&oversized).is_none());
+    }
+
+    #[test]
+    fn rejects_decompression_bomb_dimensions() {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+
+        let dir = tempdir().unwrap();
+        let cache = ArtCache::new(dir.path().to_path_buf()).unwrap();
+        // Minimal valid-CRC PNG header claiming 10000x10000 RGBA (exceeds MAX_ARTWORK_DIMENSION = 8192)
+        let mut ihdr = Vec::with_capacity(17);
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&10_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&10_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut png = Vec::new();
+        png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(&ihdr);
+        png.extend_from_slice(&crc32(&ihdr).to_be_bytes());
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&crc32(b"IEND").to_be_bytes());
+
+        let mut reader = ImageReader::new(Cursor::new(&png))
+            .with_guessed_format()
+            .unwrap();
+        reader.limits(artwork_limits());
+        assert!(matches!(
+            reader.decode(),
+            Err(image::ImageError::Limits(_))
+        ));
+        assert!(cache.store_artwork(&png).is_none());
     }
 }
