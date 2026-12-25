@@ -13,10 +13,12 @@ import {
   Heart,
   ListEnd,
   ListPlus,
+  MoreHorizontal,
   Play,
   Plus,
   RefreshCw,
   RotateCcw,
+  Search as FilterIcon,
   ShieldAlert,
   Shuffle,
   Smartphone,
@@ -84,6 +86,7 @@ export function LibraryPage() {
   const playAudiobook = useMarcyStore((s) => s.playAudiobook);
   const enqueueNext = useMarcyStore((s) => s.enqueueNext);
   const enqueueEnd = useMarcyStore((s) => s.enqueueEnd);
+  const openTrackActionMenu = useMarcyStore((s) => s.openTrackActionMenu);
   const openChaptersForTrack = useMarcyStore((s) => s.openChaptersForTrack);
 
   const addFolder = useMarcyStore((s) => s.addFolder);
@@ -107,6 +110,10 @@ export function LibraryPage() {
   const [updatingCover, setUpdatingCover] = useState(false);
   const [showNewPlaylist, setShowNewPlaylist] = useState(false);
   const [newPlaylistName, setNewPlaylistName] = useState("");
+  const [filterQuery, setFilterQuery] = useState("");
+  const [sortBy, setSortBy] = useState<
+    "title" | "artist" | "album" | "duration" | "recent"
+  >("title");
   const queueSwipeRightEnabled = useMarcyStore(
     (s) => s.queueSwipeRightEnabled
   );
@@ -127,6 +134,91 @@ export function LibraryPage() {
     () => tracks.filter((t) => t.mediaType === "audiobook"),
     [tracks]
   );
+
+  const filteredSongs = useMemo(() => {
+    const q = filterQuery.trim().toLowerCase();
+    const list = q
+      ? musicSongs.filter(
+          (t) =>
+            t.title.toLowerCase().includes(q) ||
+            t.artist.toLowerCase().includes(q) ||
+            t.album.toLowerCase().includes(q)
+        )
+      : [...musicSongs];
+    list.sort((a, b) => {
+      switch (sortBy) {
+        case "artist":
+          return a.artist.localeCompare(b.artist) || a.title.localeCompare(b.title);
+        case "album":
+          return a.album.localeCompare(b.album) || a.title.localeCompare(b.title);
+        case "duration":
+          return b.durationMs - a.durationMs || a.title.localeCompare(b.title);
+        case "recent":
+          return b.mtime - a.mtime || b.id - a.id;
+        default:
+          return a.title.localeCompare(b.title);
+      }
+    });
+    return list;
+  }, [musicSongs, filterQuery, sortBy]);
+
+  const albumSort =
+    sortBy === "artist" || sortBy === "duration" ? sortBy : "title";
+  const artistSort = sortBy === "duration" ? "duration" : "title";
+  const audiobookSort = sortBy === "album" ? "title" : sortBy;
+
+  const filteredAlbums = useMemo(() => {
+    const q = filterQuery.trim().toLowerCase();
+    const list = q
+      ? albums.filter(
+          (a) =>
+            a.album.toLowerCase().includes(q) ||
+            a.albumArtist.toLowerCase().includes(q)
+        )
+      : [...albums];
+    list.sort((a, b) =>
+      albumSort === "artist"
+        ? a.albumArtist.localeCompare(b.albumArtist) || a.album.localeCompare(b.album)
+        : albumSort === "duration"
+          ? b.totalDurationMs - a.totalDurationMs || a.album.localeCompare(b.album)
+          : a.album.localeCompare(b.album)
+    );
+    return list;
+  }, [albums, filterQuery, albumSort]);
+
+  const filteredArtists = useMemo(() => {
+    const q = filterQuery.trim().toLowerCase();
+    const list = q
+      ? artists.filter((a) => a.name.toLowerCase().includes(q))
+      : [...artists];
+    list.sort((a, b) =>
+      artistSort === "duration"
+        ? b.trackCount - a.trackCount || a.name.localeCompare(b.name)
+        : a.name.localeCompare(b.name)
+    );
+    return list;
+  }, [artists, filterQuery, artistSort]);
+
+  const filteredAudiobooks = useMemo(() => {
+    const q = filterQuery.trim().toLowerCase();
+    const list = q
+      ? audiobooks.filter(
+          (b) =>
+            b.title.toLowerCase().includes(q) ||
+            b.artist.toLowerCase().includes(q)
+        )
+      : [...audiobooks];
+    list.sort((a, b) =>
+      audiobookSort === "artist"
+        ? a.artist.localeCompare(b.artist) || a.title.localeCompare(b.title)
+        : audiobookSort === "duration"
+          ? b.durationMs - a.durationMs || a.title.localeCompare(b.title)
+          : audiobookSort === "recent"
+            ? b.mtime - a.mtime || b.id - a.id
+            : a.title.localeCompare(b.title)
+    );
+    return list;
+  }, [audiobooks, filterQuery, audiobookSort]);
 
   const folderPlaylists = useMemo(
     () => deriveFolderPlaylists(folders, tracks),
@@ -210,7 +302,7 @@ export function LibraryPage() {
   // Virtualizer for large Songs and Playlist lists
   const songsScrollRef = useRef<HTMLDivElement | null>(null);
   const songVirtualizer = useVirtualizer({
-    count: musicSongs.length,
+    count: filteredSongs.length,
     getScrollElement: () => songsScrollRef.current,
     estimateSize: () => 68,
     overscan: 10,
@@ -417,6 +509,15 @@ export function LibraryPage() {
                         aria-pressed="true"
                       >
                         <Heart size={16} className="fill-[#EF4444]" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openTrackActionMenu(track)}
+                        className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[#A1A1AA] hover:bg-white/10 hover:text-white"
+                        aria-label={`More options for ${track.title}`}
+                        title="More options"
+                      >
+                        <MoreHorizontal size={17} />
                       </button>
                       <button
                         type="button"
@@ -663,6 +764,16 @@ export function LibraryPage() {
 
                       <button
                         type="button"
+                        onClick={() => openTrackActionMenu(song)}
+                        className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-[#A1A1AA] hover:bg-[#161012] hover:text-white"
+                        aria-label={`More options for ${song.title}`}
+                        title="More options"
+                      >
+                        <MoreHorizontal size={17} />
+                      </button>
+
+                      <button
+                        type="button"
                         onClick={() => void enqueueEnd(song)}
                         className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-[#A1A1AA] hover:bg-[#161012] hover:text-white"
                         title="Add to queue"
@@ -774,6 +885,15 @@ export function LibraryPage() {
                   <span className="text-xs tabular-nums text-[#A1A1AA]">
                     {formatTime(track.durationMs)}
                   </span>
+                  <button
+                    type="button"
+                    onClick={() => openTrackActionMenu(track)}
+                    className="flex h-11 w-11 items-center justify-center rounded-xl text-[#A1A1AA] hover:bg-[#161012] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EF4444]"
+                    aria-label={`More options for ${track.title}`}
+                    title="More options"
+                  >
+                    <MoreHorizontal size={17} />
+                  </button>
                   <button
                     type="button"
                     onClick={() => void enqueueNext(track)}
@@ -909,6 +1029,15 @@ export function LibraryPage() {
                     <span className="text-xs tabular-nums text-[#A1A1AA]">
                       {formatTime(track.durationMs)}
                     </span>
+                    <button
+                      type="button"
+                      onClick={() => openTrackActionMenu(track)}
+                      className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-[#A1A1AA] hover:bg-[#161012] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EF4444]"
+                      aria-label={`More options for ${track.title}`}
+                      title="More options"
+                    >
+                      <MoreHorizontal size={17} />
+                    </button>
                     <button
                       type="button"
                       onClick={() => void enqueueEnd(track)}
@@ -1114,52 +1243,86 @@ export function LibraryPage() {
           </div>
         </div>
       ) : libraryTab === "songs" ? (
-        /* Songs Tab (Virtualized) */
+        /* Songs Tab (Virtualized + Filter/Sort) */
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          <div className="flex shrink-0 items-center justify-between gap-3 px-4 py-3 md:px-8">
-            <span className="text-xs font-semibold text-[#A1A1AA]">
-              {pluralize(musicSongs.length, "song")}
-            </span>
-            {musicSongs.length > 0 && (
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() =>
-                    void playContext(musicSongs, 0, false, "All Songs")
-                  }
-                  className="flex min-h-[40px] items-center gap-1.5 rounded-full border border-[#2A1619] bg-[#110C0D] px-3.5 text-xs font-semibold text-white hover:bg-[#161012]"
-                >
-                  <Play size={14} className="fill-white" />
-                  <span>Play All</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void shuffleContext(musicSongs, "All Songs")}
-                  className="flex min-h-[40px] items-center gap-1.5 rounded-full bg-[#B91C1C] px-4 text-xs font-bold text-white hover:bg-[#991B1B]"
-                >
-                  <Shuffle size={14} />
-                  <span>Shuffle</span>
-                </button>
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-4 py-3 md:px-8">
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <div className="relative min-w-[140px] max-w-xs flex-1">
+                <FilterIcon
+                  size={14}
+                  className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[#A1A1AA]"
+                />
+                <input
+                  type="text"
+                  value={filterQuery}
+                  onChange={(e) => setFilterQuery(e.target.value)}
+                  placeholder="Filter songs..."
+                  aria-label="Filter songs"
+                  className="min-h-[38px] w-full rounded-full border border-[#2A1619] bg-[#110C0D] pl-8 pr-3 text-xs text-white placeholder-[#A1A1AA] outline-none focus:border-[#EF4444]"
+                />
               </div>
-            )}
+              <select
+                value={audiobookSort}
+                onChange={(e) =>
+                  setSortBy(
+                    e.target.value as
+                      | "title"
+                      | "artist"
+                      | "album"
+                      | "duration"
+                      | "recent"
+                  )
+                }
+                aria-label="Sort songs"
+                className="min-h-[38px] rounded-full border border-[#2A1619] bg-[#110C0D] px-3 text-xs font-semibold text-white outline-none focus:border-[#EF4444]"
+              >
+                <option value="title">Title A–Z</option>
+                <option value="artist">Artist</option>
+                <option value="album">Album</option>
+                <option value="duration">Duration</option>
+                <option value="recent">Recently Added</option>
+              </select>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <span className="hidden sm:inline text-xs font-semibold text-[#A1A1AA]">
+                {pluralize(filteredSongs.length, "song")}
+              </span>
+              {filteredSongs.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void playContext(filteredSongs, 0, false, "All Songs")
+                    }
+                    className="flex min-h-[38px] items-center gap-1.5 rounded-full border border-[#2A1619] bg-[#110C0D] px-3.5 text-xs font-semibold text-white hover:bg-[#161012]"
+                  >
+                    <Play size={14} className="fill-white" />
+                    <span>Play</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void shuffleContext(filteredSongs, "All Songs")}
+                    className="flex min-h-[38px] items-center gap-1.5 rounded-full bg-[#B91C1C] px-4 text-xs font-bold text-white hover:bg-[#991B1B]"
+                  >
+                    <Shuffle size={14} />
+                    <span>Shuffle</span>
+                  </button>
+                </>
+              )}
+            </div>
           </div>
 
-          {musicSongs.length === 0 ? (
+          {filteredSongs.length === 0 ? (
             <div className="px-4 py-10 text-center text-sm text-[#A1A1AA]">
-              No music tracks indexed yet. Open the{" "}
-              <button
-                type="button"
-                onClick={() => setLibraryTab("folders")}
-                className="font-semibold text-[#F87171] underline"
-              >
-                Folders
-              </button>{" "}
-              tab to add a music folder.
+              {filterQuery.trim()
+                ? `No songs match "${filterQuery}".`
+                : "No music tracks indexed yet. Open the Folders tab to add a music folder."}
             </div>
           ) : (
             <div
               ref={songsScrollRef}
-              className="min-h-0 flex-1 overflow-y-auto px-2 pb-6 md:px-6 marcy-scroll"
+              className="min-h-0 flex-1 overflow-y-auto px-2 pb-24 md:px-6 md:pb-6 marcy-scroll"
             >
               <div
                 style={{
@@ -1169,7 +1332,7 @@ export function LibraryPage() {
                 }}
               >
                 {songVirtualizer.getVirtualItems().map((vRow) => {
-                  const song = musicSongs[vRow.index];
+                  const song = filteredSongs[vRow.index];
                   const isCurrent = currentUri === song.uri;
                   return (
                     <div
@@ -1188,7 +1351,7 @@ export function LibraryPage() {
                         type="button"
                         onClick={() =>
                           void playContext(
-                            musicSongs,
+                            filteredSongs,
                             vRow.index,
                             false,
                             "All Songs"
@@ -1245,6 +1408,16 @@ export function LibraryPage() {
 
                       <button
                         type="button"
+                        onClick={() => openTrackActionMenu(song)}
+                        className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-[#A1A1AA] hover:bg-[#161012] hover:text-white"
+                        aria-label={`More options for ${song.title}`}
+                        title="More options"
+                      >
+                        <MoreHorizontal size={18} />
+                      </button>
+
+                      <button
+                        type="button"
                         onClick={() => void enqueueNext(song)}
                         className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-[#A1A1AA] hover:bg-[#161012] hover:text-white"
                         title="Play Next"
@@ -1261,14 +1434,53 @@ export function LibraryPage() {
         </div>
       ) : libraryTab === "albums" ? (
         /* Albums Grid */
-        <div className="flex-1 overflow-y-auto px-4 pt-4 pb-8 md:px-8 marcy-scroll">
-          {albums.length === 0 ? (
+        <div className="flex-1 overflow-y-auto px-4 pt-4 pb-24 md:px-8 md:pb-8 marcy-scroll space-y-4">
+          {albums.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative min-w-[160px] max-w-xs flex-1">
+                <FilterIcon
+                  size={14}
+                  className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[#A1A1AA]"
+                />
+                <input
+                  type="text"
+                  value={filterQuery}
+                  onChange={(e) => setFilterQuery(e.target.value)}
+                  placeholder="Filter albums..."
+                  aria-label="Filter albums"
+                  className="min-h-[38px] w-full rounded-full border border-[#2A1619] bg-[#110C0D] pl-8 pr-3 text-xs text-white placeholder-[#A1A1AA] outline-none focus:border-[#EF4444]"
+                />
+              </div>
+              <select
+                value={albumSort}
+                onChange={(e) =>
+                  setSortBy(
+                    e.target.value as
+                      | "title"
+                      | "artist"
+                      | "album"
+                      | "duration"
+                      | "recent"
+                  )
+                }
+                aria-label="Sort albums"
+                className="min-h-[38px] rounded-full border border-[#2A1619] bg-[#110C0D] px-3 text-xs font-semibold text-white outline-none focus:border-[#EF4444]"
+              >
+                <option value="title">Title A–Z</option>
+                <option value="artist">Artist</option>
+                <option value="duration">Duration</option>
+              </select>
+            </div>
+          )}
+          {filteredAlbums.length === 0 ? (
             <div className="py-10 text-center text-sm text-[#A1A1AA]">
-              No albums indexed yet.
+              {filterQuery.trim()
+                ? `No albums match "${filterQuery}".`
+                : "No albums indexed yet."}
             </div>
           ) : (
             <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 lg:grid-cols-5">
-              {albums.map((album) => (
+              {filteredAlbums.map((album) => (
                 <button
                   key={`${album.album}-${album.albumArtist}`}
                   type="button"
@@ -1294,14 +1506,52 @@ export function LibraryPage() {
         </div>
       ) : libraryTab === "artists" ? (
         /* Artists Grid */
-        <div className="flex-1 overflow-y-auto px-4 pt-4 pb-8 md:px-8 marcy-scroll">
-          {artists.length === 0 ? (
+        <div className="flex-1 overflow-y-auto px-4 pt-4 pb-24 md:px-8 md:pb-8 marcy-scroll space-y-4">
+          {artists.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative min-w-[160px] max-w-xs flex-1">
+                <FilterIcon
+                  size={14}
+                  className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[#A1A1AA]"
+                />
+                <input
+                  type="text"
+                  value={filterQuery}
+                  onChange={(e) => setFilterQuery(e.target.value)}
+                  placeholder="Filter artists..."
+                  aria-label="Filter artists"
+                  className="min-h-[38px] w-full rounded-full border border-[#2A1619] bg-[#110C0D] pl-8 pr-3 text-xs text-white placeholder-[#A1A1AA] outline-none focus:border-[#EF4444]"
+                />
+              </div>
+              <select
+                value={artistSort}
+                onChange={(e) =>
+                  setSortBy(
+                    e.target.value as
+                      | "title"
+                      | "artist"
+                      | "album"
+                      | "duration"
+                      | "recent"
+                  )
+                }
+                aria-label="Sort artists"
+                className="min-h-[38px] rounded-full border border-[#2A1619] bg-[#110C0D] px-3 text-xs font-semibold text-white outline-none focus:border-[#EF4444]"
+              >
+                <option value="title">Name A–Z</option>
+                <option value="duration">Most Songs</option>
+              </select>
+            </div>
+          )}
+          {filteredArtists.length === 0 ? (
             <div className="py-10 text-center text-sm text-[#A1A1AA]">
-              No artists indexed yet.
+              {filterQuery.trim()
+                ? `No artists match "${filterQuery}".`
+                : "No artists indexed yet."}
             </div>
           ) : (
             <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 lg:grid-cols-5">
-              {artists.map((artist) => (
+              {filteredArtists.map((artist) => (
                 <button
                   key={artist.name}
                   type="button"
@@ -1328,20 +1578,62 @@ export function LibraryPage() {
         </div>
       ) : libraryTab === "audiobooks" ? (
         /* Audiobooks List */
-        <div className="flex-1 overflow-y-auto px-4 pt-4 pb-8 md:px-8 marcy-scroll">
-          {audiobooks.length === 0 ? (
+        <div className="flex-1 overflow-y-auto px-4 pt-4 pb-24 md:px-8 md:pb-8 marcy-scroll space-y-4">
+          {audiobooks.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative min-w-[160px] max-w-xs flex-1">
+                <FilterIcon
+                  size={14}
+                  className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[#A1A1AA]"
+                />
+                <input
+                  type="text"
+                  value={filterQuery}
+                  onChange={(e) => setFilterQuery(e.target.value)}
+                  placeholder="Filter audiobooks..."
+                  aria-label="Filter audiobooks"
+                  className="min-h-[38px] w-full rounded-full border border-[#2A1619] bg-[#110C0D] pl-8 pr-3 text-xs text-white placeholder-[#A1A1AA] outline-none focus:border-[#EF4444]"
+                />
+              </div>
+              <select
+                value={audiobookSort}
+                onChange={(e) =>
+                  setSortBy(
+                    e.target.value as
+                      | "title"
+                      | "artist"
+                      | "album"
+                      | "duration"
+                      | "recent"
+                  )
+                }
+                aria-label="Sort audiobooks"
+                className="min-h-[38px] rounded-full border border-[#2A1619] bg-[#110C0D] px-3 text-xs font-semibold text-white outline-none focus:border-[#EF4444]"
+              >
+                <option value="title">Title A–Z</option>
+                <option value="artist">Author</option>
+                <option value="duration">Duration</option>
+                <option value="recent">Recently Added</option>
+              </select>
+            </div>
+          )}
+          {filteredAudiobooks.length === 0 ? (
             <div className="rounded-2xl border border-[#2A1619] bg-[#110C0D] p-6 text-center">
               <div className="text-sm font-semibold text-white">
-                No audiobooks yet
+                {filterQuery.trim()
+                  ? `No audiobooks match "${filterQuery}".`
+                  : "No audiobooks yet"}
               </div>
-              <p className="mt-1 text-xs text-[#A1A1AA]">
-                Add an Audiobook folder in the Folders tab to scan `.m4b` /
-                `.m4a` books and chapters.
-              </p>
+              {!filterQuery.trim() && (
+                <p className="mt-1 text-xs text-[#A1A1AA]">
+                  Add an Audiobook folder in the Folders tab to scan `.m4b` /
+                  `.m4a` books and chapters.
+                </p>
+              )}
             </div>
           ) : (
             <div className="grid gap-3.5 md:grid-cols-2">
-              {audiobooks.map((book) => {
+              {filteredAudiobooks.map((book) => {
                 const prog = progressByBookId.get(book.id);
                 const pct =
                   prog && book.durationMs > 0
@@ -1422,6 +1714,15 @@ export function LibraryPage() {
                       >
                         <BookOpen size={15} className="text-[#F87171]" />
                         <span>Chapters</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openTrackActionMenu(book)}
+                        className="flex h-[46px] w-[46px] shrink-0 items-center justify-center rounded-xl border border-[#2A1619] bg-[#161012] text-[#A1A1AA] transition hover:bg-[#24181B] hover:text-white"
+                        aria-label={`More options for ${book.title}`}
+                        title="More options"
+                      >
+                        <MoreHorizontal size={18} />
                       </button>
                     </div>
                   </div>

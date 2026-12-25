@@ -7,6 +7,7 @@ import {
   Heart,
   ListOrdered,
   Mic2,
+  MoreHorizontal,
   Pause,
   Play,
   Repeat,
@@ -45,6 +46,7 @@ function NowPlayingSheetContent() {
   const setAudioSettingsOpen = useMarcyStore((s) => s.setAudioSettingsOpen);
   const openChaptersForCurrent = useMarcyStore((s) => s.openChaptersForCurrent);
   const toggleFavorite = useMarcyStore((s) => s.toggleFavorite);
+  const openTrackActionMenu = useMarcyStore((s) => s.openTrackActionMenu);
 
   const togglePlayPause = useMarcyStore((s) => s.togglePlayPause);
   const next = useMarcyStore((s) => s.next);
@@ -155,7 +157,19 @@ function NowPlayingSheetContent() {
           </div>
         </div>
 
-        <div className="h-11 w-11 shrink-0" aria-hidden="true" />
+        {trackRecord ? (
+          <button
+            type="button"
+            onClick={() => openTrackActionMenu(trackRecord)}
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-white transition hover:bg-white/10"
+            aria-label={`More options for ${trackRecord.title}`}
+            title="More options"
+          >
+            <MoreHorizontal size={22} />
+          </button>
+        ) : (
+          <div className="h-11 w-11 shrink-0" aria-hidden="true" />
+        )}
       </header>
 
       {/* Main Content */}

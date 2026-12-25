@@ -5,6 +5,7 @@ import {
   ListOrdered,
   Maximize2,
   Mic2,
+  MoreHorizontal,
   Pause,
   Play,
   Repeat,
@@ -32,6 +33,7 @@ export function DesktopPlayerBar() {
 
   const togglePlayPause = useMarcyStore((s) => s.togglePlayPause);
   const toggleFavorite = useMarcyStore((s) => s.toggleFavorite);
+  const openTrackActionMenu = useMarcyStore((s) => s.openTrackActionMenu);
   const nextChapter = useMarcyStore((s) => s.nextChapter);
   const previousChapter = useMarcyStore((s) => s.previousChapter);
   const seek = useMarcyStore((s) => s.seek);
@@ -122,18 +124,29 @@ export function DesktopPlayerBar() {
               </div>
             </div>
             {trackRecord && (
-              <button
-                type="button"
-                onClick={() => void toggleFavorite(trackRecord.id)}
-                className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition hover:bg-white/10 ${
-                  isLiked ? "text-[#EF4444]" : "text-[#A1A1AA] hover:text-white"
-                }`}
-                aria-label={isLiked ? "Remove from Liked Songs" : "Add to Liked Songs"}
-                aria-pressed={isLiked}
-                title={isLiked ? "Unlike" : "Like"}
-              >
-                <Heart size={17} className={isLiked ? "fill-[#EF4444]" : ""} />
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => void toggleFavorite(trackRecord.id)}
+                  className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition hover:bg-white/10 ${
+                    isLiked ? "text-[#EF4444]" : "text-[#A1A1AA] hover:text-white"
+                  }`}
+                  aria-label={isLiked ? "Remove from Liked Songs" : "Add to Liked Songs"}
+                  aria-pressed={isLiked}
+                  title={isLiked ? "Unlike" : "Like"}
+                >
+                  <Heart size={17} className={isLiked ? "fill-[#EF4444]" : ""} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openTrackActionMenu(trackRecord)}
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[#A1A1AA] transition hover:bg-white/10 hover:text-white"
+                  aria-label={`More options for ${trackRecord.title}`}
+                  title="More options"
+                >
+                  <MoreHorizontal size={17} />
+                </button>
+              </>
             )}
           </>
         ) : (

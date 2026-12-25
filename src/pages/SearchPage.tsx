@@ -4,6 +4,7 @@ import {
   Disc3,
   ListMusic,
   ListPlus,
+  MoreHorizontal,
   Music,
   Play,
   Search as SearchIcon,
@@ -47,6 +48,7 @@ export function SearchPage() {
   const playContext = useMarcyStore((s) => s.playContext);
   const playAudiobook = useMarcyStore((s) => s.playAudiobook);
   const enqueueEnd = useMarcyStore((s) => s.enqueueEnd);
+  const openTrackActionMenu = useMarcyStore((s) => s.openTrackActionMenu);
   const openAlbum = useMarcyStore((s) => s.openAlbum);
   const openArtist = useMarcyStore((s) => s.openArtist);
   const openPlaylist = useMarcyStore((s) => s.openPlaylist);
@@ -434,6 +436,16 @@ export function SearchPage() {
                           <span className="hidden sm:inline text-xs tabular-nums text-[#A1A1AA]">
                             {formatTime(song.durationMs)}
                           </span>
+
+                          <button
+                            type="button"
+                            onClick={() => openTrackActionMenu(song)}
+                            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-[#A1A1AA] hover:bg-[#161012] hover:text-white"
+                            aria-label={`More options for ${song.title}`}
+                            title="More options"
+                          >
+                            <MoreHorizontal size={18} />
+                          </button>
 
                           <button
                             type="button"

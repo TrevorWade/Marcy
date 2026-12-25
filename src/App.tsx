@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { ToastBanner } from "./components/common/ToastBanner";
+import { TrackActionMenu } from "./components/common/TrackActionMenu";
 import { BottomNav } from "./components/layout/BottomNav";
 import { DesktopPlayerBar } from "./components/layout/DesktopPlayerBar";
 import { MiniPlayer } from "./components/layout/MiniPlayer";
@@ -147,6 +148,7 @@ export function App() {
       <ChaptersBookmarksDrawer />
       <DiagnosticsModal />
       <SpotifyImportModal />
+      <TrackActionMenu />
     </div>
   );
 }

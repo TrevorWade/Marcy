@@ -22,6 +22,7 @@ import {
   Check,
   GripVertical,
   Heart,
+  MoreHorizontal,
   Pencil,
   Play,
   RotateCcw,
@@ -45,6 +46,7 @@ function SortablePlaylistTrackRow({
   isLiked,
   onPlay,
   onToggleLike,
+  onOpenMenu,
   onRemove,
 }: {
   track: TrackRecord;
@@ -53,6 +55,7 @@ function SortablePlaylistTrackRow({
   isLiked: boolean;
   onPlay: (idx: number) => void;
   onToggleLike: (trackId: number) => void;
+  onOpenMenu: (track: TrackRecord) => void;
   onRemove: (trackId: number) => void;
 }) {
   const {
@@ -121,6 +124,16 @@ function SortablePlaylistTrackRow({
 
       <button
         type="button"
+        onClick={() => onOpenMenu(track)}
+        className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[#A1A1AA] transition hover:bg-white/10 hover:text-white"
+        aria-label={`More options for ${track.title}`}
+        title="More options"
+      >
+        <MoreHorizontal size={16} />
+      </button>
+
+      <button
+        type="button"
         onClick={() => onRemove(track.id)}
         className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[#A1A1AA] transition hover:bg-white/10 hover:text-danger-soft"
         aria-label={`Remove ${track.title} from playlist`}
@@ -148,6 +161,7 @@ export function UserPlaylistView({
   playlist: UserPlaylistSummary;
 }) {
   const favoriteTrackIds = useMarcyStore((s) => s.favoriteTrackIds);
+  const playlistMutationSeq = useMarcyStore((s) => s.playlistMutationSeq);
   const currentUri = useMarcyStore(
     (s) => s.playback?.currentTrack?.uri ?? null
   );
@@ -155,6 +169,7 @@ export function UserPlaylistView({
   const playContext = useMarcyStore((s) => s.playContext);
   const shuffleContext = useMarcyStore((s) => s.shuffleContext);
   const toggleFavorite = useMarcyStore((s) => s.toggleFavorite);
+  const openTrackActionMenu = useMarcyStore((s) => s.openTrackActionMenu);
   const renameUserPlaylist = useMarcyStore((s) => s.renameUserPlaylist);
   const deleteUserPlaylist = useMarcyStore((s) => s.deleteUserPlaylist);
   const setUserPlaylistCover = useMarcyStore((s) => s.setUserPlaylistCover);
@@ -207,6 +222,22 @@ export function UserPlaylistView({
       setDraftName(playlist.name);
     }
   }, [playlist.name, editingName]);
+
+  // Silently re-sync track list after external mutations (e.g. TrackActionMenu remove/add)
+  useEffect(() => {
+    if (playlistMutationSeq === 0) return;
+    let cancelled = false;
+    getUserPlaylistTracks(playlist.id)
+      .then((rows) => {
+        if (!cancelled) setTracks(rows);
+      })
+      .catch(() => {
+        // non-fatal background sync
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [playlist.id, playlistMutationSeq]);
 
   const totalDurMs = useMemo(
     () => tracks.reduce((sum, t) => sum + t.durationMs, 0),
@@ -469,8 +500,8 @@ export function UserPlaylistView({
           </div>
         ) : tracks.length === 0 ? (
           <div className="rounded-2xl border border-[#2A1619] bg-[#110C0D] p-6 text-center text-sm text-[#A1A1AA]">
-            This playlist is empty. Songs you add to this playlist will appear
-            here.
+            This playlist is empty. Add songs using the{" "}
+            <strong className="text-white">•••</strong> menu on any track.
           </div>
         ) : (
           <DndContext
@@ -492,6 +523,7 @@ export function UserPlaylistView({
                     isLiked={Boolean(favoriteTrackIds[track.id])}
                     onPlay={(i) => void playContext(tracks, i, false, playlist.name)}
                     onToggleLike={(tid) => void toggleFavorite(tid)}
+                    onOpenMenu={(t) => openTrackActionMenu(t, playlist.id)}
                     onRemove={(tid) => void handleRemoveTrack(tid)}
                   />
                 ))}

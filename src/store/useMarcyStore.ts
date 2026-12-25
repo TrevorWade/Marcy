@@ -139,6 +139,7 @@ interface MarcyState {
   chaptersTrack: TrackRecord | null;
   diagnosticsOpen: boolean;
   spotifyImportOpen: boolean;
+  actionMenuContext: { track: TrackRecord; userPlaylistId?: number } | null;
 
   // App & Permissions
 
@@ -159,6 +160,7 @@ interface MarcyState {
   recentlyPlayed: TrackRecord[];
   favoriteTrackIds: Record<number, true>;
   userPlaylists: UserPlaylistSummary[];
+  playlistMutationSeq: number;
   spotifyImports: SpotifyImportRecord[];
   importerStatus: ImporterStatus | null;
   importerSettings: ImporterSettings | null;
@@ -288,6 +290,8 @@ interface MarcyState {
   openChaptersForCurrent: () => void;
   setDiagnosticsOpen: (open: boolean) => void;
   setSpotifyImportOpen: (open: boolean) => void;
+  openTrackActionMenu: (track: TrackRecord, userPlaylistId?: number) => void;
+  closeTrackActionMenu: () => void;
   refreshImporterState: () => Promise<void>;
   setImporterSettingsState: (settings: ImporterSettings) => void;
   setImporterStatusState: (status: ImporterStatus) => void;
@@ -490,6 +494,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
     chaptersTrack: null,
     diagnosticsOpen: false,
     spotifyImportOpen: false,
+    actionMenuContext: null,
 
     appInfo: null,
     permissions: null,
@@ -506,6 +511,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
     recentlyPlayed: [],
     favoriteTrackIds: {},
     userPlaylists: [],
+    playlistMutationSeq: 0,
     spotifyImports: [],
     importerStatus: null,
     importerSettings: null,
@@ -960,13 +966,16 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
       try {
         const added = await addTrackToPlaylist(playlistId, trackId);
         const userPlaylists = await listUserPlaylists();
-        set({
+        set((s) => ({
           userPlaylists,
+          playlistMutationSeq: added
+            ? s.playlistMutationSeq + 1
+            : s.playlistMutationSeq,
           notice: added
             ? `Added to ${playlistName ? `"${playlistName}"` : "playlist"}.`
             : `Already in ${playlistName ? `"${playlistName}"` : "playlist"}.`,
           noticeAction: null,
-        });
+        }));
         return added;
       } catch (err) {
         set({ error: errorMessage(err) });
@@ -978,11 +987,12 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
       try {
         await removeTrackFromPlaylist(playlistId, trackId);
         const userPlaylists = await listUserPlaylists();
-        set({
+        set((s) => ({
           userPlaylists,
+          playlistMutationSeq: s.playlistMutationSeq + 1,
           notice: "Removed track from playlist.",
           noticeAction: null,
-        });
+        }));
         return true;
       } catch (err) {
         set({ error: errorMessage(err) });
@@ -1661,6 +1671,10 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
       }),
     handleBack: () => {
       const s = get();
+      if (s.actionMenuContext !== null) {
+        set({ actionMenuContext: null });
+        return true;
+      }
       if (s.spotifyImportOpen) {
         set({ spotifyImportOpen: false });
         return true;
@@ -1733,6 +1747,9 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
         void get().refreshImporterState();
       }
     },
+    openTrackActionMenu: (track, userPlaylistId) =>
+      set({ actionMenuContext: { track, userPlaylistId } }),
+    closeTrackActionMenu: () => set({ actionMenuContext: null }),
     refreshImporterState: async () => {
       try {
         const [status, settings, imports] = await Promise.all([
@@ -1785,6 +1802,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
         chaptersTrack: null,
         diagnosticsOpen: false,
         spotifyImportOpen: false,
+        actionMenuContext: null,
       }),
     setNotice: (msg, action = null) => set({ notice: msg, noticeAction: action }),
     setError: (msg) => set({ error: msg }),
