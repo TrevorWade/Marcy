@@ -130,15 +130,22 @@ export function DesktopPlayerBar() {
           <button
             type="button"
             onClick={() => void toggleShuffle()}
-            className={`flex h-9 w-9 items-center justify-center rounded-full transition ${
+            className={`relative flex h-9 w-9 items-center justify-center rounded-full transition ${
               shuffleEnabled
                 ? "text-[#EF4444] bg-[#991B1B]/20"
                 : "text-[#A1A1AA] hover:text-white"
             }`}
             title="Toggle Fisher-Yates Shuffle"
             aria-label="Shuffle"
+            aria-pressed={shuffleEnabled}
           >
             <Shuffle size={17} />
+            {shuffleEnabled && (
+              <span
+                aria-hidden="true"
+                className="absolute bottom-1 h-1 w-1 rounded-full bg-[#EF4444]"
+              />
+            )}
           </button>
 
           <button
@@ -178,7 +185,7 @@ export function DesktopPlayerBar() {
           <button
             type="button"
             onClick={() => void cycleRepeat()}
-            className={`flex h-9 w-9 items-center justify-center rounded-full transition ${
+            className={`relative flex h-9 w-9 items-center justify-center rounded-full transition ${
               repeatMode !== "off"
                 ? "text-[#EF4444] bg-[#991B1B]/20"
                 : "text-[#A1A1AA] hover:text-white"
@@ -187,6 +194,12 @@ export function DesktopPlayerBar() {
             aria-label={`Repeat ${repeatMode}`}
           >
             {repeatMode === "one" ? <Repeat1 size={17} /> : <Repeat size={17} />}
+            {repeatMode !== "off" && (
+              <span
+                aria-hidden="true"
+                className="absolute bottom-1 h-1 w-1 rounded-full bg-[#EF4444]"
+              />
+            )}
           </button>
         </div>
 

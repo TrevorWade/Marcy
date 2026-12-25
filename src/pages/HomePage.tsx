@@ -195,7 +195,7 @@ export function HomePage() {
   const showMusic = filter === "all" || filter === "music";
 
   return (
-    <div className="h-full overflow-y-auto px-4 pt-3 pb-6 md:px-8 md:pt-6 marcy-scroll">
+    <div className="h-full overflow-y-auto px-4 pt-3 pb-24 md:px-8 md:pt-6 md:pb-8 marcy-scroll">
       {/* Compact Single-Line Spotify Top Header */}
       <header className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2.5">
@@ -213,7 +213,7 @@ export function HomePage() {
           <button
             type="button"
             onClick={() => setAudioSettingsOpen(true)}
-            className="flex h-9 w-9 items-center justify-center rounded-full text-[#A1A1AA] transition hover:bg-white/10 hover:text-white md:hidden"
+            className="flex h-10 w-10 items-center justify-center rounded-full text-[#A1A1AA] transition hover:bg-white/10 hover:text-white md:hidden"
             aria-label="EQ & Speed"
             title="EQ & Speed"
           >
@@ -226,7 +226,7 @@ export function HomePage() {
               setLibraryTab("folders");
               setRoute("library");
             }}
-            className="flex h-9 w-9 items-center justify-center rounded-full text-[#A1A1AA] transition hover:bg-white/10 hover:text-white"
+            className="flex h-10 w-10 items-center justify-center rounded-full text-[#A1A1AA] transition hover:bg-white/10 hover:text-white md:hidden"
             aria-label="Manage Folders"
             title="Manage Folders"
           >
@@ -237,7 +237,7 @@ export function HomePage() {
             type="button"
             disabled={scanning}
             onClick={() => void rescanAll()}
-            className="flex h-9 w-9 items-center justify-center rounded-full text-[#A1A1AA] transition hover:bg-white/10 hover:text-white disabled:opacity-50"
+            className="flex h-10 w-10 items-center justify-center rounded-full text-[#A1A1AA] transition hover:bg-white/10 hover:text-white disabled:opacity-50 md:hidden"
             aria-label="Rescan Library"
             title="Rescan Library"
           >
@@ -338,9 +338,9 @@ export function HomePage() {
                 key={tile.key}
                 type="button"
                 onClick={tile.onClick}
-                className="flex h-[54px] items-center gap-2.5 overflow-hidden rounded-lg bg-[#1A1214] pr-2.5 text-left transition hover:bg-[#24181B] active:scale-[0.99]"
+                className="flex min-h-[56px] items-center gap-2.5 overflow-hidden rounded-lg bg-[#1A1214] pr-2.5 text-left transition hover:bg-[#24181B] active:scale-[0.99]"
               >
-                <div className="flex h-[54px] w-[54px] shrink-0 items-center justify-center bg-gradient-to-br from-[#991B1B] to-[#450A0A] text-white">
+                <div className="flex h-[56px] w-[56px] shrink-0 items-center justify-center bg-gradient-to-br from-[#991B1B] to-[#450A0A] text-white">
                   <Shuffle size={20} />
                 </div>
                 <span className="line-clamp-2 text-xs font-bold leading-tight text-white">
@@ -352,12 +352,12 @@ export function HomePage() {
                 key={tile.key}
                 type="button"
                 onClick={tile.onClick}
-                className="flex h-[54px] items-center gap-2.5 overflow-hidden rounded-lg bg-[#1A1214] pr-2.5 text-left transition hover:bg-[#24181B] active:scale-[0.99]"
+                className="flex min-h-[56px] items-center gap-2.5 overflow-hidden rounded-lg bg-[#1A1214] pr-2.5 text-left transition hover:bg-[#24181B] active:scale-[0.99]"
               >
                 <PlaylistCoverGrid
                   artHashes={tile.artHashes}
                   customArtHash={tile.customArtHash}
-                  className="h-[54px] w-[54px]"
+                  className="h-[56px] w-[56px]"
                   rounded="md"
                   iconSize={18}
                   isPlaying={tile.isPlaying}
@@ -371,12 +371,12 @@ export function HomePage() {
                 key={tile.key}
                 type="button"
                 onClick={tile.onClick}
-                className="flex h-[54px] items-center gap-2.5 overflow-hidden rounded-lg bg-[#1A1214] pr-2.5 text-left transition hover:bg-[#24181B] active:scale-[0.99]"
+                className="flex min-h-[56px] items-center gap-2.5 overflow-hidden rounded-lg bg-[#1A1214] pr-2.5 text-left transition hover:bg-[#24181B] active:scale-[0.99]"
               >
                 <TrackArtwork
                   artHash={tile.artHash}
                   mediaType={tile.mediaType}
-                  className="h-[54px] w-[54px] border-0"
+                  className="h-[56px] w-[56px] border-0"
                   rounded="md"
                   iconSize={18}
                   isPlaying={tile.isPlaying}
@@ -557,11 +557,12 @@ export function HomePage() {
                             <button
                               type="button"
                               onClick={() => openChaptersForTrack(track)}
-                              className="flex h-9 w-9 items-center justify-center rounded-full bg-white/5 text-[#A1A1AA] transition hover:bg-white/10 hover:text-white"
+                              className="flex h-9 items-center gap-1 rounded-full bg-white/5 px-2.5 text-[11px] font-semibold text-[#A1A1AA] transition hover:bg-white/10 hover:text-white"
                               title="Chapters & Bookmarks"
-                              aria-label={`Chapters for ${track.title}`}
+                              aria-label={`Open chapters and bookmarks for ${track.title}`}
                             >
-                              <BookOpen size={16} />
+                              <BookOpen size={14} />
+                              <span>Chapters</span>
                             </button>
                             <button
                               type="button"
@@ -614,10 +615,12 @@ export function HomePage() {
                           <button
                             type="button"
                             onClick={() => openChaptersForTrack(book)}
-                            className="flex h-9 w-9 items-center justify-center rounded-full bg-white/5 text-[#A1A1AA] hover:text-white"
-                            aria-label={`Chapters for ${book.title}`}
+                            className="flex h-9 items-center gap-1 rounded-full bg-white/5 px-2.5 text-[11px] font-semibold text-[#A1A1AA] hover:text-white"
+                            title="Chapters & Bookmarks"
+                            aria-label={`Open chapters and bookmarks for ${book.title}`}
                           >
-                            <BookOpen size={16} />
+                            <BookOpen size={14} />
+                            <span>Chapters</span>
                           </button>
                           <button
                             type="button"

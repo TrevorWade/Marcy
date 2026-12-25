@@ -50,7 +50,7 @@ function VerticalBandSlider({
   const pctFromBottom = ((valueDb + 12) / 24) * 100;
 
   return (
-    <div className="flex flex-col items-center gap-1.5 select-none">
+    <div className="flex min-w-[44px] flex-1 flex-col items-center gap-1.5 select-none md:min-w-0">
       <span className="text-[10px] font-semibold tabular-nums text-[#F87171]">
         {valueDb > 0 ? `+${valueDb.toFixed(0)}` : valueDb.toFixed(0)}
       </span>
@@ -100,7 +100,7 @@ function VerticalBandSlider({
             onCommit();
           }
         }}
-        className={`relative flex h-36 w-8 cursor-ns-resize touch-none items-center justify-center rounded-full ${
+        className={`relative flex h-36 w-11 cursor-ns-resize touch-none items-center justify-center rounded-full md:w-8 ${
           disabled ? "opacity-55" : ""
         }`}
       >
@@ -166,6 +166,9 @@ export function AudioSettingsModal() {
   const [draftEq, setDraftEq] = useState<EqConfig>(DEFAULT_EQ);
   const [activePresetName, setActivePresetName] = useState<string | null>(null);
   const [newPresetName, setNewPresetName] = useState("");
+  const [confirmDeletePreset, setConfirmDeletePreset] = useState<string | null>(
+    null
+  );
 
   const eqSyncTimer = useRef<number | null>(null);
   const isDraggingEqRef = useRef(false);
@@ -192,6 +195,7 @@ export function AudioSettingsModal() {
     if (!open) {
       clearPendingEqSync();
       isDraggingEqRef.current = false;
+      setConfirmDeletePreset(null);
     }
     if (open && isAndroid) {
       void refreshBatteryOptimization();
@@ -252,6 +256,7 @@ export function AudioSettingsModal() {
   const speed = playback?.speed ?? 1;
 
   const handleBandChange = (idx: number, db: number) => {
+    setConfirmDeletePreset(null);
     const prev = latestDraftEqRef.current;
     const bandsDb = [...prev.bandsDb];
     bandsDb[idx] = db;
@@ -274,6 +279,7 @@ export function AudioSettingsModal() {
 
   const handleResetFlat = () => {
     clearPendingEqSync();
+    setConfirmDeletePreset(null);
     const next: EqConfig = {
       enabled: true,
       preampDb: 0,
@@ -288,6 +294,7 @@ export function AudioSettingsModal() {
 
   const handleSelectPreset = (preset: EqPreset) => {
     clearPendingEqSync();
+    setConfirmDeletePreset(null);
     const next: EqConfig = {
       enabled: true,
       preampDb: preset.preampDb,
@@ -375,10 +382,18 @@ export function AudioSettingsModal() {
             </div>
 
             {/* Live SVG Curve */}
-            <div className="overflow-hidden rounded-xl border border-[#2A1619] bg-black/70 p-2">
+            <div className="relative flex items-stretch gap-2 overflow-hidden rounded-xl border border-[#2A1619] bg-black/70 p-2">
+              <div
+                aria-hidden="true"
+                className="flex w-7 shrink-0 flex-col justify-between py-1 text-right text-[9px] font-medium tabular-nums text-[#A1A1AA]"
+              >
+                <span>+12</span>
+                <span>0</span>
+                <span>-12</span>
+              </div>
               <svg
                 viewBox={`0 0 ${svgCurve.w} ${svgCurve.h}`}
-                className="h-20 w-full"
+                className="h-20 flex-1"
                 aria-hidden="true"
               >
                 <defs>
@@ -419,7 +434,7 @@ export function AudioSettingsModal() {
             </div>
 
             {/* 10 Vertical Crimson Sliders */}
-            <div className="grid grid-cols-10 gap-1 pt-1">
+            <div className="flex gap-1.5 overflow-x-auto pb-1 pt-1 no-scrollbar md:grid md:grid-cols-10 md:gap-1 md:overflow-visible">
               {EQ_BAND_LABELS.map((label, idx) => (
                 <VerticalBandSlider
                   key={label}
@@ -436,10 +451,19 @@ export function AudioSettingsModal() {
             </div>
 
             {/* Preamp */}
-            <div className="flex items-center gap-3 pt-1">
-              <span className="w-16 shrink-0 text-xs font-semibold text-[#A1A1AA]">
-                Preamp
-              </span>
+            <div className="space-y-1 pt-1">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-[#A1A1AA]">Preamp</span>
+                <span
+                  className={`font-semibold tabular-nums ${
+                    draftEq.preampDb > 0 ? "text-warning-soft" : "text-white"
+                  }`}
+                >
+                  {draftEq.preampDb > 0
+                    ? `+${draftEq.preampDb.toFixed(1)} dB · Headroom`
+                    : `${draftEq.preampDb.toFixed(1)} dB`}
+                </span>
+              </div>
               <input
                 type="range"
                 min={-12}
@@ -467,15 +491,9 @@ export function AudioSettingsModal() {
                 onBlur={() => {
                   isDraggingEqRef.current = false;
                 }}
-                className="marcy-slider flex-1"
+                className="marcy-slider min-h-[32px] w-full"
                 aria-label="Preamp gain"
               />
-              <span className="w-14 text-right text-xs font-semibold tabular-nums text-white">
-                {draftEq.preampDb > 0
-                  ? `+${draftEq.preampDb.toFixed(1)}`
-                  : draftEq.preampDb.toFixed(1)}{" "}
-                dB
-              </span>
             </div>
 
             {/* Presets */}
@@ -484,35 +502,65 @@ export function AudioSettingsModal() {
                 {eqPresets.map((preset) => {
                   const selected = activePresetName === preset.name;
                   return (
-                    <div
+                    <button
                       key={preset.name}
-                      className={`flex items-center rounded-full border text-xs font-semibold transition ${
+                      type="button"
+                      onClick={() => handleSelectPreset(preset)}
+                      className={`min-h-[38px] rounded-full border px-3.5 text-xs font-semibold transition ${
                         selected
                           ? "border-[#EF4444] bg-[#B91C1C] text-white"
                           : "border-[#2A1619] bg-[#161012] text-[#A1A1AA] hover:text-white"
                       }`}
                     >
-                      <button
-                        type="button"
-                        onClick={() => handleSelectPreset(preset)}
-                        className="min-h-[36px] px-3"
-                      >
-                        {preset.name}
-                      </button>
-                      {!preset.isBuiltin && (
-                        <button
-                          type="button"
-                          onClick={() => void deletePreset(preset.name)}
-                          className="flex h-9 w-8 items-center justify-center pr-1 text-white hover:text-[#FCA5A5]"
-                          aria-label={`Delete preset ${preset.name}`}
-                        >
-                          <Trash2 size={12} />
-                        </button>
-                      )}
-                    </div>
+                      {preset.name}
+                    </button>
                   );
                 })}
               </div>
+
+              {(() => {
+                const selectedCustom = eqPresets.find(
+                  (p) => p.name === activePresetName && !p.isBuiltin
+                );
+                if (!selectedCustom) return null;
+                return confirmDeletePreset === selectedCustom.name ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-danger/50 bg-[#1F0C0E] px-3 py-2 text-xs">
+                    <span className="text-danger-soft">
+                      Delete preset &ldquo;{selectedCustom.name}&rdquo;?
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeletePreset(null)}
+                        className="min-h-[34px] rounded-lg border border-[#2A1619] bg-[#161012] px-3 font-semibold text-[#A1A1AA] hover:text-white"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfirmDeletePreset(null);
+                          void deletePreset(selectedCustom.name);
+                        }}
+                        className="min-h-[34px] rounded-lg bg-danger px-3 font-bold text-white hover:bg-[#B91C1C]"
+                      >
+                        Confirm Delete
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeletePreset(selectedCustom.name)}
+                      className="flex min-h-[34px] items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-[#A1A1AA] transition hover:bg-white/5 hover:text-danger-soft"
+                    >
+                      <Trash2 size={13} />
+                      <span>Delete &ldquo;{selectedCustom.name}&rdquo;</span>
+                    </button>
+                  </div>
+                );
+              })()}
 
               <div className="flex gap-2">
                 <input
@@ -535,6 +583,7 @@ export function AudioSettingsModal() {
                       latestDraftEqRef.current.bandsDb
                     );
                     if (ok) {
+                      setConfirmDeletePreset(null);
                       latestPresetRef.current = name;
                       setActivePresetName(name);
                       setNewPresetName("");

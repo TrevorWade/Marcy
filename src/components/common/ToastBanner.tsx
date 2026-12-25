@@ -1,20 +1,28 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { AlertCircle, CheckCircle2, Loader2, X } from "lucide-react";
 import { useMarcyStore } from "../../store/useMarcyStore";
 
 export function ToastBanner() {
   const scanProgress = useMarcyStore((s) => s.scanProgress);
   const notice = useMarcyStore((s) => s.notice);
+  const noticeAction = useMarcyStore((s) => s.noticeAction);
+  const queueOpen = useMarcyStore((s) => s.queueOpen);
   const error = useMarcyStore((s) => s.error);
   const clearBanner = useMarcyStore((s) => s.clearBanner);
+  const [paused, setPaused] = useState(false);
 
   useEffect(() => {
-    if (!notice || error || scanProgress) return;
+    if (!notice || error || scanProgress) {
+      setPaused(false);
+      return;
+    }
+    if (paused) return;
+    const delay = noticeAction ? 6000 : 4500;
     const t = window.setTimeout(() => {
       clearBanner();
-    }, 4500);
+    }, delay);
     return () => window.clearTimeout(t);
-  }, [notice, error, scanProgress, clearBanner]);
+  }, [notice, noticeAction, error, scanProgress, paused, clearBanner]);
 
   if (!scanProgress && !notice && !error) return null;
 
@@ -27,7 +35,13 @@ export function ToastBanner() {
       : 0;
 
   return (
-    <div className="pointer-events-none fixed inset-x-3 bottom-[152px] z-40 flex flex-col gap-2 md:inset-x-auto md:right-6 md:bottom-[104px] md:w-[380px]">
+    <div
+      onMouseEnter={() => setPaused(true)}
+      onMouseLeave={() => setPaused(false)}
+      onFocusCapture={() => setPaused(true)}
+      onBlurCapture={() => setPaused(false)}
+      className="pointer-events-none fixed inset-x-3 bottom-[152px] z-[80] flex flex-col gap-2 md:inset-x-auto md:right-6 md:bottom-[104px] md:w-[380px]"
+    >
       {scanProgress && (
         <div
           role="status"
@@ -80,24 +94,43 @@ export function ToastBanner() {
         </div>
       )}
 
-      {!error && notice && !scanProgress && (
+      {!error && notice && !scanProgress && !(queueOpen && noticeAction) && (
         <div
           role="status"
           aria-live="polite"
           className="pointer-events-auto flex items-center justify-between gap-2 rounded-xl border border-[#2A1619] bg-[#161012]/95 px-3.5 py-1.5 text-xs text-white shadow-2xl backdrop-blur-md"
         >
-          <div className="flex items-center gap-2 truncate">
-            <CheckCircle2 size={15} className="shrink-0 text-[#F87171]" />
+          <div className="flex min-w-0 items-center gap-2">
+            <CheckCircle2 size={15} className="shrink-0 text-success" />
             <span className="truncate">{notice}</span>
           </div>
-          <button
-            type="button"
-            onClick={clearBanner}
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[#A1A1AA] hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EF4444]"
-            aria-label="Dismiss notice"
-          >
-            <X size={15} />
-          </button>
+          <div className="flex shrink-0 items-center gap-1">
+            {noticeAction && (
+              <button
+                type="button"
+                onClick={() => {
+                  const action = noticeAction.onAction;
+                  setPaused(false);
+                  clearBanner();
+                  action();
+                }}
+                className="min-h-[36px] rounded-lg px-2.5 text-xs font-bold text-[#F87171] hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EF4444]"
+              >
+                {noticeAction.label}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setPaused(false);
+                clearBanner();
+              }}
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[#A1A1AA] hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EF4444]"
+              aria-label="Dismiss notice"
+            >
+              <X size={15} />
+            </button>
+          </div>
         </div>
       )}
     </div>

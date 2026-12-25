@@ -27,6 +27,7 @@ import type { TrackRecord } from "../../api/library";
 import { findActiveChapter, formatChapterNum } from "../../utils/chapters";
 import { formatLongDuration, formatSpeed, formatTime } from "../../utils/format";
 import { TrackArtwork } from "../common/TrackArtwork";
+import { SubSheetMiniTransport } from "./SubSheetMiniTransport";
 
 export function ChaptersBookmarksDrawer() {
   const track = useMarcyStore((s) => s.chaptersTrack);
@@ -101,10 +102,27 @@ function ChaptersBookmarksDrawerContent({ track }: { track: TrackRecord }) {
   const remainingAdjustedMs =
     Math.max(0, bookDurationMs - currentPosMs) / Math.max(0.5, effectiveSpeed);
 
-  const activeChapterIdx = useMemo(() => {
-    const found = findActiveChapter(chapters, currentPosMs);
-    return found ? found.index : progress?.chapterIndex ?? 0;
-  }, [chapters, currentPosMs, progress?.chapterIndex]);
+  const activeChapter = useMemo(
+    () => findActiveChapter(chapters, currentPosMs),
+    [chapters, currentPosMs]
+  );
+  const activeChapterIdx = activeChapter
+    ? activeChapter.index
+    : progress?.chapterIndex ?? 0;
+  const activeChapterPct = useMemo(() => {
+    if (!activeChapter || activeChapter.endMs <= activeChapter.startMs) return 0;
+    return Math.min(
+      100,
+      Math.max(
+        0,
+        Math.round(
+          ((currentPosMs - activeChapter.startMs) /
+            (activeChapter.endMs - activeChapter.startMs)) *
+            100
+        )
+      )
+    );
+  }, [activeChapter, currentPosMs]);
 
   const jumpToPosition = async (ms: number) => {
     if (isPlayingThisBook) {
@@ -151,7 +169,16 @@ function ChaptersBookmarksDrawerContent({ track }: { track: TrackRecord }) {
         {/* Header */}
         <header className="shrink-0 border-b border-[#2A1619] p-4 space-y-3">
           <div className="flex items-start justify-between gap-3">
-            <div className="flex min-w-0 items-center gap-3">
+            <button
+              type="button"
+              onClick={() => openChaptersForTrack(null)}
+              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-white hover:bg-white/10 md:hidden"
+              aria-label="Close Chapters Drawer"
+            >
+              <ChevronDown size={24} />
+            </button>
+
+            <div className="flex min-w-0 flex-1 items-center gap-3">
               <TrackArtwork
                 artHash={track.artHash}
                 mediaType="audiobook"
@@ -159,16 +186,27 @@ function ChaptersBookmarksDrawerContent({ track }: { track: TrackRecord }) {
                 rounded="xl"
                 isPlaying={isPlayingThisBook}
               />
-              <div className="min-w-0">
+              <div className="min-w-0 flex-1">
                 <h2 className="truncate text-base font-bold text-white">
                   {track.title}
                 </h2>
-                <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-[#A1A1AA]">
+                <div className="truncate text-xs text-[#A1A1AA]">
+                  {track.artist || "Unknown Author"}
+                </div>
+                <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[#A1A1AA]">
                   <span>{formatSpeed(effectiveSpeed)}</span>
                   <span>·</span>
                   <span className="text-[#F87171]">
-                    {formatLongDuration(remainingAdjustedMs)} left at speed
+                    {formatLongDuration(remainingAdjustedMs)} left
                   </span>
+                  {activeChapter && (
+                    <>
+                      <span>·</span>
+                      <span className="tabular-nums">
+                        Ch. {formatChapterNum(activeChapterIdx)} ({activeChapterPct}%)
+                      </span>
+                    </>
+                  )}
                 </div>
               </div>
             </div>
@@ -176,11 +214,10 @@ function ChaptersBookmarksDrawerContent({ track }: { track: TrackRecord }) {
             <button
               type="button"
               onClick={() => openChaptersForTrack(null)}
-              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[#A1A1AA] hover:bg-white/10 hover:text-white"
+              className="hidden md:flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[#A1A1AA] hover:bg-white/10 hover:text-white"
               aria-label="Close Chapters Drawer"
             >
-              <ChevronDown size={22} className="md:hidden" />
-              <X size={20} className="hidden md:block" />
+              <X size={20} />
             </button>
           </div>
 
@@ -367,6 +404,8 @@ function ChaptersBookmarksDrawerContent({ track }: { track: TrackRecord }) {
             </div>
           )}
         </div>
+
+        <SubSheetMiniTransport />
       </div>
     </div>
   );

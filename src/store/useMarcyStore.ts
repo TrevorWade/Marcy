@@ -152,6 +152,7 @@ interface MarcyState {
   scanProgress: ScanProgressEvent | null;
   scanning: boolean;
   notice: string | null;
+  noticeAction: { label: string; onAction: () => void } | null;
   error: string | null;
 
   // Playback & Queue
@@ -251,7 +252,10 @@ interface MarcyState {
   setQueueSwipeRightEnabled: (enabled: boolean) => void;
   setQueueSwipeLeftEnabled: (enabled: boolean) => void;
   closeAllDrawers: () => void;
-  setNotice: (msg: string | null) => void;
+  setNotice: (
+    msg: string | null,
+    action?: { label: string; onAction: () => void } | null
+  ) => void;
   setError: (msg: string | null) => void;
   clearBanner: () => void;
   appendLog: (line: string) => void;
@@ -464,6 +468,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
     scanProgress: null,
     scanning: false,
     notice: null,
+    noticeAction: null,
     error: null,
 
     playback: null,
@@ -572,6 +577,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
                     evt.skippedCount > 0
                       ? `Imported "${evt.playlistTitle}": ${evt.downloadedCount} new · ${evt.skippedCount} skipped`
                       : `Imported "${evt.playlistTitle}": ${evt.downloadedCount} song(s) ready`,
+                  noticeAction: null,
                 });
               } else if (evt.phase === "cancelled") {
                 void get().refreshLibrary();
@@ -718,7 +724,11 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
     requestPermissions: async () => {
       try {
         const perms = await requestStoragePermissions();
-        set({ permissions: perms, notice: "Storage & notification permissions updated." });
+        set({
+          permissions: perms,
+          notice: "Storage & notification permissions updated.",
+          noticeAction: null,
+        });
       } catch (err) {
         set({ error: errorMessage(err) });
       }
@@ -749,6 +759,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
         set({
           scanning: true,
           notice: `Scanning ${picked.name} (${kind})...`,
+          noticeAction: null,
         });
         const summary = await addAndScanFolder(picked.uri, picked.name, kind);
         await get().refreshLibrary();
@@ -756,6 +767,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           scanning: false,
           scanProgress: null,
           notice: `Scanned "${picked.name}": ${summary.scannedFiles} updated, ${summary.skippedUnchanged} unchanged`,
+          noticeAction: null,
         });
       } catch (err) {
         set({ scanning: false, scanProgress: null, error: errorMessage(err) });
@@ -773,6 +785,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           notice: `Moved "${folder.name}" to ${
             nextKind === "audiobook" ? "Audiobooks" : "Music"
           }.`,
+          noticeAction: null,
         });
       } catch (err) {
         set({ error: errorMessage(err) });
@@ -788,6 +801,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           notice: imageBytes
             ? "Playlist cover updated."
             : "Playlist cover reset to album mosaic.",
+          noticeAction: null,
         });
       } catch (err) {
         set({ error: errorMessage(err) });
@@ -795,7 +809,12 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
     },
 
     rescanAll: async () => {
-      set({ error: null, scanning: true, notice: "Rescanning folders..." });
+      set({
+        error: null,
+        scanning: true,
+        notice: "Rescanning folders...",
+        noticeAction: null,
+      });
       try {
         const summaries = await scanAllFolders();
         await get().refreshLibrary();
@@ -804,6 +823,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           scanning: false,
           scanProgress: null,
           notice: `Rescan complete across ${summaries.length} folder(s) (${updated} updated).`,
+          noticeAction: null,
         });
       } catch (err) {
         set({ scanning: false, scanProgress: null, error: errorMessage(err) });
@@ -811,7 +831,12 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
     },
 
     importMediaStore: async () => {
-      set({ error: null, scanning: true, notice: "Importing Android MediaStore..." });
+      set({
+        error: null,
+        scanning: true,
+        notice: "Importing Android MediaStore...",
+        noticeAction: null,
+      });
       try {
         const summary = await importMediaStoreToLibrary();
         await get().refreshLibrary();
@@ -819,6 +844,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           scanning: false,
           scanProgress: null,
           notice: `MediaStore import complete: ${summary.scannedFiles} indexed.`,
+          noticeAction: null,
         });
       } catch (err) {
         set({ scanning: false, scanProgress: null, error: errorMessage(err) });
@@ -830,7 +856,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
       try {
         await removeFolder(folderId);
         await get().refreshLibrary();
-        set({ notice: "Folder removed from library." });
+        set({ notice: "Folder removed from library.", noticeAction: null });
       } catch (err) {
         set({ error: errorMessage(err) });
       }
@@ -863,6 +889,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
       if (musicTracks.length === 0) {
         set({
           notice: "Add a music folder first to shuffle your library.",
+          noticeAction: null,
           activeRoute: "library",
           libraryTab: "folders",
         });
@@ -1068,7 +1095,11 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
       if (!trimmed) return false;
       try {
         const presets = await saveEqPreset(trimmed, preampDb, bandsDb);
-        set({ eqPresets: presets, notice: `Saved EQ preset "${trimmed}".` });
+        set({
+          eqPresets: presets,
+          notice: `Saved EQ preset "${trimmed}".`,
+          noticeAction: null,
+        });
         return true;
       } catch (err) {
         set({ error: errorMessage(err) });
@@ -1079,7 +1110,11 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
     deletePreset: async (name) => {
       try {
         const presets = await deleteEqPreset(name);
-        set({ eqPresets: presets, notice: `Deleted EQ preset "${name}".` });
+        set({
+          eqPresets: presets,
+          notice: `Deleted EQ preset "${name}".`,
+          noticeAction: null,
+        });
       } catch (err) {
         set({ error: errorMessage(err) });
       }
@@ -1088,7 +1123,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
     enqueueNext: async (track) => {
       try {
         const q = await queueAddNext(asAudioItem(track));
-        set({ queue: q, notice: `Playing next: ${track.title}` });
+        set({ queue: q, notice: `Playing next: ${track.title}`, noticeAction: null });
       } catch (err) {
         set({ error: errorMessage(err) });
       }
@@ -1097,7 +1132,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
     enqueueEnd: async (track) => {
       try {
         const q = await queueAddEnd(asAudioItem(track));
-        set({ queue: q, notice: `Added to queue: ${track.title}` });
+        set({ queue: q, notice: `Added to queue: ${track.title}`, noticeAction: null });
       } catch (err) {
         set({ error: errorMessage(err) });
       }
@@ -1114,9 +1149,53 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
     },
 
     removeQueueItem: async (index) => {
+      const prevQueue = get().queue;
+      const wasUserQueue = prevQueue ? index < prevQueue.userQueue.length : true;
+      const removed = prevQueue
+        ? wasUserQueue
+          ? prevQueue.userQueue[index]
+          : prevQueue.contextQueue[index - prevQueue.userQueue.length]
+        : undefined;
       try {
         const q = await queueRemove(index);
-        set({ queue: q });
+        set({
+          queue: q,
+          notice: removed
+            ? `Removed "${removed.title}" from queue.`
+            : "Removed track from queue.",
+          noticeAction: removed
+            ? {
+                label: "Undo",
+                onAction: () => {
+                  void (async () => {
+                    try {
+                      let nextQ = await queueAddNext(removed);
+                      const total =
+                        nextQ.userQueue.length + nextQ.contextQueue.length;
+                      const target = Math.max(0, Math.min(index, total - 1));
+                      if (wasUserQueue) {
+                        if (target > 0) {
+                          nextQ = await queueReorder(0, target);
+                        }
+                      } else if (nextQ.contextQueue.length > 0) {
+                        const pivot = Math.min(
+                          nextQ.userQueue.length,
+                          total - 1
+                        );
+                        nextQ = await queueReorder(0, pivot);
+                        if (target !== pivot) {
+                          nextQ = await queueReorder(pivot, target);
+                        }
+                      }
+                      set({ queue: nextQ, notice: null, noticeAction: null });
+                    } catch (err) {
+                      set({ error: errorMessage(err) });
+                    }
+                  })();
+                },
+              }
+            : null,
+        });
       } catch (err) {
         set({ error: errorMessage(err) });
       }
@@ -1128,6 +1207,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
         set({
           queue: q,
           notice: title ? `Added to queue: ${title}` : null,
+          noticeAction: null,
         });
       } catch (err) {
         set({ error: errorMessage(err) });
@@ -1137,7 +1217,11 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
     clearUserQueue: async () => {
       try {
         const q = await queueClearUserQueue();
-        set({ queue: q, notice: "Cleared Up Next queue." });
+        set({
+          queue: q,
+          notice: "Cleared Up Next queue.",
+          noticeAction: null,
+        });
       } catch (err) {
         set({ error: errorMessage(err) });
       }
@@ -1438,8 +1522,8 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
         diagnosticsOpen: false,
         spotifyImportOpen: false,
       }),
-    setNotice: (msg) => set({ notice: msg }),
+    setNotice: (msg, action = null) => set({ notice: msg, noticeAction: action }),
     setError: (msg) => set({ error: msg }),
-    clearBanner: () => set({ notice: null, error: null }),
+    clearBanner: () => set({ notice: null, noticeAction: null, error: null }),
   };
 });

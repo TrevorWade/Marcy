@@ -115,8 +115,8 @@ export function Sidebar() {
           <Shuffle size={18} />
           <span>True Shuffle All</span>
           {musicCount > 0 && (
-            <span className="rounded-full bg-black/30 px-2 py-0.5 text-[11px] font-semibold">
-              {musicCount}
+            <span className="text-xs font-medium tabular-nums text-white/75">
+              · {musicCount}
             </span>
           )}
         </button>

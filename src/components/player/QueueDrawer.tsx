@@ -29,6 +29,7 @@ import { useDialogFocusTrap } from "../../hooks/useDialogFocusTrap";
 import { useMarcyStore } from "../../store/useMarcyStore";
 import { formatTime } from "../../utils/format";
 import { TrackArtwork } from "../common/TrackArtwork";
+import { SubSheetMiniTransport } from "./SubSheetMiniTransport";
 
 interface SortableQueueItem {
   id: string;
@@ -66,6 +67,7 @@ function SortableQueueRow({
   } = useSortable({ id: item.id });
 
   const [swipeX, setSwipeX] = useState(0);
+  const [isSwiping, setIsSwiping] = useState(false);
   const touchStartX = useRef<number | null>(null);
   const touchStartY = useRef<number | null>(null);
   const horizontalLock = useRef(false);
@@ -74,6 +76,7 @@ function SortableQueueRow({
   useEffect(() => {
     if (isDragging || anyDragging) {
       setSwipeX(0);
+      setIsSwiping(false);
       touchStartX.current = null;
       touchStartY.current = null;
       horizontalLock.current = false;
@@ -89,6 +92,7 @@ function SortableQueueRow({
     touchStartX.current = null;
     touchStartY.current = null;
     horizontalLock.current = false;
+    setIsSwiping(false);
     setSwipeX(0);
   };
 
@@ -132,6 +136,7 @@ function SortableQueueRow({
         if (!horizontalLock.current) {
           if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) * 1.15) {
             horizontalLock.current = true;
+            setIsSwiping(true);
           } else {
             return;
           }
@@ -160,7 +165,7 @@ function SortableQueueRow({
         resetSwipe();
       }}
       onTouchCancel={resetSwipe}
-      className={`relative overflow-hidden rounded-xl select-none [-webkit-touch-callout:none] ${
+      className={`relative overflow-hidden rounded-xl select-none touch-pan-y [-webkit-touch-callout:none] ${
         isDragging ? "z-20" : ""
       }`}
     >
@@ -186,32 +191,22 @@ function SortableQueueRow({
         </div>
       )}
 
-      {/* Foreground Sliding Row: Trash on Left · Song in Center · 6-dot Drag Handle on Right */}
+      {/* Foreground Sliding Row: Song · Desktop/Fallback Remove · 6-dot Drag Handle */}
       <div
         style={{
           transform: swipeX !== 0 ? `translateX(${swipeX}px)` : undefined,
-          transition: horizontalLock.current ? "none" : "transform 160ms ease",
+          transition: isSwiping ? "none" : "transform 160ms ease",
         }}
-        className={`relative flex min-h-[60px] items-center gap-2 rounded-xl border px-2 py-1.5 transition ${
+        className={`group relative flex min-h-[60px] items-center gap-2 rounded-xl border px-2.5 py-1.5 transition ${
           isDragging
             ? "scale-[1.02] border-[#EF4444] bg-[#241317] shadow-2xl"
             : swipeX > 0
               ? "border-[#991B1B]/70 bg-[#170E10]"
               : swipeX < 0
-                ? "border-[#EF4444]/70 bg-[#190D0F]"
+                ? "border-danger/70 bg-[#190D0F]"
                 : "border-[#2A1619]/70 bg-[#110C0D] hover:bg-[#161012]"
         }`}
       >
-        <button
-          type="button"
-          onClick={() => onRemove(item.unifiedIdx)}
-          className="flex h-11 w-10 shrink-0 items-center justify-center rounded-xl text-[#A1A1AA] hover:bg-white/10 hover:text-[#F87171]"
-          aria-label={`Remove ${item.track.title} from queue`}
-          title="Remove"
-        >
-          <Trash2 size={16} />
-        </button>
-
         <button
           type="button"
           onClick={() => {
@@ -242,6 +237,20 @@ function SortableQueueRow({
 
         <button
           type="button"
+          onClick={() => onRemove(item.unifiedIdx)}
+          className={
+            swipeLeftEnabled
+              ? "sr-only focus:not-sr-only focus:flex md:not-sr-only md:flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-[#A1A1AA] md:opacity-0 transition hover:bg-white/10 hover:text-danger-soft md:group-hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EF4444]"
+              : "flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-[#A1A1AA] transition hover:bg-white/10 hover:text-danger-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EF4444]"
+          }
+          aria-label={`Remove ${item.track.title} from queue`}
+          title="Remove"
+        >
+          <Trash2 size={16} />
+        </button>
+
+        <button
+          type="button"
           data-drag-handle="true"
           {...attributes}
           {...listeners}
@@ -268,6 +277,9 @@ function QueueDrawerContent() {
     (s) => s.queueSwipeRightEnabled
   );
   const queueSwipeLeftEnabled = useMarcyStore((s) => s.queueSwipeLeftEnabled);
+  const notice = useMarcyStore((s) => s.notice);
+  const noticeAction = useMarcyStore((s) => s.noticeAction);
+  const clearBanner = useMarcyStore((s) => s.clearBanner);
 
   const setQueueOpen = useMarcyStore((s) => s.setQueueOpen);
   const jumpToQueueItem = useMarcyStore((s) => s.jumpToQueueItem);
@@ -330,7 +342,7 @@ function QueueDrawerContent() {
     void reorderQueue(fromItem.unifiedIdx, toItem.unifiedIdx);
   };
 
-  const hintParts: string[] = ["Drag ⋮⋮ on right to reorder"];
+  const hintParts: string[] = ["Drag ⋮⋮"];
   if (queueSwipeRightEnabled) hintParts.push("Swipe right: Queue");
   if (queueSwipeLeftEnabled) hintParts.push("Swipe left: Remove");
 
@@ -356,7 +368,7 @@ function QueueDrawerContent() {
           </button>
           <div className="min-w-0 flex-1">
             <h2 className="text-lg font-bold text-white">Queue</h2>
-            <p className="truncate text-[11px] text-[#A1A1AA]">
+            <p className="text-[11px] text-[#A1A1AA] md:hidden">
               {hintParts.join(" · ")}
             </p>
           </div>
@@ -502,6 +514,29 @@ function QueueDrawerContent() {
             </DndContext>
           )}
         </div>
+
+        {notice && noticeAction && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex shrink-0 items-center justify-between gap-2 border-t border-[#2A1619] bg-[#161012] px-4 py-2 text-xs text-white"
+          >
+            <span className="truncate">{notice}</span>
+            <button
+              type="button"
+              onClick={() => {
+                const action = noticeAction.onAction;
+                clearBanner();
+                action();
+              }}
+              className="min-h-[36px] shrink-0 rounded-lg px-3 text-xs font-bold text-[#F87171] hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EF4444]"
+            >
+              {noticeAction.label}
+            </button>
+          </div>
+        )}
+
+        <SubSheetMiniTransport />
       </div>
     </div>
   );

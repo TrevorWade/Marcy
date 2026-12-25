@@ -15,6 +15,7 @@ import {
 import { useDialogFocusTrap } from "../../hooks/useDialogFocusTrap";
 import { useMarcyStore } from "../../store/useMarcyStore";
 import { usePlaybackClockStore } from "../../store/usePlaybackClockStore";
+import { SubSheetMiniTransport } from "./SubSheetMiniTransport";
 
 function sourceBadgeLabel(source: LyricsSource): string {
   switch (source) {
@@ -170,8 +171,8 @@ function LyricsDrawerContent() {
           disabled={!track || loading}
           onClick={() => void fetchLyrics(true)}
           className="flex h-11 w-11 items-center justify-center rounded-full text-[#A1A1AA] hover:bg-white/10 hover:text-white disabled:opacity-40"
-          title="Refresh lyrics from LRCLIB / Local"
-          aria-label="Refresh lyrics"
+          title="Reload lyrics from local .lrc or LRCLIB"
+          aria-label="Reload lyrics"
         >
           <RefreshCw size={18} className={loading ? "animate-spin text-[#EF4444]" : ""} />
         </button>
@@ -244,8 +245,8 @@ function LyricsDrawerContent() {
                           isActive
                             ? "scale-[1.01] text-2xl font-bold text-[#F87171] drop-shadow-[0_0_14px_rgba(239,68,68,0.35)] sm:text-3xl"
                             : isPast
-                              ? "text-xl font-semibold text-white/35 hover:text-white/75 sm:text-2xl"
-                              : "text-xl font-semibold text-white/70 hover:text-white sm:text-2xl"
+                              ? "text-xl font-semibold text-white/55 hover:text-white/85 sm:text-2xl"
+                              : "text-xl font-semibold text-white/75 hover:text-white sm:text-2xl"
                         }`}
                       >
                         {line.text || "♪"}
@@ -286,6 +287,8 @@ function LyricsDrawerContent() {
           </div>
         )}
       </div>
+
+      <SubSheetMiniTransport />
     </div>
   );
 }

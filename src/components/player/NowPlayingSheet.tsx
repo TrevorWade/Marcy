@@ -150,14 +150,7 @@ function NowPlayingSheetContent() {
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setAudioSettingsOpen(true)}
-          className="flex h-11 w-11 items-center justify-center rounded-full text-white transition hover:bg-white/10"
-          aria-label="EQ and Playback Settings"
-        >
-          <SlidersHorizontal size={19} />
-        </button>
+        <div className="h-11 w-11 shrink-0" aria-hidden="true" />
       </header>
 
       {/* Main Content */}
@@ -216,7 +209,7 @@ function NowPlayingSheetContent() {
                 void seek(usingChapterScrub ? chapterStartMs + v : v);
               }}
               style={{ "--marcy-progress": `${progressPct}%` } as CSSProperties}
-              className="marcy-slider min-h-[28px] w-full"
+              className="marcy-slider min-h-[44px] w-full"
               aria-label={
                 usingChapterScrub ? "Seek chapter position" : "Seek track position"
               }
@@ -299,14 +292,21 @@ function NowPlayingSheetContent() {
                 <button
                   type="button"
                   onClick={() => void toggleShuffle()}
-                  className={`flex h-12 w-12 items-center justify-center rounded-full transition ${
+                  className={`relative flex h-12 w-12 items-center justify-center rounded-full transition ${
                     shuffleEnabled
                       ? "text-[#EF4444]"
                       : "text-[#A1A1AA] hover:text-white"
                   }`}
                   aria-label="Shuffle"
+                  aria-pressed={shuffleEnabled}
                 >
                   <Shuffle size={20} />
+                  {shuffleEnabled && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute bottom-1.5 h-1 w-1 rounded-full bg-[#EF4444]"
+                    />
+                  )}
                 </button>
 
                 <button
@@ -346,7 +346,7 @@ function NowPlayingSheetContent() {
                 <button
                   type="button"
                   onClick={() => void cycleRepeat()}
-                  className={`flex h-12 w-12 items-center justify-center rounded-full transition ${
+                  className={`relative flex h-12 w-12 items-center justify-center rounded-full transition ${
                     repeatMode !== "off"
                       ? "text-[#EF4444]"
                       : "text-[#A1A1AA] hover:text-white"
@@ -357,6 +357,12 @@ function NowPlayingSheetContent() {
                     <Repeat1 size={20} />
                   ) : (
                     <Repeat size={20} />
+                  )}
+                  {repeatMode !== "off" && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute bottom-1.5 h-1 w-1 rounded-full bg-[#EF4444]"
+                    />
                   )}
                 </button>
               </>
