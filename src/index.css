@@ -1,24 +1,49 @@
+/**
+ * @file index.css
+ * Global Tailwind v4 entry point, semantic OLED crimson theme tokens, mobile safe-area
+ * utilities, scrollbar styling, and custom range slider appearance.
+ *
+ * Token contract (`@theme`):
+ * - Surface hierarchy: `--color-canvas` (#000000) < `--color-surface` (#110C0D)
+ *   < `--color-surface-elevated` (#161012), framed by `--color-surface-border` (#2A1619).
+ * - Brand accents: `--color-crimson`, `--color-crimson-bright`, `--color-rose-highlight`,
+ *   `--color-rose-soft`.
+ * - Semantic status colors: `--color-warning` / `--color-warning-soft`,
+ *   `--color-danger` / `--color-danger-soft`, `--color-success`.
+ *
+ * Slider CSS variables (set inline by React slider components):
+ * - `--marcy-progress`: fill percentage (default `0%`) for WebKit runnable track gradient.
+ * - `--marcy-fill-color`: active track fill color (default `#ef4444`).
+ */
 @import "tailwindcss";
 
 @theme {
+  /* Core OLED dark surface hierarchy */
   --color-canvas: #000000;
   --color-surface: #110C0D;
   --color-surface-elevated: #161012;
   --color-surface-border: #2A1619;
+
+  /* Crimson / rose brand accents */
   --color-crimson: #991B1B;
   --color-crimson-bright: #B91C1C;
   --color-rose-highlight: #EF4444;
   --color-rose-soft: #F87171;
+
+  /* Semantic status tokens (amber warnings, destructive actions, healthy/complete states) */
   --color-warning: #F59E0B;
   --color-warning-soft: #FBBF24;
   --color-danger: #DC2626;
   --color-danger-soft: #FCA5A5;
   --color-success: #22C55E;
+
+  /* Foreground typography tokens */
   --color-text-primary: #FFFFFF;
   --color-text-muted: #A1A1AA;
 }
 
 @layer base {
+  /* Ensure interactive roles expose pointer cursor consistently across desktop WebView */
   button:not(:disabled),
   [role="button"]:not([aria-disabled="true"]),
   [role="switch"]:not([aria-disabled="true"]),
@@ -46,11 +71,12 @@ body,
 #root {
   height: 100%;
   background-color: #000000;
+  /* Prevent rubber-band pull-to-refresh / overscroll glow inside Tauri WebView */
   overscroll-behavior: none;
   -webkit-tap-highlight-color: transparent;
 }
 
-/* Safe area helpers for mobile notches and Android gesture bars */
+/* Safe area helpers for mobile notches, status bars, and Android gesture navigation bars */
 .pt-safe {
   padding-top: env(safe-area-inset-top, 0px);
 }
@@ -102,6 +128,7 @@ input[type="range"].marcy-slider:disabled {
   opacity: 0.45;
 }
 
+/* WebKit track paints active fill via inline --marcy-progress and --marcy-fill-color vars */
 input[type="range"].marcy-slider::-webkit-slider-runnable-track {
   width: 100%;
   height: 4px;
@@ -132,6 +159,7 @@ input[type="range"].marcy-slider:active::-webkit-slider-thumb {
   background: #f87171;
 }
 
+/* Firefox uses native ::-moz-range-progress instead of linear-gradient */
 input[type="range"].marcy-slider::-moz-range-track {
   height: 4px;
   border-radius: 9999px;

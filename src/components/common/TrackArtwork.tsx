@@ -1,15 +1,40 @@
+/**
+ * @file TrackArtwork.tsx
+ *
+ * Shared cover-art thumbnail component for tracks, albums, audiobooks, and
+ * player chrome across desktop and mobile views.
+ *
+ * Cross-layer connections:
+ * - Resolves `artHash` via `artUrl()` (`src/api/library.ts`), returning
+ *   `http://marcy-art.localhost/<artHash>.jpg` (Tauri custom art protocol).
+ *   `artHash` is null/undefined when embedded artwork is absent.
+ *
+ * Critical invariants:
+ * - Tracks `failedHash` as the exact hash that errored (`failedHash !== artHash`)
+ *   and keys the `<img>` on `artHash` so list virtualization and track changes
+ *   immediately attempt the new URL instead of sticking on a prior failure.
+ */
+
 import { useState } from "react";
 import { BookOpen, Music } from "lucide-react";
 import { artUrl } from "../../api/library";
 import type { MediaType } from "../../api/audio";
 
+/** Props for {@link TrackArtwork}. */
 interface TrackArtworkProps {
+  /** Content-addressed artwork hash; falsy values render the media-type icon fallback. */
   artHash: string | null | undefined;
+  /** Selects the fallback icon (`BookOpen` for `"audiobook"`, `Music` otherwise). */
   mediaType?: MediaType;
+  /** Accessible alt text for the rendered `<img>`. */
   alt?: string;
+  /** Tailwind sizing classes for the outer container (default `"w-12 h-12"`). */
   className?: string;
+  /** Pixel size for the fallback `Music` / `BookOpen` icon. */
   iconSize?: number;
+  /** Border-radius preset mapped via {@link ROUNDED_MAP}. */
   rounded?: "md" | "lg" | "xl" | "2xl" | "full";
+  /** Renders an active crimson border/ring and corner indicator dot when playing. */
   isPlaying?: boolean;
 }
 
@@ -21,6 +46,11 @@ const ROUNDED_MAP: Record<NonNullable<TrackArtworkProps["rounded"]>, string> = {
   full: "rounded-full",
 };
 
+/**
+ * Renders track or audiobook cover art loaded lazily from the `marcy-art`
+ * custom protocol, falling back cleanly to a `BookOpen` or `Music` icon if
+ * `artHash` is missing or the image fails to load.
+ */
 export function TrackArtwork({
   artHash,
   mediaType = "music",
@@ -30,6 +60,8 @@ export function TrackArtwork({
   rounded = "lg",
   isPlaying = false,
 }: TrackArtworkProps) {
+  // Compare against the exact hash that failed so switching tracks clears the
+  // error state without needing a separate useEffect.
   const [failedHash, setFailedHash] = useState<string | null>(null);
   const src = artHash && failedHash !== artHash ? artUrl(artHash) : null;
   const roundCls = ROUNDED_MAP[rounded];

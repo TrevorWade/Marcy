@@ -1,3 +1,30 @@
+/**
+ * Time-synced and plain lyrics drawer (`z-[60]`).
+ *
+ * Layering:
+ * - Renders at `z-[60]` above `NowPlayingSheet` (`z-50`) and below
+ *   `DiagnosticsModal` (`z-[70]`), `CarModeOverlay` (`z-[72]`), and
+ *   `SleepTimerModal` (`z-[76]`).
+ * - Focus trapping and capture-phase `Escape` dismissal are wired via
+ *   `useDialogFocusTrap`.
+ *
+ * Cross-layer callers/consumers:
+ * - Opened via `useMarcyStore.setLyricsOpen(true)` (from `NowPlayingSheet`
+ *   music utility bar).
+ * - Resolves lyrics via `getTrackLyrics` IPC (local `.lrc`, embedded tags,
+ *   LRCLIB online, or cached LRCLIB offline).
+ * - Reads live playback position (`displayPositionMs`, ticked every 100ms) from
+ *   `usePlaybackClockStore` and seeks on line tap via `useMarcyStore.seek`.
+ * - Docks `SubSheetMiniTransport` at the bottom (in-flow `shrink-0` footer).
+ *
+ * Critical invariants:
+ * - `fetchSeqRef` is a monotonically increasing sequence guard preventing stale
+ *   async lyric fetches from overwriting a newer track or manual refresh.
+ * - `programmaticScrollRef` suppresses `onWheel` / `onTouchMove` from clearing
+ *   `autoScroll` during the 350ms smooth-scroll window triggered by line changes.
+ * - `activeLineIdx` uses a linear scan with early `break` (timestamps are
+ *   pre-adjusted for LRC `offsetMs` in `lrc.rs`) and a +150ms lookahead buffer.
+ */
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
@@ -17,6 +44,7 @@ import { useMarcyStore } from "../../store/useMarcyStore";
 import { usePlaybackClockStore } from "../../store/usePlaybackClockStore";
 import { SubSheetMiniTransport } from "./SubSheetMiniTransport";
 
+/** Maps the backend `LyricsSource` discriminant to its compact header badge label. */
 function sourceBadgeLabel(source: LyricsSource): string {
   switch (source) {
     case "localLrc":
@@ -32,12 +60,19 @@ function sourceBadgeLabel(source: LyricsSource): string {
   }
 }
 
+/**
+ * Outer shell that mounts `LyricsDrawerContent` only while `lyricsOpen` is true.
+ */
 export function LyricsDrawer() {
   const open = useMarcyStore((s) => s.lyricsOpen);
   if (!open) return null;
   return <LyricsDrawerContent />;
 }
 
+/**
+ * Active content for the Lyrics drawer (`z-[60]`). Handles synced line lookup,
+ * tap-to-seek, auto-scroll pause/resume on user scrolling, and force-refresh.
+ */
 function LyricsDrawerContent() {
   const playback = useMarcyStore((s) => s.playback);
   const displayPositionMs = usePlaybackClockStore((s) => s.displayPositionMs);
@@ -58,6 +93,10 @@ function LyricsDrawerContent() {
 
   const track = playback?.currentTrack ?? null;
 
+  /**
+   * Fetches lyrics for the current track, guarded by `fetchSeqRef` so slow
+   * responses from an earlier track or superseded request are discarded.
+   */
   const fetchLyrics = async (forceRefresh = false) => {
     if (!track) return;
     const seq = ++fetchSeqRef.current;
@@ -87,6 +126,7 @@ function LyricsDrawerContent() {
     }
   };
 
+  // Cancel any in-flight fetch on track change or unmount by bumping fetchSeqRef.
   useEffect(() => {
     if (!track?.uri) return;
     setLyrics(null);
@@ -97,6 +137,8 @@ function LyricsDrawerContent() {
     };
   }, [track?.uri]);
 
+  // Linear scan with early break over ordered lyric timestamps (ms) to find
+  // the last line at or before playback position + 150ms lookahead.
   const activeLineIdx = useMemo(() => {
     if (!lyrics?.synced || lyrics.lines.length === 0) return -1;
     // lrc.rs already adjusts every line.timeMs by offsetMs during parsing.
@@ -112,6 +154,8 @@ function LyricsDrawerContent() {
     return active;
   }, [lyrics, displayPositionMs]);
 
+  // Smooth-scroll the active synced line to vertical center while temporarily
+  // shielding onWheel/onTouchMove from treating this scroll as manual input.
   useEffect(() => {
     if (!autoScroll || activeLineIdx < 0) return;
     const el = lineRefs.current[activeLineIdx];

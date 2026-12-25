@@ -1,3 +1,25 @@
+/**
+ * @file Sidebar.tsx
+ *
+ * Desktop-only left navigation rail (`hidden md:flex md:w-64`) in Marcy's
+ * responsive shell. Paired with `DesktopPlayerBar` at `md+`; mobile replaces
+ * both with `MiniPlayer` and `BottomNav`.
+ *
+ * Cross-layer connections:
+ * - Reads route, library tab, scan status, EQ enabled flag, track/favorite
+ *   counts, and active Spotify import phase from `useMarcyStore`.
+ * - Dispatches navigation (`setRoute`, `setLibraryTab`, `openLikedSongs`),
+ *   global actions (`shuffleAllMusic`, `rescanAll`), and modal triggers
+ *   (`setSpotifyImportOpen`, `setAudioSettingsOpen`, `setDiagnosticsOpen`).
+ * - Mounted directly by `App.tsx`.
+ *
+ * Critical invariants:
+ * - Primary nav route order mirrors mobile (`Home`, `Search`, `Library`),
+ *   while `Browse Library` exposes Liked Songs plus all `LibraryTab` views.
+ * - Because `openLikedSongs()` keeps `libraryTab` unchanged, the `playlists`
+ *   shortcut explicitly excludes `selectedLikedSongs` from its active highlight.
+ */
+
 import {
   Activity,
   BookOpen,
@@ -22,6 +44,11 @@ import {
   useMarcyStore,
 } from "../../store/useMarcyStore";
 
+/**
+ * Persistent desktop sidebar with primary routes, `True Shuffle All` CTA,
+ * Spotify importer entry point, library shortcuts, EQ/speed launcher,
+ * folder rescan button, and audio/car diagnostics trigger.
+ */
 export function Sidebar() {
   const activeRoute = useMarcyStore((s) => s.activeRoute);
   const libraryTab = useMarcyStore((s) => s.libraryTab);
@@ -41,6 +68,8 @@ export function Sidebar() {
   const setDiagnosticsOpen = useMarcyStore((s) => s.setDiagnosticsOpen);
   const setSpotifyImportOpen = useMarcyStore((s) => s.setSpotifyImportOpen);
   const spotifyImportProgress = useMarcyStore((s) => s.spotifyImportProgress);
+  // Treat resolving/downloading/scanning as active so the sidebar button
+  // indicates background import work even when SpotifyImportModal is closed.
   const importingSpotify = Boolean(
     spotifyImportProgress &&
       ["resolving", "downloading", "scanning"].includes(
@@ -172,6 +201,8 @@ export function Sidebar() {
             )}
           </button>
           {libraryShortcuts.map(({ id, label, icon: Icon }) => {
+            // Exclude selectedLikedSongs from the Playlists highlight because
+            // Liked Songs is entered with libraryTab left on "playlists".
             const active =
               activeRoute === "library" &&
               libraryTab === id &&

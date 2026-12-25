@@ -1,16 +1,31 @@
+/**
+ * @file playlists.ts
+ * Pure client-side helper that derives automatic folder-backed playlists from imported
+ * music folders.
+ *
+ * Consumers: Library and Home playlist views that render music folders as playlists alongside
+ * user-created playlists (`UserPlaylistSummary`).
+ */
 import type { FolderRecord, TrackRecord } from "../api/library";
 
+/** Synthesized playlist view model backed by a single `kind === "music"` library folder. */
 export interface FolderPlaylist {
   folder: FolderRecord;
+  /** Tracks belonging to `folder` filtered to `mediaType === "music"`. */
   tracks: TrackRecord[];
+  /** Sum of track durations in milliseconds (`ms`). */
   totalDurationMs: number;
+  /** Up to 4 deduplicated cover-art hashes used to build a 2x2 mosaic when no custom art is set. */
   artHashes: string[];
+  /** User-uploaded custom cover art hash from the folder record, or `null` to show the mosaic. */
   customArtHash: string | null;
 }
 
 /**
  * Derives automatic Spotify-style Playlists from each imported Music folder
  * ("Chill", "Everything Burrito", etc.), leaving Songs, Albums, and Artists untouched.
+ *
+ * Non-music folders (`kind !== "music"`) and audiobook tracks are excluded.
  */
 export function deriveFolderPlaylists(
   folders: FolderRecord[],

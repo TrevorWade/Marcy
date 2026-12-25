@@ -1,3 +1,33 @@
+/**
+ * Full-screen Now Playing sheet (`z-50`) for both music tracks and audiobooks.
+ *
+ * Layering:
+ * - Renders at `z-50` below secondary sheets (`AudioSettingsModal`, `QueueDrawer`,
+ *   `ChaptersBookmarksDrawer`, `LyricsDrawer` at `z-[60]`), `DiagnosticsModal`
+ *   (`z-[70]`), `CarModeOverlay` (`z-[72]`), and `SleepTimerModal` (`z-[76]`).
+ * - Focus trapping and capture-phase `Escape` dismissal are wired via
+ *   `useDialogFocusTrap` inside `NowPlayingSheetContent`.
+ *
+ * Cross-layer callers/consumers:
+ * - Reads transport/queue/library state from `useMarcyStore`, high-frequency
+ *   playback position (`displayPositionMs`, ticked every 100ms) from
+ *   `usePlaybackClockStore`, and sleep timer state from `useSleepTimerStore`.
+ * - Quick-bookmark writes directly via `addBookmark` IPC helper.
+ *
+ * Audiobook vs. music control switching (`track?.mediaType === "audiobook"`):
+ * - Scrubber: audiobooks with embedded chapters scrub within the active chapter
+ *   bounds (`chapterStartMs..chapterEndMs`) with a chapter-jump link; otherwise
+ *   the scrubber spans full track duration (`ms`).
+ * - Primary transport: audiobooks show `-15s / Prev Chapter / Play-Pause / Next Chapter / +30s`;
+ *   music shows `Shuffle / Prev / Play-Pause / Next / Repeat`.
+ * - Utility bar: audiobooks show inline Speed Popover toggle, Quick Bookmark,
+ *   Sleep Timer, Chapters, and Queue; music shows EQ (`AudioSettingsModal`),
+ *   Sleep Timer, Queue, and Lyrics.
+ *
+ * Critical invariants:
+ * - Downward swipe-to-dismiss (`> 76px`) ignores `touchStart` on `<input>`
+ *   elements so dragging the scrubber range never closes the sheet.
+ */
 import { type CSSProperties, useEffect, useMemo, useRef, useState } from "react";
 import {
   BookmarkPlus,
@@ -40,12 +70,22 @@ import {
 import { formatLongDuration, formatSpeed, formatTime } from "../../utils/format";
 import { TrackArtwork } from "../common/TrackArtwork";
 
+/**
+ * Outer shell that mounts `NowPlayingSheetContent` only while `nowPlayingOpen`
+ * is true, keeping `usePlaybackClockStore` and `useDialogFocusTrap` unmounted
+ * when closed.
+ */
 export function NowPlayingSheet() {
   const open = useMarcyStore((s) => s.nowPlayingOpen);
   if (!open) return null;
   return <NowPlayingSheetContent />;
 }
 
+/**
+ * Active content for the Now Playing sheet (`z-50`). Isolates 100ms
+ * `displayPositionMs` clock subscriptions and local `speedPopoverOpen` state to
+ * the open lifecycle of the sheet.
+ */
 function NowPlayingSheetContent() {
   const playback = useMarcyStore((s) => s.playback);
   const currentChapters = useMarcyStore((s) => s.currentChapters);
@@ -89,6 +129,7 @@ function NowPlayingSheetContent() {
   const track = playback?.currentTrack ?? null;
   const isBook = track?.mediaType === "audiobook";
 
+  // Reset the inline audiobook speed popover whenever the active track changes.
   useEffect(() => {
     setSpeedPopoverOpen(false);
   }, [track?.uri]);
@@ -112,9 +153,11 @@ function NowPlayingSheetContent() {
   const upNextCount =
     (queue?.userQueue.length ?? 0) + (queue?.contextQueue.length ?? 0);
   const speed = playback?.speed ?? 1;
+  // Wall-clock remaining audiobook time adjusted for current playback speed (ms).
   const remainingBookAtSpeedMs =
     Math.max(0, totalBookDur - displayPositionMs) / Math.max(0.5, speed);
 
+  /** Persists a bookmark at the current floored `displayPositionMs` with chapter label context. */
   const handleQuickBookmark = async () => {
     if (!trackRecord) return;
     const chLabel = activeChapter
@@ -163,6 +206,7 @@ function NowPlayingSheetContent() {
       aria-modal="true"
       aria-label="Now Playing"
       onTouchStart={(e) => {
+        // Ignore range scrubber touches so horizontal seeks cannot trigger sheet dismiss.
         const target = e.target as HTMLElement | null;
         if (target?.tagName === "INPUT") {
           touchStartY.current = null;
@@ -318,7 +362,7 @@ function NowPlayingSheetContent() {
             </div>
           </div>
 
-          {/* Primary Transport Bar */}
+          {/* Primary Transport Bar: Audiobook (-15s / Prev Ch / Play-Pause / Next Ch / +30s) vs Music (Shuffle / Prev / Play-Pause / Next / Repeat) */}
           <div className="flex items-center justify-between">
             {isBook ? (
               <>
@@ -460,7 +504,7 @@ function NowPlayingSheetContent() {
             )}
           </div>
 
-          {/* Inline Speed Popover (Audiobooks) */}
+          {/* Inline Speed Popover (Audiobooks only): 0.05x steppers, presets, and link to AudioSettingsModal */}
           {isBook && speedPopoverOpen && (
             <div
               id="marcy-speed-popover"
@@ -534,7 +578,7 @@ function NowPlayingSheetContent() {
             </div>
           )}
 
-          {/* Clean Single-Line Utility Bar */}
+          {/* Single-Line Utility Bar: Audiobook (Speed / Mark / Timer / Chapters / Queue) vs Music (EQ / Timer / Queue / Lyrics) */}
           {isBook ? (
             <div className="flex items-center justify-between pt-1">
               <button

@@ -1,3 +1,39 @@
+/**
+ * @file SpotifyImportModal.tsx
+ *
+ * Modal dialog for importing and resyncing Spotify playlists, albums, and
+ * tracks via `spotDL`. Adapts to platform:
+ * - Android (`isAndroid === true`): displays a 3-step guide explaining how to
+ *   download playlists on desktop (Marcy Desktop or spotDL) and import the
+ *   transferred folder via `addFolder("music")`.
+ * - Desktop (`isAndroid === false`): provides one-click spotDL/FFmpeg setup,
+ *   clipboard-first `Paste & Import`, debounced oEmbed URL preview, live
+ *   progress/log/filterable track activity UI, previously imported playlist
+ *   resync, format/folder/API settings, and clean spotDL uninstall.
+ *
+ * Cross-layer connections & Tauri events:
+ * - Invokes IPC helpers in `src/api/importer.ts` (`checkImporterStatus`,
+ *   `installImporterTools`, `uninstallImporterTools`, `saveImporterSettings`,
+ *   `previewSpotifyUrl`, `startSpotifyImport`, `cancelSpotifyImport`,
+ *   `readClipboardText`) and `pickFolder` from `src/api/audio.ts`.
+ * - Live progress events are NOT subscribed directly inside this modal:
+ *   `useMarcyStore.init()` attaches `onSpotifySetupProgress`
+ *   (`marcy://spotify-setup-progress`) and `onSpotifyImportProgress`
+ *   (`marcy://spotify-import-progress`) with a `cancelled` cleanup flag for
+ *   React StrictMode / async teardown safety, then streams events into
+ *   `spotifySetupProgress`, `spotifyImportProgress`, `spotifyImportEvents`
+ *   (newest-first, capped at 1000), and `spotifyImportLogs` (capped at 150).
+ * - Uses `useDialogFocusTrap` for keyboard Tab trapping and Escape dismissal.
+ *
+ * Critical invariants:
+ * - Mounted at `z-[70]` — above `z-[60]` drawers, below `CarModeOverlay`
+ *   (`z-[72]`), `TrackActionMenu` (`z-[75]`), `SleepTimerModal` (`z-[76]`),
+ *   and `ToastBanner` (`z-[80]`).
+ * - `previewSeqRef` monotonic sequence guard + `clearTimeout` cleanup prevent
+ *   stale debounced `previewSpotifyUrl` responses from overwriting newer input
+ *   or updating state after close/re-run under React StrictMode.
+ */
+
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
@@ -47,6 +83,11 @@ const SPOTDL_GITHUB_URL = "https://github.com/spotDL/spotify-downloader";
 const AUDIO_FORMATS: ImporterAudioFormat[] = ["mp3", "m4a", "flac", "ogg"];
 type EventFilter = "all" | "downloaded" | "skipped" | "failed";
 
+/**
+ * Fast client-side check for supported Spotify HTTP(S) share links, short
+ * links (`spotify.link`, `spoti.fi`), and `spotify:` URIs before invoking
+ * the backend oEmbed preview IPC.
+ */
 function looksLikeSpotifyInput(raw: string): boolean {
   const s = raw.trim().toLowerCase();
   return (
@@ -59,6 +100,11 @@ function looksLikeSpotifyInput(raw: string): boolean {
   );
 }
 
+/**
+ * Renders the Spotify Importer modal (`z-[70]`). Returns `null` when
+ * `spotifyImportOpen` is false; live import state persists in `useMarcyStore`
+ * so closing the modal does not cancel an active download job.
+ */
 export function SpotifyImportModal() {
   const open = useMarcyStore((s) => s.spotifyImportOpen);
   const isAndroid = useMarcyStore((s) => s.isAndroid);
@@ -114,6 +160,8 @@ export function SpotifyImportModal() {
   });
   const [savingSettings, setSavingSettings] = useState(false);
 
+  // Monotonic token guarding async oEmbed preview responses against races
+  // and StrictMode double-invocations.
   const previewSeqRef = useRef(0);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   useDialogFocusTrap(open, dialogRef, () => setSpotifyImportOpen(false));
@@ -132,7 +180,10 @@ export function SpotifyImportModal() {
     }
   }, [open, spotifyImports.length]);
 
-  // Debounced URL preview while typing/pasting
+  // Debounced (350 ms) URL preview while typing/pasting on desktop.
+  // Each effect run increments previewSeqRef and clears its pending timer on
+  // cleanup (including modal close and React StrictMode remounts) so stale
+  // previewSpotifyUrl IPC responses cannot overwrite current state.
   useEffect(() => {
     if (!open || isAndroid) return;
     const trimmed = urlInput.trim();
@@ -178,6 +229,7 @@ export function SpotifyImportModal() {
     return tracks.filter((t) => t.folderId === fid && t.mediaType === "music");
   }, [tracks, spotifyImportProgress?.folderId]);
 
+  // Reset activity list filter and pagination window whenever a new job starts.
   useEffect(() => {
     setEventFilter("all");
     setVisibleEventsCount(100);
@@ -201,6 +253,8 @@ export function SpotifyImportModal() {
       )
   );
 
+  // Cap active download bar at 98% until backend enters "scanning" or "done"
+  // so the bar does not look finished while the last track/scan is completing.
   const progressPct = (() => {
     if (!spotifyImportProgress) return 0;
     if (
@@ -247,6 +301,10 @@ export function SpotifyImportModal() {
     }
   };
 
+  /**
+   * Uninstalls Marcy-managed spotDL/FFmpeg binaries and resets importer state,
+   * while leaving downloaded music files in the user's library intact.
+   */
   const handleUninstallTools = async () => {
     setLocalError(null);
     setUninstallSummary(null);
@@ -291,6 +349,10 @@ export function SpotifyImportModal() {
     }
   };
 
+  /**
+   * Reads clipboard text via WebView clipboard API first, falling back to the
+   * Rust `read_clipboard_text` IPC helper when WebView denies permission.
+   */
   const readAnyClipboard = async (): Promise<string> => {
     try {
       if (navigator.clipboard?.readText) {
@@ -303,6 +365,11 @@ export function SpotifyImportModal() {
     return (await readClipboardText()).trim();
   };
 
+  /**
+   * Resolves a Spotify URL to its canonical form via `previewSpotifyUrl`, then
+   * starts a background import job. Progress streams back via `useMarcyStore`'s
+   * `marcy://spotify-import-progress` listener.
+   */
   const triggerImport = async (rawUrl: string) => {
     const clean = rawUrl.trim();
     if (!clean) {
@@ -322,6 +389,10 @@ export function SpotifyImportModal() {
     }
   };
 
+  /**
+   * One-click workflow: verifies spotDL/FFmpeg readiness, prefers a Spotify
+   * link from the clipboard over the text input, and starts importing.
+   */
   const handlePasteAndImport = async () => {
     setLocalError(null);
     let status = importerStatus;

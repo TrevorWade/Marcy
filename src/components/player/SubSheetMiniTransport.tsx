@@ -1,3 +1,26 @@
+/**
+ * Compact playback control footer docked inside secondary player sheets.
+ *
+ * Layering & placement:
+ * - Uses no `z-*` class; renders as an in-flow `shrink-0` footer inside the
+ *   flex column of `QueueDrawer`, `ChaptersBookmarksDrawer`, and `LyricsDrawer`
+ *   (all of which live at `z-[60]`).
+ *
+ * Cross-layer callers/consumers:
+ * - Consumed by `QueueDrawer`, `ChaptersBookmarksDrawer`, and `LyricsDrawer`.
+ * - Reads high-frequency `displayPositionMs` (ticked every 100ms in
+ *   `useMarcyStore.ts`) from `usePlaybackClockStore` so only this lightweight
+ *   transport bar (and other clock subscribers) re-render on each tick, keeping
+ *   parent lists/drawers isolated from 10Hz clock updates.
+ * - Reads `playback` and `tracksByUri`, and invokes `togglePlayPause`, `next`,
+ *   `previous`, and `skipBy` from `useMarcyStore`.
+ *
+ * Audiobook vs. music switching:
+ * - Audiobooks render `-15s` / `+30s` skip buttons; music renders `Previous` /
+ *   `Next` track buttons.
+ * - Top 2px progress bar animates GPU-composited `transform: scaleX(...)` rather
+ *   than layout width.
+ */
 import {
   Pause,
   Play,
@@ -11,6 +34,13 @@ import { usePlaybackClockStore } from "../../store/usePlaybackClockStore";
 import { formatTime } from "../../utils/format";
 import { TrackArtwork } from "../common/TrackArtwork";
 
+/**
+ * Docked mini transport bar shown at the bottom of secondary `z-[60]` sheets
+ * whenever a track is loaded. Returns `null` when `playback.currentTrack` is absent.
+ *
+ * Subscribes directly to `usePlaybackClockStore` to isolate 100ms playback
+ * position ticks from the surrounding drawer list.
+ */
 export function SubSheetMiniTransport() {
   const playback = useMarcyStore((s) => s.playback);
   const tracksByUri = useMarcyStore((s) => s.tracksByUri);

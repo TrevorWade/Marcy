@@ -1,3 +1,29 @@
+/**
+ * @file DesktopPlayerBar.tsx
+ *
+ * Desktop-only bottom transport bar (`hidden md:grid h-[88px]`) in Marcy's
+ * responsive shell. Paired with `Sidebar` at `md+`; mobile replaces both
+ * with `MiniPlayer` and `BottomNav`.
+ *
+ * Cross-layer connections:
+ * - Reads structural playback state, chapters, queue counts, track metadata,
+ *   and favorites from `useMarcyStore`.
+ * - Subscribes to `displayPositionMs` from `usePlaybackClockStore` (updated on
+ *   a 100 ms interval by `useMarcyStore.init()`) to isolate high-frequency
+ *   scrubber/time ticks from the rest of the app shell.
+ * - Reads `mode` / `remainingSec` and opens the sleep timer modal via
+ *   `useSleepTimerStore`.
+ * - Opens `TrackActionMenu`, `NowPlaying`, `LyricsDrawer`, `QueueDrawer`,
+ *   `ChaptersBookmarksDrawer`, and `AudioSettingsModal` through store actions.
+ *
+ * Critical invariants:
+ * - For audiobooks with an active chapter, the scrubber and elapsed/remaining
+ *   readouts operate in chapter-relative milliseconds (`chStart`..`chEnd`),
+ *   converting back to absolute track ms (`chStart + v`) when calling `seek()`.
+ * - `--marcy-progress` CSS custom property drives the filled slider track
+ *   percentage for both seek and volume sliders.
+ */
+
 import { type CSSProperties, useMemo } from "react";
 import {
   BookOpen,
@@ -28,12 +54,19 @@ import { findActiveChapter, formatChapterDisplay } from "../../utils/chapters";
 import { formatSpeed, formatTime } from "../../utils/format";
 import { TrackArtwork } from "../common/TrackArtwork";
 
+/**
+ * Three-column desktop transport bar: active track info & actions (left),
+ * shuffle/skip/play/repeat controls & scrubber (center), and chapters/lyrics/
+ * queue/sleep/EQ/volume utilities (right).
+ */
 export function DesktopPlayerBar() {
   const playback = useMarcyStore((s) => s.playback);
   const currentChapters = useMarcyStore((s) => s.currentChapters);
   const queue = useMarcyStore((s) => s.queue);
   const tracksByUri = useMarcyStore((s) => s.tracksByUri);
   const favoriteTrackIds = useMarcyStore((s) => s.favoriteTrackIds);
+  // Subscribe to the isolated clock store so 100 ms position ticks only
+  // re-render clock consumers instead of the full useMarcyStore tree.
   const displayPositionMs = usePlaybackClockStore((s) => s.displayPositionMs);
   const sleepMode = useSleepTimerStore((s) => s.mode);
   const sleepRemainingSec = useSleepTimerStore((s) => s.remainingSec);
@@ -68,6 +101,8 @@ export function DesktopPlayerBar() {
   const shuffleEnabled =
     queue?.shuffleEnabled ?? playback?.shuffleEnabled ?? false;
   const repeatMode = queue?.repeatMode ?? playback?.repeatMode ?? "off";
+  // Prefer live playback snapshot duration; fall back to indexed track metadata
+  // before the backend reports a duration for the newly loaded file.
   const dur =
     (playback?.durationMs ?? 0) > 0
       ? playback!.durationMs
@@ -81,6 +116,9 @@ export function DesktopPlayerBar() {
   const eqEnabled = Boolean(playback?.eq.enabled);
   const volume = playback?.volume ?? 1;
 
+  // When an audiobook has chapters, scope the scrubber to the active chapter
+  // (0..chDur) and display remaining chapter time as a negative countdown.
+  // onChange maps the slider value back to track-absolute ms via `chStart + v`.
   const usingChapterScrub = Boolean(isBook && activeChapter);
   const chStart = activeChapter?.startMs ?? 0;
   const chEnd =

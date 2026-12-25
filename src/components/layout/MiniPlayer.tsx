@@ -1,3 +1,26 @@
+/**
+ * @file MiniPlayer.tsx
+ *
+ * Mobile-only compact now-playing bar (`md:hidden`) anchored immediately above
+ * `BottomNav`. Desktop (`md+`) renders `DesktopPlayerBar` instead.
+ *
+ * Cross-layer connections:
+ * - Reads structural playback state (`playback`, `currentChapters`, `tracksByUri`)
+ *   and actions (`setNowPlayingOpen`, `togglePlayPause`, `nextChapter`,
+ *   `previousChapter`) from `useMarcyStore`.
+ * - Subscribes to `displayPositionMs` from `usePlaybackClockStore` (driven on a
+ *   100 ms interval by `useMarcyStore.init()`) so high-frequency progress ticks
+ *   do not trigger re-renders across the rest of the app shell.
+ * - Uses `findActiveChapter` / `formatChapterDisplay` for audiobook progress
+ *   and subtitle formatting.
+ *
+ * Critical invariants:
+ * - Horizontal swipe (> 40 px, dominant axis) skips track/chapter; upward swipe
+ *   (< -28 px) opens full-screen Now Playing.
+ * - `swipedRef` suppresses the trailing synthetic button click after a swipe
+ *   gesture so a skip swipe does not also open the Now Playing sheet.
+ */
+
 import { useMemo, useRef } from "react";
 import { Pause, Play, SkipForward } from "lucide-react";
 import { useMarcyStore } from "../../store/useMarcyStore";
@@ -5,6 +28,11 @@ import { usePlaybackClockStore } from "../../store/usePlaybackClockStore";
 import { findActiveChapter, formatChapterDisplay } from "../../utils/chapters";
 import { TrackArtwork } from "../common/TrackArtwork";
 
+/**
+ * Compact mobile transport bar showing active track/chapter artwork, title,
+ * play/pause, next skip, swipe gestures, and a chapter- or track-scoped
+ * progress hairline. Returns `null` when nothing is loaded.
+ */
 export function MiniPlayer() {
   const playback = useMarcyStore((s) => s.playback);
   const currentChapters = useMarcyStore((s) => s.currentChapters);
@@ -15,6 +43,8 @@ export function MiniPlayer() {
   const nextChapter = useMarcyStore((s) => s.nextChapter);
   const previousChapter = useMarcyStore((s) => s.previousChapter);
 
+  // Touch gesture origin and suppression flag to prevent a swipe from also
+  // firing the main button's onClick handler on release.
   const touchStartX = useRef<number | null>(null);
   const touchStartY = useRef<number | null>(null);
   const swipedRef = useRef(false);
@@ -33,6 +63,8 @@ export function MiniPlayer() {
   const artHash = tracksByUri[track.uri]?.artHash ?? null;
   const totalDur = playback.durationMs > 0 ? playback.durationMs : track.durationMs;
 
+  // For audiobooks with chapter markers, progress tracks the current chapter
+  // rather than the entire multi-hour file.
   let pct = 0;
   if (isBook && activeChapter && activeChapter.endMs > activeChapter.startMs) {
     const chLen = activeChapter.endMs - activeChapter.startMs;
@@ -130,6 +162,7 @@ export function MiniPlayer() {
           </div>
         </div>
 
+        {/* GPU-composited scaleX avoids layout thrashing on 100 ms playback clock ticks */}
         <div className="h-[2px] w-full bg-white/15">
           <div
             className="h-full w-full origin-left bg-[#EF4444] transition-transform duration-100"

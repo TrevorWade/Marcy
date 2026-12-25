@@ -1,3 +1,34 @@
+/**
+ * @file useMarcyStore.ts
+ * Central Zustand application store coordinating navigation history, overlays/drawers,
+ * Tauri IPC playback/queue/library/importer state, permissions, and notifications.
+ *
+ * Cross-layer callers/consumers:
+ * - Initialized once by `App.tsx` (`init()`), which returns a StrictMode-safe teardown callback.
+ * - Subscribes to Tauri events from `src/api/audio.ts`, `src/api/queue.ts`,
+ *   `src/api/library.ts`, and `src/api/importer.ts`:
+ *   - `marcy://playback-state`, `marcy://audio-event`
+ *   - `marcy://queue-updated`
+ *   - `marcy://scan-progress`, `marcy://library-updated`
+ *   - `marcy://spotify-setup-progress`, `marcy://spotify-import-progress`
+ * - Delegates high-frequency 100 ms playhead interpolation to `usePlaybackClockStore` so this
+ *   store does not re-render unrelated views ten times per second.
+ * - Coordinates with `useSleepTimerStore` in `handleBack()` and `closeAllDrawers()`.
+ *
+ * Critical concurrency & rollback invariants:
+ * - `refreshLibrarySeq`: discards out-of-order `refreshLibrary()` responses.
+ * - `seekSeq`: prevents stale `player_seek` completions (or track-change races) from overwriting
+ *   newer seeks or error rollbacks (`setAnchor(fallbackPos, ..., true)`).
+ * - `playlistMutationSeq`: monotonic counter bumped when tracks are added/removed in a user
+ *   playlist so open playlist views know to refetch their track list.
+ * - `searchFocusSeq`: monotonic counter bumped by `focusSearch()` so `SearchPage` focuses input.
+ * - `loadedChaptersUri`: avoids refetching chapters on repeated snapshots for the same track.
+ * - `cancelled` flag in `init()`: detaches listeners resolved after unmount (React StrictMode).
+ *
+ * Units contract:
+ * - All positions, durations, seeks, skips, and crossfades are in milliseconds (`ms`).
+ * - `volume` / `lastNonZeroVolume` are linear scalars in `[0, 1]`; EQ gains are in `dB`.
+ */
 import { create } from "zustand";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import {
@@ -102,7 +133,9 @@ import {
   queueShuffleAll,
 } from "../api/queue";
 
+/** Top-level navigation route rendered in `<main>`. */
 export type AppRoute = "home" | "search" | "library";
+/** Active sub-tab within `LibraryPage`. */
 export type LibraryTab =
   | "playlists"
   | "songs"
@@ -111,6 +144,7 @@ export type LibraryTab =
   | "audiobooks"
   | "folders";
 
+/** Serializable navigation frame stored in `navHistory` (capped at 30 entries) for back traversal. */
 export interface NavSnapshot {
   activeRoute: AppRoute;
   libraryTab: LibraryTab;
@@ -131,6 +165,7 @@ interface MarcyState {
   selectedUserPlaylistId: number | null;
   selectedLikedSongs: boolean;
   navHistory: NavSnapshot[];
+  /** Monotonic counter bumped on `focusSearch()` so `SearchPage` focuses its input element. */
   searchFocusSeq: number;
 
   nowPlayingOpen: boolean;
@@ -155,6 +190,7 @@ interface MarcyState {
   // Library
   folders: FolderRecord[];
   tracks: TrackRecord[];
+  /** URI-indexed lookup cache rebuilt on every `refreshLibrary()` for O(1) track resolution. */
   tracksByUri: Record<string, TrackRecord>;
   artists: ArtistSummary[];
   albums: AlbumSummary[];
@@ -162,6 +198,10 @@ interface MarcyState {
   recentlyPlayed: TrackRecord[];
   favoriteTrackIds: Record<number, true>;
   userPlaylists: UserPlaylistSummary[];
+  /**
+   * Monotonic counter incremented when a track is successfully added to or removed from a user
+   * playlist; playlist detail views observe this counter to trigger track-list refetches.
+   */
   playlistMutationSeq: number;
   spotifyImports: SpotifyImportRecord[];
   importerStatus: ImporterStatus | null;
@@ -188,8 +228,15 @@ interface MarcyState {
   queueSwipeLeftEnabled: boolean;
 
   // Lifecycle & Library actions
+  /**
+   * Initializes Tauri event subscriptions, hydrates backend state, registers Android focus
+   * battery-exemption checks, and starts the 100 ms `usePlaybackClockStore` ticker.
+   * Returns a teardown function safe for React StrictMode double-mount cleanup.
+   */
   init: () => () => void;
+  /** Reloads all library aggregates from SQLite with `refreshLibrarySeq` stale-response protection. */
   refreshLibrary: () => Promise<void>;
+  /** Best-effort background refresh for Home recent audiobooks and recently played tracks. */
   refreshHomeRecents: () => Promise<void>;
   refreshPermissions: () => Promise<void>;
   requestPermissions: () => Promise<void>;
@@ -251,7 +298,12 @@ interface MarcyState {
   previous: () => Promise<void>;
   nextChapter: () => Promise<void>;
   previousChapter: () => Promise<void>;
+  /**
+   * Seeks to `positionMs` (`ms`) with a 450 ms optimistic clock update and `seekSeq` race guard.
+   * Rolls the clock back to the last authoritative `playback.positionMs` if the IPC fails.
+   */
   seek: (positionMs: number) => Promise<void>;
+  /** Relative seek by `deltaMs` (`ms`), clamped to `[0, durationMs]` when duration is known. */
   skipBy: (deltaMs: number) => Promise<void>;
   setVolume: (volume: number) => Promise<void>;
   toggleMute: () => Promise<void>;
@@ -283,6 +335,11 @@ interface MarcyState {
   openArtist: (artistName: string) => void;
   openPlaylist: (folderId: number) => void;
   clearDrilldown: () => void;
+  /**
+   * Handles Android back-button presses (`window.__marcyHandleBack`) in strict overlay priority:
+   * modals/menus -> full-screen/drawers -> drilldown/history -> Home.
+   * Returns `true` if navigation was consumed, or `false` at root Home to allow OS exit.
+   */
   handleBack: () => boolean;
   setNowPlayingOpen: (open: boolean) => void;
   setQueueOpen: (open: boolean) => void;
@@ -302,6 +359,7 @@ interface MarcyState {
   clearSpotifyImportProgress: () => void;
   setQueueSwipeRightEnabled: (enabled: boolean) => void;
   setQueueSwipeLeftEnabled: (enabled: boolean) => void;
+  /** Closes the sleep timer modal and every slide-up sheet, drawer, and overlay simultaneously. */
   closeAllDrawers: () => void;
   setNotice: (
     msg: string | null,
@@ -312,19 +370,23 @@ interface MarcyState {
   appendLog: (line: string) => void;
 }
 
+/** Normalizes either a DB `TrackRecord` or an `AudioTrackItem` to the lighter IPC item shape. */
 function asAudioItem(t: TrackRecord | AudioTrackItem): AudioTrackItem {
   return "fileName" in t && "folderId" in t ? toAudioTrackItem(t) : t;
 }
 
+/** Extracts a displayable error message from unknown thrown values (Error, string, or fallback). */
 function errorMessage(err: unknown): string {
   if (err instanceof Error) return err.message;
   if (typeof err === "string") return err;
   return String(err);
 }
 
+/** localStorage keys persisting queue row swipe-gesture toggles across sessions. */
 const PREF_SWIPE_RIGHT = "marcy:pref:queueSwipeRight";
 const PREF_SWIPE_LEFT = "marcy:pref:queueSwipeLeft";
 
+/** Reads a boolean preference from `localStorage`, returning `fallback` when unset or inaccessible. */
 function readBoolPref(key: string, fallback: boolean): boolean {
   try {
     const raw = window.localStorage.getItem(key);
@@ -335,6 +397,7 @@ function readBoolPref(key: string, fallback: boolean): boolean {
   }
 }
 
+/** Persists a boolean preference to `localStorage`; ignores storage quota/privacy errors. */
 function writeBoolPref(key: string, value: boolean) {
   try {
     window.localStorage.setItem(key, value ? "true" : "false");
@@ -344,6 +407,7 @@ function writeBoolPref(key: string, value: boolean) {
 }
 
 export const useMarcyStore = create<MarcyState>((set, get) => {
+  /** Prepends a local-time-stamped diagnostic line, keeping only the 50 most recent entries. */
   const pushLog = (line: string) => {
     const stamp = new Date().toLocaleTimeString();
     set((s) => ({
@@ -351,10 +415,17 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
     }));
   };
 
+  /** Tracks which audiobook URI already had chapters fetched to avoid redundant IPC calls. */
   let loadedChaptersUri: string | null = null;
+  /** Async sequence guard discarding out-of-order `refreshLibrary()` responses. */
   let refreshLibrarySeq = 0;
+  /** Async sequence guard discarding stale `playerSeek()` responses and track-switch races. */
   let seekSeq = 0;
 
+  /**
+   * Synchronizes `currentChapters` for `uri` when the active track is an audiobook.
+   * Re-checks `playback.currentTrack.uri` after awaiting so stale chapter loads are dropped.
+   */
   const syncChaptersForUri = async (uri: string | null) => {
     if (!uri) {
       loadedChaptersUri = null;
@@ -387,10 +458,16 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
     }
   };
 
+  /**
+   * Applies an authoritative `PlaybackSnapshot` from IPC or `marcy://playback-state`.
+   * Force-anchors `usePlaybackClockStore` (clearing any optimistic seek guard), invalidates
+   * in-flight seeks when the track URI changes, and triggers chapter/recents refreshes.
+   */
   const applyPlaybackSnapshot = (snap: PlaybackSnapshot) => {
     const prevUri = get().playback?.currentTrack?.uri ?? null;
     const nextUri = snap.currentTrack?.uri ?? null;
     if (nextUri !== prevUri) {
+      // Invalidate any pending seek IPC belonging to the previous track.
       seekSeq += 1;
     }
     usePlaybackClockStore
@@ -414,10 +491,15 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
     }
   };
 
+  /**
+   * Handles granular `marcy://audio-event` payloads.
+   * Accepts both camelCase and snake_case timestamp keys for desktop/Android compatibility.
+   */
   const handleAudioEvent = (evt: AudioEventPayload) => {
     if (evt.kind === "positionTick") {
       const pos = evt.positionMs ?? evt.position_ms ?? 0;
       const dur = evt.durationMs ?? evt.duration_ms;
+      // Non-forced anchor respects seekGuardUntilPerf so late ticks cannot snap the scrubber back.
       usePlaybackClockStore.getState().setAnchor(pos);
       if (typeof dur === "number" && dur > 0) {
         const cur = get().playback;
@@ -436,6 +518,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
         typeof pos === "number"
           ? pos
           : usePlaybackClockStore.getState().positionAnchorMs;
+      // Force-anchor on state transitions so paused/playing position is authoritative.
       usePlaybackClockStore.getState().setAnchor(nextPos, now, true);
       set((s) => ({
         playback: s.playback
@@ -542,6 +625,8 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
     appendLog: pushLog,
 
     init: () => {
+      // StrictMode guard: if cleanup ran while Tauri listen() promises were still pending,
+      // immediately unlisten each newly resolved handle instead of leaking duplicate listeners.
       let cancelled = false;
       const unlisteners: UnlistenFn[] = [];
 
@@ -619,6 +704,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
                     ? [evt.recentEvent, ...baseEvents.slice(0, 999)]
                     : [evt.recentEvent, ...baseEvents]
                   : baseEvents;
+                // Cap retained events at 1000 and raw log lines at 150 to bound memory on large playlists.
                 const nextLogs = evt.logLine
                   ? [...baseLogs, evt.logLine].slice(-150)
                   : baseLogs;
@@ -681,6 +767,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
       void bindAll();
       void hydrate();
 
+      // Re-check battery exemption when returning from Android system settings.
       const onWindowFocus = () => {
         if (!cancelled && get().isAndroid) {
           void get().refreshBatteryOptimization();
@@ -688,6 +775,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
       };
       window.addEventListener("focus", onWindowFocus);
 
+      // Tick only the isolated playback clock store every 100 ms so unrelated subscribers don't re-render.
       const timer = window.setInterval(() => {
         const pb = get().playback;
         if (!pb || pb.status !== "playing") return;
@@ -740,6 +828,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           tracksByUri[t.uri] = t;
           if (t.mediaType === "music") musicCount += 1;
         }
+        // Preserve existing favorites/playlists if those optional queries failed transiently (null).
         const nextFavorites =
           favIds === null
             ? get().favoriteTrackIds
@@ -1219,6 +1308,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
     seek: async (positionMs) => {
       const target = Math.max(0, Math.floor(positionMs));
       const seq = ++seekSeq;
+      // Optimistically jump the scrubber and block stale position ticks for 450 ms.
       usePlaybackClockStore.getState().setOptimisticSeek(target, 450);
       try {
         const snap = await playerSeek(target);
@@ -1226,6 +1316,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           applyPlaybackSnapshot(snap);
         }
       } catch (err) {
+        // Roll back only if this is still the latest seek attempt (no newer seek or track switch).
         if (seq === seekSeq) {
           const fallbackPos = get().playback?.positionMs ?? 0;
           usePlaybackClockStore
@@ -1377,6 +1468,8 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
                 onAction: () => {
                   void (async () => {
                     try {
+                      // Re-insert at front via queueAddNext, then move back into its original
+                      // userQueue or contextQueue slot using queueReorder.
                       let nextQ = await queueAddNext(removed);
                       const total =
                         nextQ.userQueue.length + nextQ.contextQueue.length;
@@ -1386,6 +1479,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
                           nextQ = await queueReorder(0, target);
                         }
                       } else if (nextQ.contextQueue.length > 0) {
+                        // Moving past userQueue.length shifts the item into contextQueue first.
                         const pivot = Math.min(
                           nextQ.userQueue.length,
                           total - 1
@@ -1675,6 +1769,8 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
       }),
     handleBack: () => {
       const s = get();
+      // Dismissal priority: transient modals/menus -> overlays/drawers -> Now Playing ->
+      // library drilldowns -> navHistory stack -> Home route -> false (let Android exit).
       if (useSleepTimerStore.getState().modalOpen) {
         useSleepTimerStore.getState().setModalOpen(false);
         return true;

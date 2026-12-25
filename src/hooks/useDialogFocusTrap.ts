@@ -1,3 +1,21 @@
+/**
+ * @file useDialogFocusTrap.ts
+ * Accessible LIFO modal/drawer focus trap and Escape key coordinator.
+ *
+ * Cross-layer callers/consumers:
+ * - Used by modal/drawer overlays (settings, sleep timer, diagnostics, Spotify import, etc.).
+ * - `App.tsx` queries `hasOpenDialog()` in its global `keydown` handler so desktop playback
+ *   and search shortcuts do not fire while a dialog is open.
+ *
+ * Critical invariants:
+ * - A module-level LIFO stack (`openDialogStack`) ensures that when dialogs are stacked, only
+ *   the topmost dialog receives initial focus, handles `Escape`, and wraps `Tab`/`Shift+Tab`.
+ * - Keydown listeners are attached in the capture phase (`true`) so Escape closes the active
+ *   dialog before inner handlers or `window` listeners observe it.
+ * - On unmount/close, focus is restored to `previousFocus` only if the closed entry was on top,
+ *   the previous element is still connected, and restoring it will not pull focus out of an
+ *   underlying stacked dialog.
+ */
 import { type RefObject, useEffect, useRef } from "react";
 
 interface DialogStackEntry {
@@ -5,8 +23,13 @@ interface DialogStackEntry {
   containerRef: RefObject<HTMLElement | null>;
 }
 
+/** LIFO stack of currently mounted/open trapped dialogs; the last entry is the active top dialog. */
 const openDialogStack: DialogStackEntry[] = [];
 
+/**
+ * Returns `true` if at least one dialog/drawer focus trap is currently active.
+ * Used by `App.tsx` to gate global keyboard shortcuts while overlays are open.
+ */
 export function hasOpenDialog(): boolean {
   return openDialogStack.length > 0;
 }
@@ -22,6 +45,11 @@ const FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(",");
 
+/**
+ * Returns visible, non-`aria-hidden` focusable descendants inside `container`.
+ * Uses `getClientRects().length > 0` to skip `display: none` nodes while preserving the
+ * currently focused element even if layout rects are temporarily empty.
+ */
 function getFocusable(container: HTMLElement): HTMLElement[] {
   return Array.from(
     container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)
@@ -31,6 +59,16 @@ function getFocusable(container: HTMLElement): HTMLElement[] {
   });
 }
 
+/**
+ * Traps keyboard focus inside `containerRef` while `open` is `true`, closes on `Escape`,
+ * and restores prior focus on teardown.
+ *
+ * @param open Whether the dialog/drawer is currently visible and trapped.
+ * @param containerRef Ref to the dialog root element (should have `tabIndex={-1}` if it may
+ *   contain zero focusable children).
+ * @param onClose Optional callback invoked when the user presses `Escape` while this dialog
+ *   is on top of the stack. Stored in a ref so inline callbacks do not re-register the stack entry.
+ */
 export function useDialogFocusTrap(
   open: boolean,
   containerRef: RefObject<HTMLElement | null>,
@@ -48,6 +86,8 @@ export function useDialogFocusTrap(
         ? document.activeElement
         : null;
 
+    // Defer initial focus by one animation frame so portal/conditional children have mounted
+    // and laid out; bail if another dialog stacked above or this one unmounted.
     const raf = window.requestAnimationFrame(() => {
       const top = openDialogStack[openDialogStack.length - 1];
       if (!top || top.id !== id) return;
@@ -105,6 +145,7 @@ export function useDialogFocusTrap(
       }
     };
 
+    // Capture phase ensures Escape/Tab interception runs before bubbling child/window listeners.
     document.addEventListener("keydown", onKeyDown, true);
 
     return () => {
@@ -115,6 +156,8 @@ export function useDialogFocusTrap(
       if (idx >= 0) {
         openDialogStack.splice(idx, 1);
       }
+      // Restore focus only when closing the top dialog and when the target stays valid inside
+      // whichever dialog (if any) is now exposed beneath it.
       if (wasTop && previousFocus && previousFocus.isConnected) {
         const newTop = openDialogStack[openDialogStack.length - 1];
         if (!newTop || newTop.containerRef.current?.contains(previousFocus)) {

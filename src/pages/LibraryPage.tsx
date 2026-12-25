@@ -1,3 +1,32 @@
+/**
+ * @file LibraryPage.tsx
+ * @description Primary library browser and drill-down router for Marcy.
+ * Renders the top-level tab views (`playlists`, `songs`, `albums`, `artists`,
+ * `audiobooks`, `folders`) and replaces the header/chip chrome with full-screen
+ * drill-downs when a user playlist (`UserPlaylistView`), Liked Songs, folder
+ * playlist, album, or artist is selected in `useMarcyStore`.
+ *
+ * Cross-layer connections:
+ * - Reads library data, navigation state, playback `currentUri`, permissions,
+ *   and swipe prefs from `useMarcyStore`.
+ * - Persists mutations (favorites, playlists, covers, folders, scans, Spotify
+ *   sync) through store actions backed by Tauri IPC commands.
+ * - Uses `@tanstack/react-virtual` for large Songs and Folder Playlist lists.
+ *
+ * Critical invariants:
+ * - The folder playlist drill-down shares one scroll container between the hero
+ *   header and the virtualized track list, so `playlistScrollMargin` must be
+ *   kept in sync with `playlistListRef.offsetTop` via `ResizeObserver` and
+ *   subtracted from each row's `translateY`.
+ * - Filter text (`filterQuery`) and sort mode (`sortBy`) are shared across
+ *   tabs and clamped per tab (`albumSort`, `artistSort`, `audiobookSort`).
+ *   Note: the Songs tab `<select>` currently binds `value={audiobookSort}`,
+ *   so selecting `"album"` sorts `filteredSongs` by album while displaying
+ *   `"Title A–Z"` in the control.
+ * - Android-only features (MediaStore import, runtime storage/notification
+ *   permission banner, battery optimization reliability card) are gated by
+ *   `isAndroid`; Spotify playlist resync is gated by `!isAndroid`.
+ */
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
@@ -38,6 +67,7 @@ import {
 import { deriveFolderPlaylists } from "../utils/playlists";
 import { prepareSquareCoverJpeg } from "../utils/image";
 
+/** Tab chip metadata in display order; IDs match `LibraryTab` in `useMarcyStore`. */
 const CHIPS: { id: LibraryTab; label: string }[] = [
   { id: "playlists", label: "Playlists" },
   { id: "songs", label: "Songs" },
@@ -47,6 +77,12 @@ const CHIPS: { id: LibraryTab; label: string }[] = [
   { id: "folders", label: "Folders" },
 ];
 
+/**
+ * Library tab container and drill-down view switcher.
+ *
+ * Holds local UI state for the shared inline filter query, shared sort mode,
+ * inline new-playlist composer, and folder-playlist cover upload spinner.
+ */
 export function LibraryPage() {
   const libraryTab = useMarcyStore((s) => s.libraryTab);
   const selectedAlbum = useMarcyStore((s) => s.selectedAlbum);
@@ -162,6 +198,9 @@ export function LibraryPage() {
     return list;
   }, [musicSongs, filterQuery, sortBy]);
 
+  // Shared `sortBy` state is clamped per tab because not every sort key applies
+  // to every entity type. Note that the Artists tab maps `"duration"` to
+  // descending `trackCount` ("Most Songs").
   const albumSort =
     sortBy === "artist" || sortBy === "duration" ? sortBy : "title";
   const artistSort = sortBy === "duration" ? "duration" : "title";
@@ -225,6 +264,8 @@ export function LibraryPage() {
     [folders, tracks]
   );
 
+  // Build O(1) lookup maps for Spotify-imported folder metadata and audiobook
+  // resume progress to avoid linear scans inside list/grid render loops.
   const spotifyImportByFolderId = useMemo(() => {
     const map = new Map<number, (typeof spotifyImports)[number]>();
     for (const imp of spotifyImports) {
@@ -248,6 +289,9 @@ export function LibraryPage() {
     );
   }, [userPlaylists, selectedUserPlaylistId]);
 
+  // Derived view of Liked Songs from the store's `favoriteTrackIds` map.
+  // Note: `useMarcyStore.toggleFavorite` awaits backend IPC before updating
+  // `favoriteTrackIds` (it does not apply an optimistic toggle/rollback).
   const likedTracks = useMemo(
     () => tracks.filter((t) => Boolean(favoriteTrackIds[t.id])),
     [tracks, favoriteTrackIds]
@@ -299,7 +343,9 @@ export function LibraryPage() {
     );
   }, [musicSongs, selectedArtist]);
 
-  // Virtualizer for large Songs and Playlist lists
+  // Virtualizer for the full Songs tab (`songsScrollRef` is the dedicated
+  // overflow container). Rows are positioned at `translateY(vRow.start)` with
+  // a fixed 68 px height estimate and 10-row overscan buffer.
   const songsScrollRef = useRef<HTMLDivElement | null>(null);
   const songVirtualizer = useVirtualizer({
     count: filteredSongs.length,
@@ -308,6 +354,10 @@ export function LibraryPage() {
     overscan: 10,
   });
 
+  // Folder playlist drill-down virtualizer shares `playlistScrollRef` with the
+  // sticky top bar and hero block above `playlistListRef`. Measure `offsetTop`
+  // before paint and observe hero resizes (title wrapping, Spotify/Reset Cover
+  // chips appearing or disappearing) so virtual row offsets stay aligned.
   const playlistTracks = selectedPlaylist?.tracks ?? [];
   const playlistScrollRef = useRef<HTMLDivElement | null>(null);
   const playlistHeroRef = useRef<HTMLDivElement | null>(null);
@@ -317,11 +367,13 @@ export function LibraryPage() {
   useLayoutEffect(() => {
     if (!selectedPlaylist) return;
     const updateMargin = () => {
+      // offsetTop is relative to `playlistScrollRef` because it has `relative`.
       const top = playlistListRef.current?.offsetTop ?? 0;
       setPlaylistScrollMargin(top);
     };
     updateMargin();
     const heroEl = playlistHeroRef.current;
+    // Guard for test/older environments lacking ResizeObserver.
     if (!heroEl || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(updateMargin);
     ro.observe(heroEl);
@@ -341,6 +393,7 @@ export function LibraryPage() {
     permissions &&
     (!permissions.audioGranted || !permissions.notificationsGranted);
 
+  // Any active detail view suppresses the top "Your Library" header & chips.
   const isDrilldown = Boolean(
     selectedPlaylist ||
       selectedUserPlaylist ||
@@ -566,10 +619,12 @@ export function LibraryPage() {
               className="hidden"
               onChange={async (e) => {
                 const file = e.target.files?.[0];
+                // Reset value so re-selecting the exact same file fires onChange.
                 e.target.value = "";
                 if (!file || !selectedPlaylist) return;
                 setUpdatingCover(true);
                 try {
+                  // Center-crops to 512x512 JPEG bytes (falls back to raw file bytes).
                   const bytes = await prepareSquareCoverJpeg(file, 512);
                   await setPlaylistCustomCover(
                     selectedPlaylist.folder.id,
@@ -646,6 +701,7 @@ export function LibraryPage() {
               </div>
 
               <div className="flex shrink-0 items-center gap-3">
+                {/* Spotify playlist resync relies on desktop importer tooling */}
                 {!isAndroid && selectedPlaylistSpotify && (
                   <button
                     type="button"
@@ -722,6 +778,9 @@ export function LibraryPage() {
                         left: 0,
                         width: "100%",
                         height: `${vRow.size}px`,
+                        // Subtract scrollMargin because @tanstack/react-virtual
+                        // includes it in vRow.start, while this wrapper sits at
+                        // the top of playlistListRef (already below the hero).
                         transform: `translateY(${vRow.start - playlistVirtualizer.options.scrollMargin}px)`,
                       }}
                       className="flex items-center gap-2 rounded-xl px-2 transition hover:bg-[#110C0D]"
@@ -1261,6 +1320,8 @@ export function LibraryPage() {
                   className="min-h-[38px] w-full rounded-full border border-[#2A1619] bg-[#110C0D] pl-8 pr-3 text-xs text-white placeholder-[#A1A1AA] outline-none focus:border-[#EF4444]"
                 />
               </div>
+              {/* Quirk: binds `audiobookSort` instead of `sortBy`, so choosing "album"
+                  sorts `filteredSongs` by album while displaying "Title A–Z" here. */}
               <select
                 value={audiobookSort}
                 onChange={(e) =>
@@ -1734,6 +1795,7 @@ export function LibraryPage() {
       ) : (
         /* Folders & Storage Management */
         <div className="flex-1 overflow-y-auto px-4 pt-4 pb-8 md:px-8 marcy-scroll space-y-5">
+          {/* Android-only runtime storage/notification permission prompt */}
           {permissionsMissing && (
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#EF4444]/50 bg-[#220E11] p-4">
               <div className="flex items-start gap-3">
@@ -1786,6 +1848,7 @@ export function LibraryPage() {
               <Download size={17} className="text-[#EF4444]" />
               <span>Import from Spotify</span>
             </button>
+            {/* Android-only MediaStore scanner import (alternative to SAF folder picking) */}
             {isAndroid && (
               <button
                 type="button"
@@ -1850,6 +1913,8 @@ export function LibraryPage() {
             )}
           </section>
 
+          {/* Android foreground-service / battery-optimization reliability status;
+              refreshed on window focus in `useMarcyStore.init`. */}
           {isAndroid && (
             <section className="rounded-2xl border border-[#2A1619] bg-[#110C0D] p-4 space-y-3">
               <div className="flex flex-wrap items-start justify-between gap-3">
@@ -1899,6 +1964,7 @@ export function LibraryPage() {
             </section>
           )}
 
+          {/* Queue swipe gesture toggles persisted to localStorage via `useMarcyStore` */}
           <section className="rounded-2xl border border-[#2A1619] bg-[#110C0D] p-4 space-y-3">
             <h2 className="text-sm font-bold text-white">Queue Gestures</h2>
             <div className="flex items-center justify-between gap-3">

@@ -1,3 +1,30 @@
+/**
+ * @file UserPlaylistView.tsx
+ * @description Full-screen drill-down for editable user-created playlists.
+ * Supports playback/shuffle, custom cover art upload/reset, inline rename,
+ * two-step delete confirmation, track removal, and `@dnd-kit` drag-and-drop
+ * track reordering persisted to SQLite.
+ *
+ * Cross-layer connections:
+ * - Fetches ordered playlist tracks via `getUserPlaylistTracks(playlist.id)`
+ *   from `src/api/library.ts`.
+ * - Dispatches mutations (`renameUserPlaylist`, `deleteUserPlaylist`,
+ *   `setUserPlaylistCover`, `removeTrackFromUserPlaylist`,
+ *   `reorderUserPlaylistTrack`, `toggleFavorite`) through `useMarcyStore`.
+ * - Passes `playlist.id` to `openTrackActionMenu(track, playlist.id)` so
+ *   external menu actions can target this playlist; those add/remove mutations
+ *   increment `playlistMutationSeq` to trigger a silent background re-fetch.
+ *
+ * Critical invariants:
+ * - Sortable item IDs use the `pl-t-${track.id}` prefix consistently across
+ *   `useSortable`, `SortableContext.items`, and `handleDragEnd`.
+ * - Both `handleRemoveTrack` and `handleDragEnd` apply optimistic local state
+ *   updates and roll back to the pre-mutation snapshot if the store returns
+ *   `false` (IPC/SQLite persistence failure).
+ * - All async `getUserPlaylistTracks` effects guard state writes with a
+ *   per-effect `cancelled` flag to prevent stale responses from overwriting
+ *   newer playlist selections or unmounted state.
+ */
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   DndContext,
@@ -39,6 +66,13 @@ import { prepareSquareCoverJpeg } from "../../utils/image";
 import { PlaylistCoverGrid } from "../common/PlaylistCoverGrid";
 import { TrackArtwork } from "../common/TrackArtwork";
 
+/**
+ * Draggable row inside `UserPlaylistView`.
+ *
+ * Attaches `@dnd-kit` `attributes`/`listeners` strictly to the right-hand
+ * `GripVertical` handle (with `touch-none`) so tapping row controls or
+ * scrolling on touch devices does not accidentally initiate a drag.
+ */
 function SortablePlaylistTrackRow({
   track,
   index,
@@ -155,6 +189,12 @@ function SortablePlaylistTrackRow({
   );
 }
 
+/**
+ * Detail view for a single user-created playlist.
+ *
+ * Maintains a local copy of ordered `TrackRecord[]` fetched from SQLite so
+ * optimistic removals and drag reorders update immediately before IPC settles.
+ */
 export function UserPlaylistView({
   playlist,
 }: {
@@ -189,6 +229,8 @@ export function UserPlaylistView({
   const [updatingCover, setUpdatingCover] = useState(false);
   const coverInputRef = useRef<HTMLInputElement | null>(null);
 
+  // Activation constraints separate intentional drags from taps and scrolling:
+  // pointer requires 6 px movement; touch requires a 90 ms press within 6 px.
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
     useSensor(TouchSensor, {
@@ -197,6 +239,9 @@ export function UserPlaylistView({
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates })
   );
 
+  // Load ordered playlist tracks whenever `playlist.id` changes and reset
+  // transient edit/delete UI flags. `cancelled` discards stale IPC responses
+  // if the user switches playlists before the previous query resolves.
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
@@ -217,13 +262,17 @@ export function UserPlaylistView({
     };
   }, [playlist.id, setError]);
 
+  // Keep the rename input synced with store updates while not actively editing.
   useEffect(() => {
     if (!editingName) {
       setDraftName(playlist.name);
     }
   }, [playlist.name, editingName]);
 
-  // Silently re-sync track list after external mutations (e.g. TrackActionMenu remove/add)
+  // Silently re-sync track list after external mutations (e.g. TrackActionMenu
+  // add/remove). `useMarcyStore` increments `playlistMutationSeq` on successful
+  // add/remove (not on reorder). Skip initial 0 and discard stale fetches via
+  // `cancelled`; background failures are intentionally non-fatal.
   useEffect(() => {
     if (playlistMutationSeq === 0) return;
     let cancelled = false;
@@ -244,6 +293,10 @@ export function UserPlaylistView({
     [tracks]
   );
 
+  /**
+   * Trims and persists the edited playlist name. Cancels silently if empty or
+   * unchanged; stays in edit mode if `renameUserPlaylist` returns `false`.
+   */
   const handleRenameSubmit = async () => {
     const clean = draftName.trim();
     if (!clean || clean === playlist.name) {
@@ -257,6 +310,10 @@ export function UserPlaylistView({
     }
   };
 
+  /**
+   * Optimistically removes a track from local state and persists via
+   * `removeTrackFromUserPlaylist`, rolling back to `prev` if persistence fails.
+   */
   const handleRemoveTrack = async (trackId: number) => {
     const prev = tracks;
     setTracks((cur) => cur.filter((t) => t.id !== trackId));
@@ -266,6 +323,11 @@ export function UserPlaylistView({
     }
   };
 
+  /**
+   * Handles `@dnd-kit` drop events by translating `pl-t-${track.id}` IDs to
+   * list indices, optimistically splicing local state, and persisting the move
+   * to SQLite via `reorderUserPlaylistTrack`. Rolls back to `prev` on failure.
+   */
   const handleDragEnd = async (event: DragEndEvent) => {
     const { active, over } = event;
     if (!over || active.id === over.id) return;
@@ -308,10 +370,12 @@ export function UserPlaylistView({
           className="hidden"
           onChange={async (e) => {
             const file = e.target.files?.[0];
+            // Reset input value so re-selecting the same file still fires onChange.
             e.target.value = "";
             if (!file) return;
             setUpdatingCover(true);
             try {
+              // Center-crops to 512x512 JPEG bytes (falls back to raw file bytes).
               const bytes = await prepareSquareCoverJpeg(file, 512);
               await setUserPlaylistCover(playlist.id, bytes);
             } catch (err) {
@@ -467,6 +531,7 @@ export function UserPlaylistView({
           </div>
         </div>
 
+        {/* Two-step inline delete confirmation; library tracks are never deleted. */}
         {confirmDelete && (
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-danger/50 bg-[#1F0C0E] px-3.5 py-2.5 text-xs">
             <span className="text-danger-soft">
@@ -523,6 +588,7 @@ export function UserPlaylistView({
                     isLiked={Boolean(favoriteTrackIds[track.id])}
                     onPlay={(i) => void playContext(tracks, i, false, playlist.name)}
                     onToggleLike={(tid) => void toggleFavorite(tid)}
+                    // Pass `playlist.id` so TrackActionMenu offers removal from this playlist.
                     onOpenMenu={(t) => openTrackActionMenu(t, playlist.id)}
                     onRemove={(tid) => void handleRemoveTrack(tid)}
                   />

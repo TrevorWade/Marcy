@@ -1,3 +1,35 @@
+/**
+ * Play Queue drawer (`z-[60]`) combining `@dnd-kit` drag-and-drop reordering,
+ * configurable horizontal swipe gestures (swipe-right to promote/queue next,
+ * swipe-left to remove), chunked context-queue rendering, inline Undo banner,
+ * and a docked `SubSheetMiniTransport`.
+ *
+ * Layering:
+ * - Renders at `z-[60]` above `NowPlayingSheet` (`z-50`) and below
+ *   `DiagnosticsModal` (`z-[70]`), `CarModeOverlay` (`z-[72]`), and
+ *   `SleepTimerModal` (`z-[76]`).
+ * - Actively dragged rows elevate to `z-20` within the drawer's stacking context.
+ * - Focus trapping and capture-phase `Escape` dismissal are wired via
+ *   `useDialogFocusTrap`.
+ *
+ * Cross-layer callers/consumers:
+ * - Reads `queue`, `tracksByUri`, `queueSwipeRightEnabled`,
+ *   `queueSwipeLeftEnabled`, `notice`, and `noticeAction` from `useMarcyStore`.
+ * - Mutates queue via `jumpToQueueItem`, `removeQueueItem`, `promoteQueueItem`,
+ *   `reorderQueue`, and `clearUserQueue`.
+ * - Docks `SubSheetMiniTransport` at the bottom (in-flow `shrink-0` footer).
+ *
+ * Critical invariants:
+ * - `unifiedIdx` maps both `userQueue` (`0..userQueue.length - 1`) and
+ *   `contextQueue` (`userQueue.length + i`) into a single backend index space.
+ * - Horizontal swipe tracking must bail out on `[data-drag-handle='true']` and
+ *   while `anyDragging` is true so `@dnd-kit` reorder drags never collide with
+ *   row swipes.
+ * - While dragging, the scroll container switches to `overflow-y-hidden` to
+ *   prevent accidental scroll fighting.
+ * - `swipedRef` suppresses the click-to-jump handler when a touch ended as a
+ *   horizontal swipe (`|clamped| > 12px`).
+ */
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   DndContext,
@@ -31,6 +63,7 @@ import { formatTime } from "../../utils/format";
 import { TrackArtwork } from "../common/TrackArtwork";
 import { SubSheetMiniTransport } from "./SubSheetMiniTransport";
 
+/** Flattened queue entry mapping `@dnd-kit` item IDs to unified backend queue indices. */
 interface SortableQueueItem {
   id: string;
   unifiedIdx: number;
@@ -38,6 +71,17 @@ interface SortableQueueItem {
   track: AudioTrackItem;
 }
 
+/**
+ * Single draggable and horizontally swipeable queue row.
+ *
+ * Gesture thresholds:
+ * - Horizontal lock engages once `|dx| > 10px` and `|dx| > |dy| * 1.15`.
+ * - Clamped horizontal travel is `[-104px, +104px]` (gated by swipe toggles).
+ * - Release triggers `onPromote` (swipe right) at `> 64px` or `onRemove`
+ *   (swipe left) at `< -64px`.
+ * - The drag handle uses `touch-none` and `data-drag-handle="true"` so
+ *   `onTouchStart` skips swipe tracking when reordering.
+ */
 function SortableQueueRow({
   item,
   artHash,
@@ -73,6 +117,7 @@ function SortableQueueRow({
   const horizontalLock = useRef(false);
   const swipedRef = useRef(false);
 
+  // Cancel any in-progress swipe offset whenever this row or another begins dragging.
   useEffect(() => {
     if (isDragging || anyDragging) {
       setSwipeX(0);
@@ -235,6 +280,7 @@ function SortableQueueRow({
           </div>
         </button>
 
+        {/* Keep remove button keyboard-accessible (sr-only until focused) when swipe-left is enabled; visible on desktop hover */}
         <button
           type="button"
           onClick={() => onRemove(item.unifiedIdx)}
@@ -264,12 +310,20 @@ function SortableQueueRow({
   );
 }
 
+/**
+ * Outer shell that mounts `QueueDrawerContent` only while `queueOpen` is true.
+ */
 export function QueueDrawer() {
   const open = useMarcyStore((s) => s.queueOpen);
   if (!open) return null;
   return <QueueDrawerContent />;
 }
 
+/**
+ * Active content for the Play Queue drawer (`z-[60]`). Renders up to 100
+ * context-queue rows initially (expanding in +100 chunks) to keep DOM and
+ * `@dnd-kit` sortable overhead bounded on large libraries.
+ */
 function QueueDrawerContent() {
   const queue = useMarcyStore((s) => s.queue);
   const tracksByUri = useMarcyStore((s) => s.tracksByUri);
@@ -293,6 +347,8 @@ function QueueDrawerContent() {
   const dialogRef = useRef<HTMLDivElement | null>(null);
   useDialogFocusTrap(true, dialogRef, () => setQueueOpen(false));
 
+  // Touch delay (80ms, 5px tolerance) distinguishes vertical scroll / horizontal
+  // swipe gestures from intentional drag-handle reorders.
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
     useSensor(TouchSensor, {
@@ -301,6 +357,8 @@ function QueueDrawerContent() {
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates })
   );
 
+  // Flatten userQueue followed by the visible slice of contextQueue so both
+  // sections share one SortableContext and unified backend index space.
   const items: SortableQueueItem[] = useMemo(() => {
     if (!queue) return [];
     const list: SortableQueueItem[] = [];
@@ -515,6 +573,7 @@ function QueueDrawerContent() {
           )}
         </div>
 
+        {/* Inline Undo / contextual notice banner pinned above SubSheetMiniTransport */}
         {notice && noticeAction && (
           <div
             role="status"
@@ -525,6 +584,7 @@ function QueueDrawerContent() {
             <button
               type="button"
               onClick={() => {
+                // Capture action before clearBanner() unmounts this notice row.
                 const action = noticeAction.onAction;
                 clearBanner();
                 action();

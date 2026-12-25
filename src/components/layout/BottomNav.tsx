@@ -1,10 +1,32 @@
+/**
+ * @file BottomNav.tsx
+ *
+ * Mobile-only bottom navigation bar (`md:hidden`) for the responsive shell.
+ * Paired with `MiniPlayer` below the `md` breakpoint; desktop replaces both
+ * with `Sidebar` and `DesktopPlayerBar`.
+ *
+ * Cross-layer connections:
+ * - Reads `activeRoute` and invokes `setRoute` on `useMarcyStore`.
+ * - Mounted directly by `App.tsx` below `MiniPlayer`.
+ *
+ * Critical invariants:
+ * - Exact tab order is `Home | Search | Your Library` (3 equal grid columns).
+ * - Uses `pb-safe` so touch targets clear the Android gesture/navigation bar
+ *   in edge-to-edge WebView layouts.
+ */
+
 import { Home, Library, Search } from "lucide-react";
 import { type AppRoute, useMarcyStore } from "../../store/useMarcyStore";
 
+/**
+ * Renders the 3-tab mobile navigation bar (`Home | Search | Your Library`).
+ * Hidden at `md` and above where {@link Sidebar} provides primary navigation.
+ */
 export function BottomNav() {
   const activeRoute = useMarcyStore((s) => s.activeRoute);
   const setRoute = useMarcyStore((s) => s.setRoute);
 
+  // Preserve exact mobile tab order: Home | Search | Your Library.
   const tabs: { id: AppRoute; label: string; icon: typeof Home }[] = [
     { id: "home", label: "Home", icon: Home },
     { id: "search", label: "Search", icon: Search },

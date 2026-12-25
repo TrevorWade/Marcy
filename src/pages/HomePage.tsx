@@ -1,3 +1,23 @@
+/**
+ * @file HomePage.tsx
+ * @description Landing dashboard for Marcy featuring a time-of-day greeting,
+ * media-type filter pills, Spotify-style compact quick-access tiles, folder
+ * playlists, audiobook resume cards, recently played music, and albums.
+ *
+ * Cross-layer connections:
+ * - Reads library state, favorites, recent playback history, and `initialized`
+ *   from `useMarcyStore` and dispatches navigation/playback actions directly.
+ * - Uses `deriveFolderPlaylists` to group indexed music tracks by folder.
+ *
+ * Critical invariants:
+ * - Mobile header truncation: the left greeting wrapper uses `min-w-0 flex-1`,
+ *   the `<h1>` uses `min-w-0 truncate`, and both the brand icon and right-hand
+ *   action cluster use `shrink-0` so long greetings ellipsis cleanly without
+ *   pushing Car Mode / EQ / Rescan buttons off-screen.
+ * - `quickTiles` is strictly capped at 6 entries populated in priority order:
+ *   Liked Songs -> True Shuffle All -> folder playlists -> up to 2 recent
+ *   audiobooks -> recent music tracks -> albums (label-deduplicated).
+ */
 import { useMemo, useState } from "react";
 import {
   BookOpen,
@@ -23,8 +43,13 @@ import {
 } from "../utils/format";
 import { deriveFolderPlaylists } from "../utils/playlists";
 
+/** Top-level content scope selector for Home sections and quick-access tiles. */
 type HomeFilter = "all" | "music" | "audiobooks";
 
+/**
+ * Home dashboard view showing personalized shortcuts, Continue Listening
+ * audiobook progress cards, and quick-jump music carousels.
+ */
 export function HomePage() {
   const [filter, setFilter] = useState<HomeFilter>("all");
 
@@ -82,7 +107,14 @@ export function HomePage() {
     [tracks, favoriteTrackIds]
   );
 
-  // Build Spotify-style 2-column compact quick-access tiles (up to 6)
+  // Build Spotify-style compact quick-access tiles (capped at 6).
+  // Priority order:
+  //   1. Liked Songs (music/all, when likedCount > 0)
+  //   2. True Shuffle All (music/all, when musicTracks is non-empty)
+  //   3. Folder playlists (music/all)
+  //   4. Up to 2 recent audiobooks (audiobooks/all)
+  //   5. Recently played music tracks (music/all)
+  //   6. Albums whose title does not duplicate an existing tile label (music/all)
   const quickTiles = useMemo(() => {
     type Tile =
       | {
@@ -156,6 +188,8 @@ export function HomePage() {
     }
 
     if (filter !== "music") {
+      // Reserve at most 2 quick-tile slots for in-progress audiobooks so music
+      // shortcuts remain visible when `filter === "all"`.
       for (const { track, progress } of recentBooks.slice(0, 2)) {
         if (items.length >= 6) break;
         items.push({
@@ -187,6 +221,7 @@ export function HomePage() {
 
       for (const album of albums) {
         if (items.length >= 6) break;
+        // Avoid duplicating an album already surfaced as a recent track/playlist label.
         const alreadyHas = items.some((it) => it.label === album.album);
         if (alreadyHas) continue;
         items.push({
@@ -224,7 +259,9 @@ export function HomePage() {
 
   return (
     <div className="h-full overflow-y-auto px-4 pt-3 pb-24 md:px-8 md:pt-6 md:pb-8 marcy-scroll">
-      {/* Compact Single-Line Spotify Top Header */}
+      {/* Compact single-line header. Truncation invariant: `min-w-0 flex-1` on
+          the wrapper + `min-w-0 truncate` on `<h1>` + `shrink-0` on icon and
+          buttons ensures narrow mobile widths ellipsis instead of overflowing. */}
       <header className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <img
@@ -301,7 +338,8 @@ export function HomePage() {
         })}
       </div>
 
-      {/* Initial Hydration Skeleton */}
+      {/* Hydration skeleton shown only before `useMarcyStore.init` finishes its
+          first library fetch; afterwards an empty library shows onboarding. */}
       {!initialized && tracks.length === 0 && (
         <section className="mt-5 grid grid-cols-2 gap-3" aria-busy="true" aria-label="Loading library">
           {Array.from({ length: 6 }).map((_, idx) => (
@@ -584,6 +622,7 @@ export function HomePage() {
                             </span>
                             <span>·</span>
                             <span className="truncate">
+                              {/* Remaining wall-clock time adjusted for playback speed (floor 0.5x guards against invalid/zero speed). */}
                               {formatLongDuration(
                                 remainingMs /
                                   Math.max(0.5, progress.playbackSpeed)

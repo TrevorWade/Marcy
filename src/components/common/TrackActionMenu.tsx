@@ -1,3 +1,37 @@
+/**
+ * @file TrackActionMenu.tsx
+ *
+ * Shared bottom-sheet (mobile) / centered modal (desktop) context menu for a
+ * single track or audiobook, triggered via `openTrackActionMenu()` from lists,
+ * `DesktopPlayerBar`, and full-screen player views.
+ *
+ * Context rules:
+ * - Music (`mediaType !== "audiobook"`): shows Play Next, Add to Queue,
+ *   inline Add to Playlist (with create-and-add), Go to Artist, Go to Album
+ *   (when matched), and View Lyrics (only when `isCurrent`).
+ * - Inside a user playlist (`userPlaylistId !== undefined`, music only):
+ *   additionally exposes `Remove from this Playlist`.
+ * - Audiobook (`mediaType === "audiobook"`): hides music queue/playlist/lyrics
+ *   navigation actions and exposes `Chapters & Bookmarks` instead.
+ * - Liked Songs toggle and expandable `Track Details` appear for all items.
+ *
+ * Cross-layer connections:
+ * - Mutating playlists via `addTrackToUserPlaylist` / `removeTrackFromUserPlaylist`
+ *   increments `playlistMutationSeq` in `useMarcyStore` (when an addition
+ *   succeeds, or on removal). `UserPlaylistView` watches `playlistMutationSeq`
+ *   to re-fetch playlist tracks after edits made from this shared menu.
+ * - Uses `useDialogFocusTrap(true, dialogRef, closeTrackActionMenu)` for Tab
+ *   cycling, Escape dismissal, and restoring prior focus when closed.
+ *
+ * Critical invariants:
+ * - Keyed on `${ctx.track.id}:${ctx.userPlaylistId ?? ""}` so opening the menu
+ *   for a different track or playlist context resets all local accordion/input
+ *   state automatically.
+ * - Mounted at `z-[75]` — above standard drawers (`z-[60]`) and import/car
+ *   overlays (`z-[70]`–`z-[72]`), below `SleepTimerModal` (`z-[76]`) and
+ *   `ToastBanner` (`z-[80]`).
+ */
+
 import { useRef, useState } from "react";
 import {
   BookOpen,
@@ -19,12 +53,18 @@ import { useMarcyStore } from "../../store/useMarcyStore";
 import { formatTime } from "../../utils/format";
 import { TrackArtwork } from "./TrackArtwork";
 
+/** Formats a byte count as `"—"` (empty), KB (rounded), or MB (1 decimal). */
 function formatBytes(bytes: number): string {
   if (bytes <= 0) return "—";
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   return `${Math.round(bytes / 1024)} KB`;
 }
 
+/**
+ * Root wrapper for the shared track context menu. Returns `null` when
+ * `actionMenuContext` is closed; otherwise mounts a keyed inner dialog so
+ * local UI state resets cleanly per track/playlist combination.
+ */
 export function TrackActionMenu() {
   const ctx = useMarcyStore((s) => s.actionMenuContext);
   if (!ctx) return null;
@@ -37,11 +77,16 @@ export function TrackActionMenu() {
   );
 }
 
+/**
+ * Inner dialog body mounted only while the menu is open, allowing
+ * `useDialogFocusTrap` to stay active for its entire lifetime.
+ */
 function TrackActionMenuContent({
   track,
   userPlaylistId,
 }: {
   track: TrackRecord;
+  /** Defined only when invoked from inside a user-created playlist view. */
   userPlaylistId?: number;
 }) {
   const favoriteTrackIds = useMarcyStore((s) => s.favoriteTrackIds);
@@ -73,11 +118,15 @@ function TrackActionMenuContent({
   const [creatingPl, setCreatingPl] = useState(false);
   const [showDetails, setShowDetails] = useState(false);
 
+  // Traps Tab/Shift+Tab inside the dialog stack entry, closes on Escape, and
+  // restores focus to the trigger element when unmounted.
   const dialogRef = useRef<HTMLDivElement | null>(null);
   useDialogFocusTrap(true, dialogRef, closeTrackActionMenu);
 
   const isLiked = Boolean(favoriteTrackIds[track.id]);
   const isBook = track.mediaType === "audiobook";
+  // Prefer an exact (album, albumArtist) match for compilation disambiguation,
+  // falling back to album-name-only if tags differ.
   const matchingAlbum = !isBook
     ? albums.find(
         (a) => a.album === track.album && a.albumArtist === track.albumArtist
@@ -85,6 +134,11 @@ function TrackActionMenuContent({
     : undefined;
   const isCurrent = currentUri === track.uri;
 
+  /**
+   * Creates a new user playlist from `newPlName`, adds the current track to it
+   * (incrementing `playlistMutationSeq` in `useMarcyStore`), and closes the menu
+   * only if the add succeeds.
+   */
   const handleCreateAndAdd = async () => {
     const clean = newPlName.trim();
     if (!clean || creatingPl) return;
@@ -260,6 +314,7 @@ function TrackActionMenuContent({
                 </div>
               )}
 
+              {/* Only exposed when opened inside a user playlist; removal increments playlistMutationSeq so UserPlaylistView refreshes */}
               {userPlaylistId !== undefined && (
                 <button
                   type="button"

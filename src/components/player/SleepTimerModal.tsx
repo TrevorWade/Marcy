@@ -1,3 +1,24 @@
+/**
+ * Sleep Timer modal (`z-[76]`) and always-mounted timer ticker driver.
+ *
+ * Layering:
+ * - Renders at the top of the player modal/sheet stack (`z-[76]`), above
+ *   `NowPlayingSheet` (`z-50`), all `z-[60]` sheets/modals (`AudioSettingsModal`,
+ *   `QueueDrawer`, `ChaptersBookmarksDrawer`, `LyricsDrawer`),
+ *   `DiagnosticsModal` (`z-[70]`), and `CarModeOverlay` (`z-[72]`).
+ * - Clicking the backdrop dismisses the modal; inner card stops click propagation.
+ * - Focus trapping and capture-phase `Escape` dismissal are wired via
+ *   `useDialogFocusTrap` inside `SleepTimerModalContent`.
+ *
+ * Cross-layer callers/consumers:
+ * - Reads/writes `mode`, `remainingSec`, `modalOpen`, `startDuration`,
+ *   `startEndOfTrack`, `startEndOfChapter`, and `cancel` from `useSleepTimerStore`.
+ * - Drives `tickSleepTimer()` every `500` ms while `mode !== "off"` even when
+ *   the modal itself is closed (so the timer continues counting down in the
+ *   background).
+ * - Checks `useMarcyStore` for current track presence and audiobook chapters to
+ *   gate the "End of current chapter" option.
+ */
 import { useEffect, useRef } from "react";
 import { BookOpen, Clock, Moon, Music, X } from "lucide-react";
 import { useDialogFocusTrap } from "../../hooks/useDialogFocusTrap";
@@ -8,8 +29,14 @@ import {
   useSleepTimerStore,
 } from "../../store/useSleepTimerStore";
 
+/** Quick duration sleep-timer presets in minutes. */
 const DURATION_PRESETS = [5, 10, 15, 30, 45, 60];
 
+/**
+ * Always-mounted host for the sleep timer interval and modal portal.
+ * Runs the 500ms `tickSleepTimer` loop whenever `mode !== "off"`, and mounts
+ * `SleepTimerModalContent` only while `modalOpen` is true.
+ */
 export function SleepTimerModal() {
   const mode = useSleepTimerStore((s) => s.mode);
   const modalOpen = useSleepTimerStore((s) => s.modalOpen);
@@ -26,6 +53,10 @@ export function SleepTimerModal() {
   return <SleepTimerModalContent />;
 }
 
+/**
+ * Dialog body for selecting or cancelling a sleep timer (`z-[76]`).
+ * Renders bottom-sheet style on mobile and centered modal card on `md+`.
+ */
 function SleepTimerModalContent() {
   const mode = useSleepTimerStore((s) => s.mode);
   const remainingSec = useSleepTimerStore((s) => s.remainingSec);

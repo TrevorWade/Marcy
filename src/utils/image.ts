@@ -1,3 +1,21 @@
+/**
+ * @file image.ts
+ * Browser-side image preprocessing for user-selected folder and playlist cover artwork.
+ *
+ * Consumers: UI cover upload controls pass the returned byte array directly to
+ * `setFolderCustomArt` / `setUserPlaylistCustomArt` (`src/api/library.ts`), which expect
+ * Tauri-serialized `number[]` JPEG bytes.
+ */
+
+/**
+ * Center-crops `file` to a square and re-encodes it as a `size x size` JPEG (quality `0.9`),
+ * returning raw bytes as `number[]` for Tauri IPC serialization.
+ *
+ * Fallback & cleanup:
+ * - If decoding, canvas creation, or JPEG encoding fails, falls back to returning the original
+ *   unmodified file bytes so the backend can attempt handling/validation.
+ * - Always revokes the temporary object URL in `finally` to prevent blob memory leaks.
+ */
 export async function prepareSquareCoverJpeg(
   file: File,
   size = 512
@@ -17,6 +35,7 @@ export async function prepareSquareCoverJpeg(
       throw new Error("Selected image has invalid dimensions");
     }
 
+    // Center-crop rectangle covering the largest square inside the source image.
     const side = Math.min(w, h);
     const sx = Math.floor((w - side) / 2);
     const sy = Math.floor((h - side) / 2);
@@ -39,6 +58,7 @@ export async function prepareSquareCoverJpeg(
     const buf = await blob.arrayBuffer();
     return Array.from(new Uint8Array(buf));
   } catch {
+    // Fall back to raw uploaded bytes if browser canvas decode/encode is unavailable.
     const buf = await file.arrayBuffer();
     return Array.from(new Uint8Array(buf));
   } finally {

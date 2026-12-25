@@ -1,3 +1,34 @@
+/**
+ * Audio Settings modal (`z-[60]`) providing the 10-band graphic EQ, preamp gain,
+ * custom preset CRUD, crossfade duration, pitch-preserved playback speed, queue
+ * swipe gesture toggles, and (on Android) foreground-service battery reliability
+ * guidance.
+ *
+ * Layering:
+ * - Renders at `z-[60]` above `NowPlayingSheet` (`z-50`) and below
+ *   `DiagnosticsModal` (`z-[70]`), `CarModeOverlay` (`z-[72]`), and
+ *   `SleepTimerModal` (`z-[76]`).
+ * - Focus trapping and capture-phase `Escape` dismissal are wired via
+ *   `useDialogFocusTrap`.
+ *
+ * Cross-layer callers/consumers:
+ * - Opened from `NowPlayingSheet` (music utility bar EQ button and audiobook
+ *   speed popover) and settings entry points via `useMarcyStore.setAudioSettingsOpen`.
+ * - Reads/writes `playback`, `eqPresets`, `isAndroid`, `batteryOptimizationIgnored`,
+ *   `queueSwipeRightEnabled`, and `queueSwipeLeftEnabled` in `useMarcyStore`,
+ *   delegating persistence/DSP updates to `applyEq`, `savePreset`, `deletePreset`,
+ *   `setCrossfade`, `setSpeed`, `refreshBatteryOptimization`, and
+ *   `openBatterySettings`.
+ *
+ * Critical invariants:
+ * - While the user is actively dragging an EQ slider or preamp range
+ *   (`isDraggingEqRef.current === true`), incoming `playback.eq` store updates
+ *   must NOT overwrite `draftEq` to avoid thumb snap-back.
+ * - Intermediate slider moves are debounced by 55ms (`scheduleEqSync`), while
+ *   pointer up/cancel and keyboard steps flush immediately (`commitLatestEq`).
+ * - Built-in EQ presets (`preset.isBuiltin`) cannot be deleted; custom preset
+ *   deletion requires a two-step inline confirmation (`confirmDeletePreset`).
+ */
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   BatteryCharging,
@@ -14,12 +45,23 @@ import { useDialogFocusTrap } from "../../hooks/useDialogFocusTrap";
 import { useMarcyStore } from "../../store/useMarcyStore";
 import { formatSpeed } from "../../utils/format";
 
+/** Neutral fallback EQ configuration before `playback` state is hydrated (all gains in dB). */
 const DEFAULT_EQ: EqConfig = {
   enabled: false,
   preampDb: 0,
   bandsDb: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
 };
 
+/**
+ * Single vertical graphic-EQ band slider supporting pointer drag capture and
+ * keyboard nudging.
+ *
+ * Units & hit target:
+ * - `valueDb` spans `-12` to `+12` dB, snapped to `0.5` dB steps.
+ * - Uses `min-w-[44px]` and `w-11` (44px) on mobile for accessible touch targets,
+ *   narrowing to `md:min-w-0 md:w-8` on desktop grid layout.
+ * - `touch-none` prevents vertical page scrolling from stealing pointer drags.
+ */
 function VerticalBandSlider({
   label,
   valueDb,
@@ -41,6 +83,7 @@ function VerticalBandSlider({
     const el = trackRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
+    // Invert Y (top = +12 dB, bottom = -12 dB) and quantize to 0.5 dB increments.
     const ratio = 1 - Math.min(1, Math.max(0, (clientY - rect.top) / rect.height));
     const rawDb = ratio * 24 - 12;
     const snapped = Math.round(rawDb * 2) / 2;
@@ -133,6 +176,14 @@ function VerticalBandSlider({
   );
 }
 
+/**
+ * Modal dialog for equalizer, crossfade, playback speed, queue swipe preferences,
+ * and Android battery optimization status.
+ *
+ * Returns `null` when `audioSettingsOpen` is `false`. Uses a local draft copy of
+ * EQ state (`draftEq` + `latestDraftEqRef`) so rapid pointer drags stay responsive
+ * without racing async store/IPC round-trips.
+ */
 export function AudioSettingsModal() {
   const open = useMarcyStore((s) => s.audioSettingsOpen);
   const isAndroid = useMarcyStore((s) => s.isAndroid);
@@ -170,6 +221,8 @@ export function AudioSettingsModal() {
     null
   );
 
+  // Refs mirror latest draft/preset synchronously so debounced timers and
+  // pointer-up commits never read stale React closure values.
   const eqSyncTimer = useRef<number | null>(null);
   const isDraggingEqRef = useRef(false);
   const dialogRef = useRef<HTMLDivElement | null>(null);
@@ -202,6 +255,8 @@ export function AudioSettingsModal() {
     }
   }, [open, isAndroid, refreshBatteryOptimization]);
 
+  // Re-hydrate local draft from backend playback state whenever the modal is
+  // open and the user is not mid-drag. Joining bandsDb keeps deps primitive.
   const eqBandsKey = playback?.eq.bandsDb.join(",") ?? "";
   useEffect(() => {
     if (!open || !playback || isDraggingEqRef.current) return;
@@ -216,6 +271,8 @@ export function AudioSettingsModal() {
     setActivePresetName(playback.activeEqPreset);
   }, [open, playback?.activeEqPreset, playback?.eq.enabled, playback?.eq.preampDb, eqBandsKey]);
 
+  // Throttle backend EQ IPC updates during continuous drags; flush immediately
+  // on release/toggle/preset selection via commitLatestEq.
   const scheduleEqSync = (nextEq: EqConfig, presetName: string | null) => {
     clearPendingEqSync();
     eqSyncTimer.current = window.setTimeout(() => {
@@ -450,7 +507,7 @@ export function AudioSettingsModal() {
               ))}
             </div>
 
-            {/* Preamp */}
+            {/* Preamp gain (-12 to +12 dB, 0.5 dB step); positive values warn about headroom */}
             <div className="space-y-1 pt-1">
               <div className="flex items-center justify-between text-xs">
                 <span className="font-semibold text-[#A1A1AA]">Preamp</span>
@@ -518,6 +575,7 @@ export function AudioSettingsModal() {
                 })}
               </div>
 
+              {/* Built-in preset protection + two-step inline delete confirmation for custom presets */}
               {(() => {
                 const selectedCustom = eqPresets.find(
                   (p) => p.name === activePresetName && !p.isBuiltin
@@ -751,6 +809,7 @@ export function AudioSettingsModal() {
             </div>
           </section>
 
+          {/* Android foreground-service battery reliability banner (hidden on desktop) */}
           {isAndroid && (
             <section className="rounded-2xl border border-[#2A1619] bg-[#110C0D] p-4 space-y-3">
               <div className="flex items-start justify-between gap-3">

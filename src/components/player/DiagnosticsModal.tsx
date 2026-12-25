@@ -1,8 +1,32 @@
+/**
+ * Audio & MediaSession diagnostics modal (`z-[70]`).
+ *
+ * Layering:
+ * - Renders at `z-[70]` above `NowPlayingSheet` (`z-50`) and secondary `z-[60]`
+ *   sheets/modals (`AudioSettingsModal`, `QueueDrawer`, `ChaptersBookmarksDrawer`,
+ *   `LyricsDrawer`), and below `CarModeOverlay` (`z-[72]`) and `SleepTimerModal`
+ *   (`z-[76]`).
+ * - Focus trapping and capture-phase `Escape` dismissal are wired via
+ *   `useDialogFocusTrap`.
+ *
+ * Cross-layer callers/consumers:
+ * - Controlled by `useMarcyStore.diagnosticsOpen` / `setDiagnosticsOpen`.
+ * - Displays read-only runtime snapshot from `useMarcyStore`: `appInfo`
+ *   (OS/arch/version), `playback` (`status` and active `crossfadeMs` in ms), and
+ *   `eventLogs` (recent MediaSession / car / audio state event lines).
+ */
 import { useRef } from "react";
 import { Activity, X } from "lucide-react";
 import { useDialogFocusTrap } from "../../hooks/useDialogFocusTrap";
 import { useMarcyStore } from "../../store/useMarcyStore";
 
+/**
+ * Read-only modal displaying target platform info, current playback/crossfade
+ * engine state, and the recent `eventLogs` buffer. Returns `null` when closed.
+ *
+ * Calls `useDialogFocusTrap(open, dialogRef, ...)` unconditionally before the
+ * early `if (!open)` return to satisfy React Rules of Hooks.
+ */
 export function DiagnosticsModal() {
   const open = useMarcyStore((s) => s.diagnosticsOpen);
   const setDiagnosticsOpen = useMarcyStore((s) => s.setDiagnosticsOpen);

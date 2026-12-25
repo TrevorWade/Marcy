@@ -1,3 +1,25 @@
+/**
+ * @file SearchPage.tsx
+ * @description Debounced SQLite FTS5 grouped search screen paired with
+ * client-side folder-playlist name matching and an empty-query Browse All grid.
+ *
+ * Cross-layer connections:
+ * - Invokes `searchLibrary(trimmed)` from `src/api/library.ts` (Tauri IPC FTS5
+ *   query returning `GroupedSearchResults` with `elapsedMs`).
+ * - Subscribes to `useMarcyStore` for `searchFocusSeq` (programmatic focus),
+ *   library snapshots (Browse All counts & folder-playlist matching), and
+ *   playback/navigation actions.
+ *
+ * Critical invariants:
+ * - The search `useEffect` debounces IPC calls by 110 ms and guards every
+ *   state update with a per-effect `cancelled` flag so stale responses never
+ *   overwrite newer queries or unmounted state.
+ * - `searchFocusSeq` starts at 0 and is only acted on when `> 0` so initial
+ *   page mount does not steal focus or raise the mobile soft keyboard.
+ * - Top-result dispatch handles all four discriminated `topResult.kind` values:
+ *   `"song"` and `"audiobook"` start playback, while `"album"` and `"artist"`
+ *   open their Library drill-down views.
+ */
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   BookOpen,
@@ -22,6 +44,10 @@ import { pluralize } from "../utils/chapters";
 import { formatLongDuration, formatTime } from "../utils/format";
 import { deriveFolderPlaylists } from "../utils/playlists";
 
+/**
+ * Library search page displaying grouped FTS5 results (`topResult`, `songs`,
+ * `artists`, `albums`, `audiobooks`) alongside matching folder playlists.
+ */
 export function SearchPage() {
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<GroupedSearchResults | null>(null);
@@ -31,6 +57,9 @@ export function SearchPage() {
   const searchFocusSeq = useMarcyStore((s) => s.searchFocusSeq);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
+  // Monotonic counter incremented by `useMarcyStore.focusSearch` (e.g. keyboard
+  // shortcut or tapping Search while already on Search). Skip initial 0 so
+  // mounting the page does not pop the soft keyboard unprompted.
   useEffect(() => {
     if (searchFocusSeq > 0) {
       searchInputRef.current?.focus();
@@ -55,6 +84,13 @@ export function SearchPage() {
   const setLibraryTab = useMarcyStore((s) => s.setLibraryTab);
   const setRoute = useMarcyStore((s) => s.setRoute);
 
+  // Debounced FTS5 grouped search lifecycle:
+  // 1. Blank/whitespace queries clear state immediately without invoking IPC.
+  // 2. Non-empty queries mark `searching = true` and wait 110 ms before calling
+  //    `searchLibrary`, coalescing rapid keystrokes.
+  // 3. The cleanup closure cancels both the pending timer and any in-flight
+  //    response (`cancelled = true`) so out-of-order results cannot win.
+  // 4. Incrementing `retrySeq` re-runs the effect for the same `query`.
   useEffect(() => {
     const trimmed = query.trim();
     if (!trimmed) {
@@ -90,6 +126,12 @@ export function SearchPage() {
     };
   }, [query, retrySeq]);
 
+  /**
+   * Dispatches the primary action for the FTS5 `topResult` card:
+   * - `"song"`: plays a single-track context labeled with the trimmed query.
+   * - `"audiobook"`: plays via `playAudiobook` (within the audiobooks list).
+   * - `"album"` / `"artist"`: navigates to the corresponding Library drill-down.
+   */
   const handlePlayTopResult = () => {
     if (!results?.topResult) return;
     const top = results.topResult;
@@ -109,6 +151,8 @@ export function SearchPage() {
     [folders, tracks]
   );
 
+  // Folder playlists are matched client-side (case-insensitive substring on
+  // folder name) because FTS5 indexes track/album/artist rows rather than folders.
   const matchingPlaylists = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return [];
@@ -117,6 +161,7 @@ export function SearchPage() {
     );
   }, [folderPlaylists, query]);
 
+  // Single pass over `tracks` avoids filtering twice for Browse All counts.
   const browseTiles = useMemo(() => {
     let songCount = 0;
     let bookCount = 0;
@@ -394,6 +439,8 @@ export function SearchPage() {
                     Songs
                   </h2>
                   <div className="space-y-1.5">
+                    {/* Display at most 8 rows, but hand the full `results.songs`
+                        list to `playContext` so skipping continues past row 8. */}
                     {results.songs.slice(0, 8).map((song, idx) => {
                       const isCurrent = currentUri === song.uri;
                       return (

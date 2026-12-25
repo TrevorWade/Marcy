@@ -1,14 +1,44 @@
+/**
+ * @file PlaylistCoverGrid.tsx
+ *
+ * Cover-art tile component for playlists and folder collections.
+ *
+ * Rendering priority:
+ * 1. `customArtHash` (if set): single full-bleed custom cover image.
+ * 2. 2×2 mosaic fallback: when `artHashes.length >= 2` (repeating entries for
+ *    2- and 3-hash inputs so all four grid quadrants are filled).
+ * 3. Single cover image when `artHashes.length === 1`.
+ * 4. `ListMusic` fallback icon when no hashes are provided.
+ *
+ * Cross-layer connections:
+ * - Resolves artwork hashes via `artUrl()` (`src/api/library.ts`), which emits
+ *   `http://marcy-art.localhost/<hash>.jpg` served by Tauri's custom protocol.
+ *
+ * Critical invariants:
+ * - `MosaicTile` tracks failures by the exact hash string (`failedHash !== hash`)
+ *   rather than a boolean so swapping `hash` automatically retries loading
+ *   without requiring a reset effect.
+ */
+
 import { useState } from "react";
 import { ListMusic } from "lucide-react";
 import { artUrl } from "../../api/library";
 
+/** Props for {@link PlaylistCoverGrid}. */
 interface PlaylistCoverGridProps {
+  /** Content-addressed artwork hashes from tracks inside the playlist (used for mosaic fallback). */
   artHashes: string[];
+  /** Optional user-uploaded or folder-specific custom artwork hash; takes priority over `artHashes`. */
   customArtHash?: string | null;
+  /** Accessible alt text forwarded to rendered `<img>` tiles. */
   alt?: string;
+  /** Tailwind sizing/layout classes for the outer square container. */
   className?: string;
+  /** Pixel size for the `ListMusic` fallback icon when no art is available. */
   iconSize?: number;
+  /** Corner-radius preset mapped via {@link ROUNDED_MAP}. */
   rounded?: "md" | "lg" | "xl" | "2xl";
+  /** Highlights the frame with a crimson ring and corner dot when this playlist is actively playing. */
   isPlaying?: boolean;
 }
 
@@ -22,6 +52,11 @@ const ROUNDED_MAP: Record<
   "2xl": "rounded-2xl",
 };
 
+/**
+ * Renders a single lazily decoded cover image with per-hash error fallback.
+ * Storing `failedHash` instead of a boolean avoids stale error state when a
+ * virtualized row or reused slot receives a different artwork hash.
+ */
 function MosaicTile({ hash, alt }: { hash: string; alt: string }) {
   const [failedHash, setFailedHash] = useState<string | null>(null);
   const src = failedHash !== hash ? artUrl(hash) : null;
@@ -45,6 +80,11 @@ function MosaicTile({ hash, alt }: { hash: string; alt: string }) {
   );
 }
 
+/**
+ * Displays a playlist's custom cover when present, otherwise builds a 4-tile
+ * mosaic (for 2+ unique track hashes), a single cover (for 1 hash), or a
+ * `ListMusic` placeholder icon.
+ */
 export function PlaylistCoverGrid({
   artHashes,
   customArtHash = null,
@@ -56,6 +96,8 @@ export function PlaylistCoverGrid({
 }: PlaylistCoverGridProps) {
   const roundCls = ROUNDED_MAP[rounded];
 
+  // Build a 4-slot 2x2 mosaic only when no custom cover overrides it.
+  // For 2 or 3 hashes, duplicate diagonally so the grid never shows blank cells.
   let tiles: string[] = [];
   if (!customArtHash) {
     if (artHashes.length >= 4) {

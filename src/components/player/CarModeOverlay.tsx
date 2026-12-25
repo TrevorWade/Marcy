@@ -1,3 +1,33 @@
+/**
+ * High-contrast, pure-black OLED Night-Time Car Mode overlay (`z-[72]`).
+ *
+ * Layering:
+ * - Renders at `z-[72]` above `NowPlayingSheet` (`z-50`), all `z-[60]` drawers/
+ *   modals (`AudioSettingsModal`, `QueueDrawer`, `ChaptersBookmarksDrawer`,
+ *   `LyricsDrawer`), and `DiagnosticsModal` (`z-[70]`), and below
+ *   `SleepTimerModal` (`z-[76]`) so the Sleep Timer can open over Car Mode.
+ * - Focus trapping and capture-phase `Escape` dismissal are wired via
+ *   `useDialogFocusTrap`.
+ *
+ * Cross-layer callers/consumers:
+ * - Opened via `useMarcyStore.setCarModeOpen(true)` (e.g., from `NowPlayingSheet`
+ *   or keyboard shortcut `C`).
+ * - Reads live playback position (`displayPositionMs`, ticked every 100ms) from
+ *   `usePlaybackClockStore` and sleep timer status from `useSleepTimerStore`.
+ * - Quick-bookmark persists via `addBookmark` IPC helper.
+ *
+ * OLED & safety design:
+ * - Uses true black (`bg-black`) for minimal night glare and OLED pixel power,
+ *   paired with oversized transport targets (`h-16 w-16` / `sm:h-20 sm:w-20`
+ *   and `h-24 w-24` Play/Pause) and zero destructive actions.
+ * - Progress bar animates GPU-composited `transform: scaleX(...)` instead of
+ *   layout width.
+ *
+ * Critical invariants:
+ * - Screen Wake Lock acquisition handles unmount and visibility race conditions
+ *   with an `active` guard: if `navigator.wakeLock.request("screen")` resolves
+ *   after cleanup, the returned sentinel is immediately released.
+ */
 import { useEffect, useMemo, useRef } from "react";
 import {
   BookmarkPlus,
@@ -23,16 +53,27 @@ import {
 import { findActiveChapter, formatChapterDisplay, formatChapterNum } from "../../utils/chapters";
 import { formatTime } from "../../utils/format";
 
+/** Minimal structural typing for `WakeLockSentinel` across WebView TS targets. */
 interface WakeLockSentinelLike {
   release: () => Promise<void>;
 }
 
+/**
+ * Outer shell that mounts `CarModeOverlayContent` only while `carModeOpen` is
+ * true, ensuring Screen Wake Lock and 100ms clock subscriptions are released on close.
+ */
 export function CarModeOverlay() {
   const open = useMarcyStore((s) => s.carModeOpen);
   if (!open) return null;
   return <CarModeOverlayContent />;
 }
 
+/**
+ * Active content for the OLED Night-Time Car Mode overlay (`z-[72]`).
+ * Switches secondary transport controls between audiobook skip (`-15s/+30s`)
+ * and music track navigation (`Prev/Next`), plus safe one-tap Like, Bookmark
+ * (audiobooks only), and Sleep Timer controls.
+ */
 function CarModeOverlayContent() {
   const playback = useMarcyStore((s) => s.playback);
   const currentChapters = useMarcyStore((s) => s.currentChapters);
@@ -56,7 +97,10 @@ function CarModeOverlayContent() {
   const dialogRef = useRef<HTMLDivElement | null>(null);
   useDialogFocusTrap(true, dialogRef, () => setCarModeOpen(false));
 
-  // Best-effort Screen Wake Lock while Car Mode is open
+  // Best-effort Screen Wake Lock lifecycle while Car Mode is mounted:
+  // - Re-acquires on `visibilitychange` back to "visible" (browsers auto-release
+  //   screen locks when backgrounded).
+  // - Uses `active` to release any sentinel that resolves after unmount.
   useEffect(() => {
     let sentinel: WakeLockSentinelLike | null = null;
     let active = true;
@@ -73,6 +117,7 @@ function CarModeOverlayContent() {
           }
           const acquired = await nav.wakeLock.request("screen");
           if (!active) {
+            // Unmounted while wakeLock.request() was pending — release immediately.
             void acquired.release().catch(() => {});
             return;
           }
@@ -119,6 +164,7 @@ function CarModeOverlayContent() {
       : track?.durationMs ?? 0;
   const progressPct = dur > 0 ? Math.min(1, Math.max(0, displayPositionMs / dur)) : 0;
 
+  /** Persists a bookmark at the floored `displayPositionMs` (ms) with chapter label context. */
   const handleQuickBookmark = async () => {
     if (!trackRecord) return;
     const chLabel = activeChapter

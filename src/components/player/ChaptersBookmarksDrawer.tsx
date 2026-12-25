@@ -1,3 +1,29 @@
+/**
+ * Audiobook Chapters & Bookmarks drawer (`z-[60]`).
+ *
+ * Layering:
+ * - Renders at `z-[60]` above `NowPlayingSheet` (`z-50`) and below
+ *   `DiagnosticsModal` (`z-[70]`), `CarModeOverlay` (`z-[72]`), and
+ *   `SleepTimerModal` (`z-[76]`).
+ * - Focus trapping and capture-phase `Escape` dismissal are wired via
+ *   `useDialogFocusTrap`.
+ *
+ * Cross-layer callers/consumers:
+ * - Driven by `useMarcyStore.chaptersTrack` (set via `openChaptersForTrack` /
+ *   `openChaptersForCurrent`).
+ * - Reads live playback position (`displayPositionMs`, ticked every 100ms) from
+ *   `usePlaybackClockStore` when viewing the currently playing audiobook;
+ *   otherwise falls back to saved `AudiobookProgress.positionMs`.
+ * - Calls library IPC helpers `getTrackChapters`, `listBookmarks`,
+ *   `getAudiobookProgress`, `addBookmark`, and `deleteBookmark`.
+ * - Docks `SubSheetMiniTransport` at the bottom (in-flow `shrink-0` footer).
+ *
+ * Critical invariants:
+ * - Keying `ChaptersBookmarksDrawerContent` by `track.id` resets tab/note/loading
+ *   state cleanly when switching audiobooks.
+ * - The async fetch effect guards state updates with a `cancelled` flag to
+ *   prevent stale chapter/bookmark responses from clobbering a newer track.
+ */
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Bookmark,
@@ -29,12 +55,22 @@ import { formatLongDuration, formatSpeed, formatTime } from "../../utils/format"
 import { TrackArtwork } from "../common/TrackArtwork";
 import { SubSheetMiniTransport } from "./SubSheetMiniTransport";
 
+/**
+ * Outer shell that mounts `ChaptersBookmarksDrawerContent` keyed by `track.id`
+ * only when a target audiobook is selected.
+ */
 export function ChaptersBookmarksDrawer() {
   const track = useMarcyStore((s) => s.chaptersTrack);
   if (!track) return null;
   return <ChaptersBookmarksDrawerContent key={track.id} track={track} />;
 }
 
+/**
+ * Active content for the Chapters & Bookmarks drawer (`z-[60]`). Supports both
+ * the currently playing audiobook (live `seek` / `skipBy`) and inspecting an
+ * inactive audiobook (launches playback at the chosen chapter/bookmark via
+ * `playAudiobook`).
+ */
 function ChaptersBookmarksDrawerContent({ track }: { track: TrackRecord }) {
   const playback = useMarcyStore((s) => s.playback);
   const displayPositionMs = usePlaybackClockStore((s) => s.displayPositionMs);
@@ -56,6 +92,8 @@ function ChaptersBookmarksDrawerContent({ track }: { track: TrackRecord }) {
 
   const isPlayingThisBook = playback?.currentTrack?.uri === track.uri;
 
+  // Load chapters, bookmarks, and saved progress in parallel; ignore stale
+  // resolutions if `track.id` changes or the drawer closes mid-request.
   useEffect(() => {
     let cancelled = false;
     setChapters([]);
@@ -89,6 +127,8 @@ function ChaptersBookmarksDrawerContent({ track }: { track: TrackRecord }) {
     };
   }, [track.id, setError]);
 
+  // Live clock applies only to the currently playing book; speed-adjusted
+  // remaining duration divides raw ms by playback speed (clamped >= 0.5x).
   const currentPosMs = isPlayingThisBook
     ? displayPositionMs
     : progress?.positionMs ?? 0;
@@ -124,6 +164,7 @@ function ChaptersBookmarksDrawerContent({ track }: { track: TrackRecord }) {
     );
   }, [activeChapter, currentPosMs]);
 
+  /** Seeks within the active audiobook, or starts playback at `ms` for another book. */
   const jumpToPosition = async (ms: number) => {
     if (isPlayingThisBook) {
       await seek(ms);
@@ -132,6 +173,7 @@ function ChaptersBookmarksDrawerContent({ track }: { track: TrackRecord }) {
     }
   };
 
+  /** Persists a new bookmark at `currentPosMs` (ms) and keeps the list sorted ascending. */
   const handleCreateBookmark = async () => {
     const note =
       noteInput.trim() ||
@@ -147,6 +189,7 @@ function ChaptersBookmarksDrawerContent({ track }: { track: TrackRecord }) {
     }
   };
 
+  /** Deletes a persisted bookmark by ID and removes it from local list state. */
   const handleDeleteBookmark = async (bookmarkId: number) => {
     try {
       await deleteBookmark(bookmarkId);
