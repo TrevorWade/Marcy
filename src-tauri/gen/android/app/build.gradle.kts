@@ -1,3 +1,15 @@
+/**
+ * Android application module build script for Marcy (`com.marcy.player`).
+ *
+ * Key build/security contracts:
+ * - Cleartext HTTP traffic is disabled by default (`usesCleartextTraffic = "false"`) and
+ *   enabled only in `debug` builds for local dev-server connections.
+ * - Release signing credentials are loaded from optional `rootProject.file("keystore.properties")`.
+ * - A `gradle.taskGraph.whenReady` guard at the bottom blocks `assemble*Release` /
+ *   `bundle*Release` unless a valid release keystore exists or `-PallowUnsigned=true` is passed.
+ * - Applies `tauri.build.gradle.kts` (generated Tauri dependency/plugin wiring) and links
+ *   the Rust workspace via `rust { rootDirRel = "../../../" }`.
+ */
 import java.util.Properties
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
@@ -18,6 +30,7 @@ android {
     compileSdk = 37
     namespace = "com.marcy.player"
     defaultConfig {
+        // Disallow cleartext HTTP in release/default manifests; debug overrides this to "true".
         manifestPlaceholders["usesCleartextTraffic"] = "false"
         applicationId = "com.marcy.player"
         minSdk = 24
@@ -26,6 +39,7 @@ android {
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
     }
     signingConfigs {
+        // Configure release signing only when keystore.properties exists with all four non-blank keys.
         val keystorePropsFile = rootProject.file("keystore.properties")
         if (keystorePropsFile.exists()) {
             val props = Properties().apply {
@@ -69,6 +83,7 @@ android {
             optimization {
                enable = true
             }
+            // Includes proguard-rules.pro (keeps Tauri plugin @Command/@InvokeArg & MediaButtonReceiver).
             proguardFiles(
                 *fileTree(".") {
                   include("**/*.pro")
@@ -109,6 +124,8 @@ dependencies {
 
 apply(from = file("tauri.build.gradle.kts"))
 
+// Fail-fast release signing guard: prevent accidental unsigned Play/release artifacts
+// unless explicitly overridden with `-PallowUnsigned=true`.
 gradle.taskGraph.whenReady {
     val allowUnsigned = (project.findProperty("allowUnsigned") as? String)?.toBoolean() == true
     val releaseAppTaskRequested = allTasks.any { task ->

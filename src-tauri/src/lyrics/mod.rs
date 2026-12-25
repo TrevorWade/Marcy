@@ -1,3 +1,36 @@
+//! Offline-first lyrics resolution and LRCLIB client for Marcy.
+//!
+//! ## Role in Marcy
+//! Called by the Tauri IPC command layer to fetch lyrics for the currently playing
+//! track. Results are returned directly to the frontend lyrics panel as
+//! [`LyricsResult`] (with camelCase JSON fields) and LRCLIB hits/misses are cached
+//! in SQLite via [`crate::db::Database`].
+//!
+//! ## Resolution precedence
+//! 1. Local sidecar `.lrc` file (`LyricsSource::LocalLrc`) — capped at
+//!    [`MAX_SIDECAR_LRC_BYTES`] (2 MiB).
+//! 2. Embedded audio tag lyrics via `lofty` (`ItemKey::Lyrics`, `LyricsSource::Embedded`).
+//! 3. SQLite cache (`LyricsSource::LrclibCached` or fresh negative cache), skipped
+//!    when `force_refresh` is `true`.
+//! 4. LRCLIB network lookup (`LyricsSource::Lrclib`): `/api/get` exact match when
+//!    artist is known, falling back to `/api/search` with candidate scoring.
+//!    Skipped for [`MediaType::Audiobook`] and blank titles.
+//!
+//! ## Caching, rate-limiting & error invariants
+//! - **Sidecar `.lrc` cap**: [`MAX_SIDECAR_LRC_BYTES`] (2 MiB) prevents loading
+//!   runaway files; reads use `take(MAX + 1)` to detect overflow without reading
+//!   the whole file. (Note: LRCLIB JSON responses rely on the 8 s HTTP timeout and
+//!   do not currently apply a separate response-body byte cap.)
+//! - **7-day negative cache**: only `Ok(None)` from [`fetch_from_lrclib`] (404/410
+//!   on `/api/search`, or no usable candidates) writes `source = "none"` with
+//!   [`NEGATIVE_CACHE_TTL_SECS`] (7 days). Transient/5xx errors return `Err` and
+//!   do **not** poison the cache.
+//! - **429 backoff**: HTTP 429 sets the process-wide [`LRCLIB_BACKOFF_UNTIL`]
+//!   timestamp from `Retry-After` clamped to `[10, 600]` seconds (default 60 s).
+//!   Other HTTP errors (such as 5xx) return `Err` without updating backoff.
+//! - On Android, local sidecars and embedded audio tags are opened via
+//!   `marcy_audio().open_file_fd()` (SAF `content://` fds).
+
 pub mod lrc;
 
 use std::fs::File;
@@ -19,29 +52,41 @@ use crate::audio::MediaType;
 use crate::db::{CachedLyricsRecord, Database};
 use lrc::{parse_lrc, LyricLine};
 
+/// Origin of a resolved [`LyricsResult`], serialized as camelCase for the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LyricsSource {
+    /// Sidecar `.lrc` file sitting next to the audio file (highest precedence).
     LocalLrc,
+    /// Embedded lyrics tag read from the audio container via `lofty`.
     Embedded,
+    /// Freshly fetched from `https://lrclib.net`.
     Lrclib,
+    /// Loaded from Marcy's SQLite `lyrics_cache` table.
     LrclibCached,
+    /// No lyrics found (or fresh negative cache hit / audiobook / blank title).
     None,
 }
 
+/// Lyrics payload returned to the frontend for a single track.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LyricsResult {
     pub track_uri: String,
     pub source: LyricsSource,
+    /// `true` when `lines` contains parsed timestamped cues.
     pub synced: bool,
     pub instrumental: bool,
+    /// Sorted timestamped cues (empty when unsynced or instrumental).
     pub lines: Vec<LyricLine>,
+    /// Unsynced fallback text (may also be populated alongside `lines`).
     pub plain_lyrics: Option<String>,
+    /// Raw `[offset:]` in milliseconds reported by the LRC header (already applied to `lines`).
     pub offset_ms: i64,
 }
 
 impl LyricsResult {
+    /// Constructs an empty [`LyricsSource::None`] result for `track_uri`.
     pub fn empty(track_uri: String) -> Self {
         Self {
             track_uri,
@@ -55,6 +100,7 @@ impl LyricsResult {
     }
 }
 
+/// JSON shape returned by LRCLIB `/api/get` and `/api/search`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LrclibRecord {
@@ -62,6 +108,7 @@ struct LrclibRecord {
     track_name: String,
     #[serde(default)]
     artist_name: String,
+    /// Track length in seconds (LRCLIB wire unit, not milliseconds).
     #[serde(default)]
     duration: Option<f64>,
     #[serde(default)]
@@ -72,6 +119,7 @@ struct LrclibRecord {
     synced_lyrics: Option<String>,
 }
 
+/// Shared lazily-initialized HTTP client for LRCLIB requests (8 s timeout, Marcy User-Agent).
 fn http_client() -> &'static Client {
     static CLIENT: OnceLock<Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
@@ -87,10 +135,16 @@ fn http_client() -> &'static Client {
     })
 }
 
+/// Maximum sidecar `.lrc` file size read from disk or Android SAF fd (2 MiB).
 const MAX_SIDECAR_LRC_BYTES: u64 = 2 * 1024 * 1024;
+/// TTL for cached negative (`source == "none"`) LRCLIB lookups (7 days in seconds).
 const NEGATIVE_CACHE_TTL_SECS: i64 = 7 * 24 * 60 * 60;
+/// Process-wide Unix timestamp (seconds) before which LRCLIB requests are skipped
+/// after receiving HTTP 429 (`Retry-After` clamped to `[10, 600]` s).
 static LRCLIB_BACKOFF_UNTIL: AtomicI64 = AtomicI64::new(0);
 
+/// Reads numeric `Retry-After` seconds from an HTTP 429 response, clamped to `[10, 600]`.
+/// Falls back to 60 s when absent or not an integer (e.g. HTTP-date format).
 fn parse_retry_after_secs(resp: &reqwest::Response) -> i64 {
     resp.headers()
         .get(reqwest::header::RETRY_AFTER)
@@ -107,6 +161,8 @@ fn unix_now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// Decodes raw lyric bytes as UTF-8, falling back to Latin-1 byte-to-char mapping
+/// so legacy Windows-1252/ISO-8859-1 `.lrc` files remain readable without failing.
 fn read_text_lossy(bytes: &[u8]) -> String {
     match std::str::from_utf8(bytes) {
         Ok(s) => s.to_string(),
@@ -114,6 +170,11 @@ fn read_text_lossy(bytes: &[u8]) -> String {
     }
 }
 
+/// Normalizes raw synced/plain/instrumental lyric payloads into a [`LyricsResult`].
+///
+/// When `synced_lrc` is present but yields no timestamped cues after parsing (e.g.,
+/// plain text stored in a `.lrc` file or tag), falls back to `synced: false` with
+/// `plain_lyrics` populated rather than dropping the text.
 fn build_result_from_raw(
     track_uri: String,
     source: LyricsSource,
@@ -179,6 +240,10 @@ fn build_result_from_raw(
     }
 }
 
+/// Extracts embedded lyrics (`ItemKey::Lyrics`) from an audio stream via `lofty`.
+///
+/// Skips stream property parsing (`read_properties(false)`) for speed, checks the
+/// primary tag first, and falls back to scanning secondary tags if absent.
 fn extract_embedded_lyrics_from_reader<R: Read + Seek>(
     mut reader: R,
     file_name: &str,
@@ -223,6 +288,11 @@ fn extract_embedded_lyrics_from_reader<R: Read + Seek>(
     None
 }
 
+/// Loads a sibling `.lrc` sidecar file up to [`MAX_SIDECAR_LRC_BYTES`] (2 MiB).
+///
+/// Checks the DB-indexed `lrc_uri` first; on desktop, also probes `<track>.lrc` on
+/// disk if the DB pointer is missing or stale. On Android, only the DB-indexed SAF
+/// `lrc_uri` is opened via `marcy_audio().open_file_fd()`.
 async fn load_local_sidecar_text<R: Runtime>(
     app: &AppHandle<R>,
     db: &Arc<Database>,
@@ -248,6 +318,7 @@ async fn load_local_sidecar_text<R: Runtime>(
         return tauri::async_runtime::spawn_blocking(move || {
             let file = File::open(candidate_path).ok()?;
             let mut bytes = Vec::new();
+            // Read MAX + 1 bytes so oversized sidecars are rejected without allocating unbounded memory.
             file.take(MAX_SIDECAR_LRC_BYTES + 1).read_to_end(&mut bytes).ok()?;
             if bytes.len() as u64 > MAX_SIDECAR_LRC_BYTES {
                 return None;
@@ -274,6 +345,7 @@ async fn load_local_sidecar_text<R: Runtime>(
             }
             let file = unsafe { File::from_raw_fd(fd) };
             let mut bytes = Vec::new();
+            // Read MAX + 1 bytes so oversized sidecars are rejected without allocating unbounded memory.
             file.take(MAX_SIDECAR_LRC_BYTES + 1).read_to_end(&mut bytes).ok()?;
             if bytes.len() as u64 > MAX_SIDECAR_LRC_BYTES {
                 return None;
@@ -287,6 +359,7 @@ async fn load_local_sidecar_text<R: Runtime>(
     }
 }
 
+/// Reads embedded lyrics from the track's audio container on a blocking thread.
 async fn load_embedded_lyrics_text<R: Runtime>(
     app: &AppHandle<R>,
     track_uri: &str,
@@ -330,6 +403,13 @@ async fn load_embedded_lyrics_text<R: Runtime>(
     }
 }
 
+/// Picks the highest-scoring non-empty LRCLIB search candidate.
+///
+/// Scoring weights:
+/// - Synced lyrics: `+1000` | Plain only: `+200` | Instrumental only: `+100`
+/// - Duration match (when `duration_ms > 0`): `<= 3 s` `+500`, `<= 8 s` `+200`, `> 25 s` `-300`
+/// - Exact case-insensitive title match: `+150`
+/// - Exact case-insensitive artist match: `+100`
 fn select_best_candidate<'a>(
     candidates: &'a [LrclibRecord],
     title: &str,
@@ -394,6 +474,23 @@ fn select_best_candidate<'a>(
         })
 }
 
+/// Queries LRCLIB for lyrics (`duration_ms` in milliseconds).
+///
+/// Strategy:
+/// 1. Short-circuits with `Err` while [`LRCLIB_BACKOFF_UNTIL`] is in the future.
+/// 2. When `artist` is known (not empty and not `"Unknown Artist"`), tries exact
+///    `/api/get` first (rounding `duration_ms` to nearest second). Non-429 errors
+///    on `/api/get` fall through silently to `/api/search`.
+/// 3. Falls back to `/api/search` (using `track_name` + `artist_name`, or `q` if
+///    artist is unknown) and picks the best candidate with [`select_best_candidate`].
+///
+/// Return semantics:
+/// - `Ok(Some(rec))`: usable synced, plain, or instrumental match found.
+/// - `Ok(None)`: no match (empty title, empty search results, or HTTP 404/410 on
+///   `/api/search`) — caller may persist a negative cache entry.
+/// - `Err(msg)`: backoff active, HTTP 429 (also updates [`LRCLIB_BACKOFF_UNTIL`]),
+///   network/decode error, or non-404/410 error status (e.g. 5xx) — caller must
+///   **not** write a negative cache entry.
 pub async fn fetch_from_lrclib(
     title: &str,
     artist: &str,
@@ -483,6 +580,8 @@ pub async fn fetch_from_lrclib(
         return Err(format!("LRCLIB rate-limited (retry after {wait}s)"));
     }
 
+    // Only explicit 404/410 responses are treated as confirmed misses eligible for negative caching;
+    // 5xx and other HTTP errors return Err so the caller does not poison the 7-day cache.
     if !resp.status().is_success() {
         return match resp.status() {
             reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE => Ok(None),
@@ -504,6 +603,8 @@ pub async fn fetch_from_lrclib(
     Ok(chosen.map(|rec| lrclib_to_cached(String::new(), rec)))
 }
 
+/// Converts a wire [`LrclibRecord`] into a [`CachedLyricsRecord`] stamped with
+/// the current Unix time and parsed `[offset:]`.
 fn lrclib_to_cached(track_uri: String, rec: &LrclibRecord) -> CachedLyricsRecord {
     let parsed_offset = rec
         .synced_lyrics
@@ -529,6 +630,14 @@ fn lrclib_to_cached(track_uri: String, rec: &LrclibRecord) -> CachedLyricsRecord
     }
 }
 
+/// Evaluates offline lyrics sources in strict precedence order:
+/// 1. `local_sidecar_text` (`LyricsSource::LocalLrc`)
+/// 2. `embedded_text` (`LyricsSource::Embedded`)
+/// 3. SQLite cache (`LyricsSource::LrclibCached`, or `LyricsSource::None` when a
+///    negative cache row is younger than [`NEGATIVE_CACHE_TTL_SECS`]), skipped if
+///    `force_refresh` is `true`.
+///
+/// Returns `None` when the caller should proceed to LRCLIB network resolution.
 pub async fn resolve_lyrics_offline_first(
     db: &Arc<Database>,
     local_sidecar_text: Option<&str>,
@@ -578,6 +687,12 @@ pub async fn resolve_lyrics_offline_first(
     None
 }
 
+/// Full lyrics resolution entry point invoked by Tauri IPC.
+///
+/// Runs offline sources first (avoiding embedded-tag reads when a sidecar `.lrc`
+/// already exists), skips network lookups for [`MediaType::Audiobook`] or empty
+/// titles, caches successful hits and confirmed `Ok(None)` misses (7-day TTL),
+/// and falls back to any prior cached row when `force_refresh` fails offline.
 pub async fn resolve_lyrics<R: Runtime>(
     app: &AppHandle<R>,
     db: &Arc<Database>,

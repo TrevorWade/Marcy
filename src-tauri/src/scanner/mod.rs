@@ -1,3 +1,22 @@
+//! Cross-platform audio library scanner, metadata extractor, and incremental DB indexer.
+//!
+//! ## Role in Marcy
+//! - Invoked by Tauri scan commands and post-import hooks (e.g. [`crate::importer`]
+//!   after spotDL finishes) via [`scan_folder`].
+//! - Desktop scans walk the filesystem with `WalkDir` (max depth 8); Android scans
+//!   either query SAF tree folders via `marcy_audio().list_folder_entries()` or
+//!   bulk-import `MediaStore` via [`import_mediastore_music`].
+//! - Emits `marcy://scan-progress` (throttled to ~200 ms, plus first/last item) and
+//!   `marcy://library-updated` (every 20 updated tracks and once at completion).
+//!
+//! ## Incremental scan invariants
+//! - A file is skipped unchanged **only** when all four fingerprint fields match the
+//!   DB row: `(mtime_ms, size_bytes, expected_media_type, lrc_uri)` (MediaStore skips
+//!   the `lrc_uri` check). Changing a folder's [`FolderKind`] therefore forces
+//!   reclassification instead of silently skipping unchanged files.
+//! - After scanning, `delete_missing_folder_tracks` prunes DB rows absent from
+//!   `active_uris` and `rebuild_search_index` refreshes FTS5.
+
 pub mod art;
 
 use std::collections::{HashMap, HashSet};
@@ -22,8 +41,11 @@ use crate::db::{
 
 pub use art::ArtCache;
 
+/// Audio file extensions indexed during desktop directory walks (lowercased).
 const SUPPORTED_EXTS: &[&str] = &["mp3", "flac", "ogg", "wav", "m4a", "m4b", "mp4"];
 
+/// Derives a fallback display title from a filename, collapsing double `.m4b.mp4`
+/// audiobook extensions (e.g. `"Dune.m4b.mp4"` -> `"Dune"`).
 fn clean_fallback_title(file_name: &str) -> String {
     let stem = Path::new(file_name)
         .file_stem()
@@ -39,6 +61,7 @@ fn clean_fallback_title(file_name: &str) -> String {
     }
 }
 
+/// Metadata and chapter markers extracted from a single audio file stream.
 pub struct ParsedAudioMeta {
     pub media_type: MediaType,
     pub title: String,
@@ -47,11 +70,24 @@ pub struct ParsedAudioMeta {
     pub album: String,
     pub track_no: Option<u32>,
     pub disc_no: Option<u32>,
+    /// Track duration in milliseconds (`0` if container properties are missing/corrupt).
     pub duration_ms: u64,
+    /// Content-addressed key stored in [`ArtCache`] (see [`crate::scanner::art`]).
     pub art_hash: Option<String>,
     pub chapters: Vec<NewChapterInput>,
 }
 
+/// Probes tags, cover art, duration, and MP4 chapters from any seekable reader.
+///
+/// Design notes:
+/// - Probes by magic bytes first via `lofty::probe::Probe::guess_file_type()`,
+///   falling back to extension lookup (`FileType::from_ext`) after rewinding.
+/// - Prefers `PictureType::CoverFront`, otherwise takes the first embedded picture
+///   and persists it through `art_cache.store_artwork()`.
+/// - For `m4b`/`m4a`/`mp4` files, performs a second pass with `mp4ameta` to fill
+///   missing duration/basic tags and extract chapters (`chapter_track` preferred
+///   over `chapter_list`).
+/// - Defaults `album_artist` to `artist` when empty so album grouping stays stable.
 pub fn parse_audio_stream<R: Read + Seek>(
     mut reader: R,
     file_name: &str,
@@ -181,6 +217,11 @@ pub fn parse_audio_stream<R: Read + Seek>(
     }
 }
 
+/// Sorts raw `(start_ms, title)` pairs chronologically and fills contiguous
+/// `end_ms` bounds (next chapter's start, or `total_duration_ms` for the last).
+///
+/// Blank titles default to `"Chapter {:02}"` using the 0-based sorted index.
+/// Uses `.max(*start_ms)` so out-of-range duration metadata never produces `end_ms < start_ms`.
 pub fn build_chapter_records(
     mut raw: Vec<(u64, String)>,
     total_duration_ms: u64,
@@ -212,6 +253,7 @@ pub fn build_chapter_records(
     out
 }
 
+/// Emits a `marcy://scan-progress` event to the webview on Android.
 #[cfg(target_os = "android")]
 fn emit_scan_progress<R: Runtime>(
     app: &tauri::AppHandle<R>,
@@ -235,6 +277,8 @@ fn emit_scan_progress<R: Runtime>(
     );
 }
 
+/// Convenience wrapper around [`scan_desktop_directory_inner`] with no-op callbacks
+/// (used by tests and headless callers).
 pub fn scan_desktop_directory(
     db: &Database,
     art_cache: &ArtCache,
@@ -254,6 +298,16 @@ pub fn scan_desktop_directory(
     )
 }
 
+/// Walks a desktop directory (max depth 8), pairs sibling `.lrc` sidecars,
+/// incrementally upserts changed/new tracks, prunes deleted rows, and rebuilds FTS5.
+///
+/// Fingerprint skip logic:
+/// - `mtime` is converted to Unix epoch **milliseconds** (`i64`).
+/// - Sidecar matching keys on `(parent_dir, lowercased_stem)`, so `.lrc` files
+///   added, moved, or removed trigger a track re-index even if the audio file's
+///   `mtime` and `size_bytes` are unchanged.
+/// - `expected_media_type` is included so changing a folder's [`FolderKind`]
+///   forces reclassification on rescan.
 fn scan_desktop_directory_inner<FP, FB>(
     db: &Database,
     art_cache: &ArtCache,
@@ -460,6 +514,8 @@ where
     Ok(summary)
 }
 
+/// Scans a registered library folder by ID, dispatching to the desktop filesystem
+/// walker or Android SAF / `MediaStore` importer based on platform and URI scheme.
 pub fn scan_folder<R: Runtime>(
     app: &tauri::AppHandle<R>,
     db: &Database,
@@ -505,6 +561,13 @@ pub fn scan_folder<R: Runtime>(
     }
 }
 
+/// Android Storage Access Framework (SAF) folder scanner.
+///
+/// Lists entries via Kotlin `marcy_audio().list_folder_entries()`, skips unchanged
+/// `(mtime_ms, size_bytes, expected_media_type, lrc_uri)` fingerprints, and opens
+/// changed files via raw POSIX fd wrapped in [`File::from_raw_fd`] (ownership is
+/// transferred to `File`, which closes the fd on drop). Falls back to filename-only
+/// metadata when a SAF fd cannot be opened.
 #[cfg(target_os = "android")]
 fn scan_android_saf_folder<R: Runtime>(
     app: &tauri::AppHandle<R>,
@@ -623,6 +686,13 @@ fn scan_android_saf_folder<R: Runtime>(
     Ok(summary)
 }
 
+/// Imports all audio items from Android `MediaStore` into the virtual
+/// `"mediastore://audio"` folder (`FolderKind::Music`).
+///
+/// Unlike SAF folder scans, `MediaStore` does not supply sidecar `.lrc` URIs, so
+/// the incremental fingerprint check compares only `(mtime_ms, size_bytes,
+/// expected_media_type)` and stores `lrc_uri: None`. Falls back to MediaStore's
+/// reported title/artist/album/duration if opening the `content://` fd fails.
 #[cfg(target_os = "android")]
 pub fn import_mediastore_music<R: Runtime>(
     app: &tauri::AppHandle<R>,
@@ -752,6 +822,8 @@ pub fn import_mediastore_music<R: Runtime>(
     Ok(summary)
 }
 
+/// Builds minimal filename-derived metadata when an Android SAF document fd cannot
+/// be opened for tag probing.
 #[cfg(target_os = "android")]
 fn fallback_meta(file_name: &str, folder_kind: FolderKind) -> ParsedAudioMeta {
     let title = clean_fallback_title(file_name);

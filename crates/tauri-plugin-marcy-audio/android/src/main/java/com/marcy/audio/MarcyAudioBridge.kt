@@ -22,7 +22,27 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 import kotlin.math.roundToInt
 
+/**
+ * Process-wide bridge singleton connecting [MarcyAudioPlugin] (Tauri IPC) to
+ * [MarcyMediaSessionService] (Media3 `MediaSessionService` / `ExoPlayer`).
+ *
+ * Responsibilities:
+ * - Lazily connects and maintains a [MediaController] bound to [MarcyMediaSessionService],
+ *   queuing actions while connection is pending and reconnecting on disconnect.
+ * - Offloads artwork extraction and [MediaItem] construction to [ioExecutor].
+ * - Caches `@Volatile` volume, speed, crossfade, EQ, and staged-next snapshots so
+ *   `MarcyMediaSessionService.onCreate()` hydrates them if the service starts lazily.
+ * - Emits structured [JSObject] events back to the plugin listener sink (`"audioEvent"`).
+ *
+ * Critical invariants:
+ * - [stageLock] and [stageSeq] serialize all updates/clears to [currentStagedTrack] so a
+ *   slow background artwork extraction can never resurrect a superseded or cleared next track.
+ * - [loadSeq] invalidates stale [loadAndPlay] requests superseded before controller execution.
+ * - Event payload keys (`kind`, `status`, `uri`, `positionMs`, `durationMs`, `command`,
+ *   `seekMs`, `message`) must match `NativeAudioEvent` in `src/models.rs`.
+ */
 object MarcyAudioBridge {
+    /** Prepared next-track metadata handed from [stageNext] to [MarcyMediaSessionService]. */
     data class StagedTrackInfo(
         val uri: String,
         val mediaItem: MediaItem,
@@ -32,8 +52,11 @@ object MarcyAudioBridge {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    // Monotonic sequence counters discard stale async loads/stages after rapid track switches.
     private val loadSeq = AtomicLong(0L)
     private val stageSeq = AtomicLong(0L)
+    // Guards stageSeq increments paired with currentStagedTrack writes across caller threads,
+    // ioExecutor, mainHandler, and MarcyMediaSessionService.clearStagedTrack() callers.
     private val stageLock = Any()
 
     private var controllerFuture: ListenableFuture<MediaController>? = null
@@ -43,44 +66,57 @@ object MarcyAudioBridge {
     @Volatile
     private var eventSink: ((JSObject) -> Unit)? = null
 
+    /** Latest accepted next track staged for pre-prepare/crossfade; guarded by [stageLock] on write. */
     @Volatile
     var currentStagedTrack: StagedTrackInfo? = null
         private set
 
+    /** Cached linear master volume in `[0.0, 1.0]` hydrated by [MarcyMediaSessionService.onCreate]. */
     @Volatile
     var currentMasterVolume: Float = 1.0f
         private set
 
+    /** Cached playback speed multiplier in `[0.5, 3.0]` hydrated on service start. */
     @Volatile
     var currentSpeed: Float = 1.0f
         private set
 
+    /** Cached requested crossfade duration in milliseconds (`[0, 12000]`). */
     @Volatile
     var currentCrossfadeMs: Int = 0
         private set
 
+    /** Cached EQ enable flag hydrated into both players on service start. */
     @Volatile
     var eqEnabled: Boolean = false
         private set
 
+    /** Cached EQ preamp gain in dB (`[-12.0, +12.0]`). */
     @Volatile
     var eqPreampDb: Float = 0f
         private set
 
+    /** Cached 10-band EQ gains in dB (`[-12.0, +12.0]`). */
     @Volatile
     var eqBandsDb: FloatArray = FloatArray(10)
         private set
 
+    /** Registers the Tauri plugin event sink (`trigger("audioEvent", payload)`). */
     fun setEventSink(sink: (JSObject) -> Unit) {
         eventSink = sink
     }
 
+    // Hard cap on raw embedded artwork bytes before decoding to avoid OOM from huge cover art.
     private const val MAX_ARTWORK_RAW_BYTES = 20 * 1024 * 1024
 
     private fun finiteCoerce(v: Float, min: Float, max: Float, fallback: Float): Float {
         return if (v.isFinite()) v.coerceIn(min, max) else fallback
     }
 
+    /**
+     * Atomically invalidates any in-flight [stageNext] work and clears [currentStagedTrack].
+     * Called by [MarcyMediaSessionService] when loading a new track or triggering crossfade.
+     */
     fun clearStagedTrack() {
         synchronized(stageLock) {
             stageSeq.incrementAndGet()
@@ -88,6 +124,7 @@ object MarcyAudioBridge {
         }
     }
 
+    // Must be called on the main thread.
     private fun resetController() {
         val fut = controllerFuture
         controller = null
@@ -97,6 +134,8 @@ object MarcyAudioBridge {
         }
     }
 
+    // Runs [action] on the main thread with a connected MediaController, lazily binding to
+    // MarcyMediaSessionService and queueing actions while buildAsync() is in flight.
     private fun withController(context: Context, action: (MediaController) -> Unit) {
         val appContext = context.applicationContext
         mainHandler.post {
@@ -129,6 +168,7 @@ object MarcyAudioBridge {
                         .buildAsync()
                     controllerFuture = future
                     future.addListener({
+                        // Discard callbacks from a superseded connection attempt.
                         if (controllerFuture !== future) {
                             MediaController.releaseFuture(future)
                             return@addListener
@@ -166,6 +206,7 @@ object MarcyAudioBridge {
         }
     }
 
+    // Runs on ioExecutor because extractScaledArtwork performs blocking media I/O.
     private fun buildMediaItem(
         context: Context,
         uri: String,
@@ -195,6 +236,14 @@ object MarcyAudioBridge {
             .build()
     }
 
+    /**
+     * Builds a [MediaItem] (including embedded artwork) off the main thread and starts
+     * playback from [startPosMs] (ms). Supersedes any earlier in-flight load via [loadSeq].
+     *
+     * Prefers [MarcyMediaSessionService.loadTrackAndPlay] when active so crossfade state,
+     * audio focus, and audiobook flags stay in sync; falls back to `MediaController` calls
+     * if the service reference is not yet set.
+     */
     fun loadAndPlay(
         context: Context,
         uri: String,
@@ -227,6 +276,15 @@ object MarcyAudioBridge {
         }
     }
 
+    /**
+     * Stages (or clears when [uri] is null/blank) the next track for crossfade pre-preparation.
+     *
+     * All mutations to [currentStagedTrack] and sequence advancement happen under [stageLock]
+     * so concurrent [stageNext] and [clearStagedTrack] calls cannot race or resurrect a
+     * stale track after [ioExecutor] finishes artwork extraction.
+     *
+     * @param durationMs Next track duration in milliseconds (clamped >= 0).
+     */
     fun stageNext(
         context: Context,
         uri: String?,
@@ -262,6 +320,7 @@ object MarcyAudioBridge {
                 durationMs = durationMs.coerceAtLeast(0L),
                 isAudiobook = isAudiobook
             )
+            // Re-check sequence under stageLock before committing currentStagedTrack.
             val accepted = synchronized(stageLock) {
                 if (seq == stageSeq.get()) {
                     currentStagedTrack = staged
@@ -279,6 +338,7 @@ object MarcyAudioBridge {
         }
     }
 
+    /** Resumes active playback via [MarcyMediaSessionService] (preferred) or `MediaController`. */
     fun play(context: Context) {
         withController(context) { mc ->
             val service = MarcyMediaSessionService.activeService
@@ -290,6 +350,7 @@ object MarcyAudioBridge {
         }
     }
 
+    /** Pauses active playback and abandons audio focus via [MarcyMediaSessionService]. */
     fun pause(context: Context) {
         withController(context) { mc ->
             val service = MarcyMediaSessionService.activeService
@@ -301,6 +362,7 @@ object MarcyAudioBridge {
         }
     }
 
+    /** Seeks active playback to [positionMs] (ms, clamped >= 0). */
     fun seekTo(context: Context, positionMs: Long) {
         withController(context) { mc ->
             val service = MarcyMediaSessionService.activeService
@@ -312,6 +374,7 @@ object MarcyAudioBridge {
         }
     }
 
+    /** Caches and applies linear master volume in `[0.0, 1.0]` (non-finite -> `1.0`). */
     fun setVolume(volume: Float) {
         val clamped = finiteCoerce(volume, 0f, 1f, 1f)
         currentMasterVolume = clamped
@@ -321,6 +384,7 @@ object MarcyAudioBridge {
         }
     }
 
+    /** Caches and applies playback speed multiplier in `[0.5, 3.0]` (pitch locked at `1.0`). */
     fun setSpeed(speed: Float) {
         val clamped = finiteCoerce(speed, 0.5f, 3.0f, 1.0f)
         currentSpeed = clamped
@@ -330,6 +394,7 @@ object MarcyAudioBridge {
         }
     }
 
+    /** Caches and applies requested crossfade duration in milliseconds (`[0, 12000]`). */
     fun setCrossfadeMs(durationMs: Int) {
         val clamped = durationMs.coerceIn(0, 12000)
         currentCrossfadeMs = clamped
@@ -338,6 +403,12 @@ object MarcyAudioBridge {
         }
     }
 
+    /**
+     * Caches and forwards 10-band EQ settings to both players' audio processors.
+     *
+     * @param preampDb Preamp gain in dB (clamped to `[-12.0, +12.0]`).
+     * @param bandsDb Band gains in dB (padded/truncated to 10 bands, each clamped to `[-12.0, +12.0]`).
+     */
     fun setEq(enabled: Boolean, preampDb: Float, bandsDb: FloatArray) {
         val normalized = FloatArray(10) { i ->
             if (i < bandsDb.size) finiteCoerce(bandsDb[i], -12f, 12f, 0f) else 0f
@@ -349,6 +420,8 @@ object MarcyAudioBridge {
         MarcyMediaSessionService.activeService?.setEqConfig(enabled, clampedPreamp, normalized)
     }
 
+    // Extracts embedded cover art, subsampling via power-of-2 inSampleSize + RGB_565 to
+    // bound memory, scaling to <= 512 px max side, and re-encoding as JPEG quality 85.
     private fun extractScaledArtwork(context: Context, uriString: String): ByteArray? {
         val retriever = MediaMetadataRetriever()
         return try {
@@ -402,6 +475,7 @@ object MarcyAudioBridge {
         }
     }
 
+    /** Emits a playback state transition (`"playing"`, `"buffering"`, `"paused"`, `"stopped"`). Times in ms. */
     fun emitState(status: String, positionMs: Long, durationMs: Long) {
         val payload = JSObject().apply {
             put("kind", "state")
@@ -412,6 +486,7 @@ object MarcyAudioBridge {
         eventSink?.invoke(payload)
     }
 
+    /** Emits periodic playback progress in milliseconds. */
     fun emitPosition(positionMs: Long, durationMs: Long) {
         val payload = JSObject().apply {
             put("kind", "position")
@@ -421,6 +496,7 @@ object MarcyAudioBridge {
         eventSink?.invoke(payload)
     }
 
+    /** Emits end-of-track completion (`Player.STATE_ENDED`). */
     fun emitCompleted() {
         val payload = JSObject().apply {
             put("kind", "completed")
@@ -428,6 +504,7 @@ object MarcyAudioBridge {
         eventSink?.invoke(payload)
     }
 
+    /** Emits automatic crossfade handoff to [uri] (times in ms). */
     fun emitTransitioned(uri: String, positionMs: Long, durationMs: Long) {
         val payload = JSObject().apply {
             put("kind", "transitioned")
@@ -438,6 +515,7 @@ object MarcyAudioBridge {
         eventSink?.invoke(payload)
     }
 
+    /** Emits a remote transport button event (`"next"`, `"previous"`, etc.); optional [seekMs] in ms. */
     fun emitRemoteCommand(command: String, seekMs: Long? = null) {
         val payload = JSObject().apply {
             put("kind", "remote")
@@ -449,6 +527,7 @@ object MarcyAudioBridge {
         eventSink?.invoke(payload)
     }
 
+    /** Emits a playback or controller error message to Rust/UI. */
     fun emitError(message: String) {
         val payload = JSObject().apply {
             put("kind", "error")

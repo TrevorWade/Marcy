@@ -29,21 +29,34 @@ import app.tauri.plugin.Plugin
 import java.util.Locale
 import java.util.concurrent.Executors
 
+/**
+ * `@InvokeArg` payload for `listFolderAudio` / `listFolderEntries`.
+ * Matches `FolderListRequest` in `src/models.rs` (`treeUri`).
+ */
 @InvokeArg
 internal class FolderListArgs {
     lateinit var treeUri: String
 }
 
+/**
+ * `@InvokeArg` payload for `openFileFd`.
+ * Matches `OpenFdRequest` in `src/models.rs` (`uri`, must use `content://` scheme).
+ */
 @InvokeArg
 internal class OpenFdArgs {
     lateinit var uri: String
 }
 
+/** `@InvokeArg` payload for `releaseFolder` (`uri` of a persisted SAF tree grant). */
 @InvokeArg
 internal class ReleaseFolderArgs {
     lateinit var uri: String
 }
 
+/**
+ * `@InvokeArg` payload for `loadAndPlay` and nested track inside `StageNextArgs`.
+ * Matches `LoadTrackRequest` in `src/models.rs`; durations and offsets are in milliseconds.
+ */
 @InvokeArg
 internal class LoadTrackArgs {
     lateinit var uri: String
@@ -55,31 +68,37 @@ internal class LoadTrackArgs {
     var startPosMs: Long = 0
 }
 
+/** `@InvokeArg` payload for `stageNext`; matches `StageNextRequest` in `src/models.rs`. */
 @InvokeArg
 internal class StageNextArgs {
     var track: LoadTrackArgs? = null
 }
 
+/** `@InvokeArg` payload for `seek` (`positionMs` in milliseconds); matches `SeekRequest`. */
 @InvokeArg
 internal class SeekArgs {
     var positionMs: Long = 0
 }
 
+/** `@InvokeArg` payload for `setVolume` (linear `[0.0, 1.0]`); matches `VolumeRequest`. */
 @InvokeArg
 internal class VolumeArgs {
     var volume: Float = 1.0f
 }
 
+/** `@InvokeArg` payload for `setSpeed` (multiplier `[0.5, 3.0]`); matches `SpeedRequest`. */
 @InvokeArg
 internal class SpeedArgs {
     var speed: Float = 1.0f
 }
 
+/** `@InvokeArg` payload for `setCrossfadeMs` (`durationMs` in ms); matches `CrossfadeRequest`. */
 @InvokeArg
 internal class CrossfadeArgs {
     var durationMs: Int = 0
 }
 
+/** `@InvokeArg` payload for `setEq` (gains in dB); matches `EqRequest` in `src/models.rs`. */
 @InvokeArg
 internal class EqArgs {
     var enabled: Boolean = false
@@ -87,6 +106,25 @@ internal class EqArgs {
     var bandsDb: FloatArray = floatArrayOf()
 }
 
+/**
+ * Tauri Android plugin (`com.marcy.audio.MarcyAudioPlugin`) registered from
+ * `crates/tauri-plugin-marcy-audio/src/mobile.rs`.
+ *
+ * Responsibilities:
+ * - Runtime storage/notification permission checks and requests (`READ_MEDIA_AUDIO` /
+ *   `POST_NOTIFICATIONS` on API 33+, `READ_EXTERNAL_STORAGE` on API <= 32).
+ * - Battery-optimization status check and settings launch.
+ * - SAF `ACTION_OPEN_DOCUMENT_TREE` folder grants, persistence release, fast/fallback
+ *   traversal, and `content://` detached FD opening for Rust tag/artwork readers.
+ * - MediaStore audio scanning with `COALESCE` guards against nullable system flags.
+ * - Playback control forwarding to [MarcyAudioBridge] and `"audioEvent"` forwarding.
+ *
+ * Threading & invariants:
+ * - [scanExecutor] and [fdExecutor] are dedicated single-thread executors so blocking SAF,
+ *   MediaStore, and `ContentResolver` calls never stall the UI/WebView thread.
+ * - `@Command` names and `@InvokeArg` field names must stay in exact camelCase sync with
+ *   `mobile.rs` and `models.rs` (and remain kept in `proguard-rules.pro`).
+ */
 @TauriPlugin
 class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
     private val scanExecutor = Executors.newSingleThreadExecutor()
@@ -98,6 +136,7 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
         return ext == "m4b" || fileName.lowercase(Locale.ROOT).endsWith(".m4b.mp4")
     }
 
+    /** Wires [MarcyAudioBridge] native events into Tauri's `"audioEvent"` listener channel. */
     override fun load(webView: WebView) {
         super.load(webView)
         MarcyAudioBridge.setEventSink { payload ->
@@ -105,11 +144,13 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    /** Returns current audio/notification grants and persisted SAF folder URIs. */
     @Command
     fun checkStoragePermissions(invoke: Invoke) {
         invoke.resolve(buildPermissionStatus())
     }
 
+    /** Returns `{ ignoring: Boolean }` indicating whether Doze battery optimization is disabled. */
     @Command
     fun checkBatteryOptimization(invoke: Invoke) {
         val ignoring = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -123,6 +164,7 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
         })
     }
 
+    /** Opens the system battery-optimization list, falling back to app details settings. */
     @Command
     fun openBatteryOptimizationSettings(invoke: Invoke) {
         try {
@@ -143,6 +185,7 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    /** Requests missing audio (and notification on API 33+) runtime permissions. */
     @Command
     fun requestStoragePermissions(invoke: Invoke) {
         val toRequest = mutableListOf<String>()
@@ -172,11 +215,13 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
         handleRef.requestPermissions(invoke, toRequest.toTypedArray(), "onPermissionsResult")
     }
 
+    /** Permission request callback returning updated permission status + persisted folders. */
     @PermissionCallback
     fun onPermissionsResult(invoke: Invoke) {
         invoke.resolve(buildPermissionStatus())
     }
 
+    /** Launches the SAF document-tree picker requesting persistable read permission. */
     @Command
     fun pickFolder(invoke: Invoke) {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
@@ -186,6 +231,7 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
         startActivityForResult(invoke, intent, "onFolderPicked")
     }
 
+    /** Persists the granted SAF tree URI read permission and resolves `{ uri, name }`. */
     @ActivityCallback
     fun onFolderPicked(invoke: Invoke, result: ActivityResult) {
         if (result.resultCode != Activity.RESULT_OK) {
@@ -212,6 +258,10 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve(obj)
     }
 
+    /**
+     * Releases a previously persisted SAF read grant for `ReleaseFolderArgs.uri`.
+     * Note: exposed at the Kotlin `@Command` layer; not currently wrapped in `mobile.rs`.
+     */
     @Command
     fun releaseFolder(invoke: Invoke) {
         val args = invoke.parseArgs(ReleaseFolderArgs::class.java)
@@ -225,6 +275,10 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    /**
+     * Recursively scans a SAF tree via `DocumentFile` and extracts metadata with
+     * `MediaMetadataRetriever` on [scanExecutor]. Slower than [listFolderEntries].
+     */
     @Command
     fun listFolderAudio(invoke: Invoke) {
         val args = invoke.parseArgs(FolderListArgs::class.java)
@@ -248,6 +302,11 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    /**
+     * Lists raw audio entries (plus sibling `.lrc` URIs) under a SAF tree on [scanExecutor].
+     * Uses batched `DocumentsContract` cursor queries when `getTreeDocumentId` succeeds,
+     * falling back to `DocumentFile.listFiles()`.
+     */
     @Command
     fun listFolderEntries(invoke: Invoke) {
         val args = invoke.parseArgs(FolderListArgs::class.java)
@@ -280,6 +339,14 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    /**
+     * Opens a read-only detached POSIX file descriptor for a SAF `content://` URI.
+     *
+     * Security & ownership invariants:
+     * - Rejects non-`content://` schemes to prevent arbitrary `file://` path probing.
+     * - Transfers FD ownership via `detachFd()` to the Rust caller; if anything throws
+     *   before `invoke.resolve(res)` returns, adopts and closes the FD to prevent leaks.
+     */
     @Command
     fun openFileFd(invoke: Invoke) {
         val args = invoke.parseArgs(OpenFdArgs::class.java)
@@ -304,6 +371,7 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
                 invoke.resolve(res)
                 detachedFd = null
             } catch (e: Exception) {
+                // Reclaim FD if resolve failed before ownership transferred to Rust.
                 detachedFd?.let { fd ->
                     try {
                         android.os.ParcelFileDescriptor.adoptFd(fd).close()
@@ -315,6 +383,13 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    /**
+     * Queries `MediaStore.Audio.Media.EXTERNAL_CONTENT_URI` on [scanExecutor].
+     *
+     * Uses `COALESCE(..., 0) = 0` on `IS_RINGTONE`, `IS_ALARM`, and `IS_NOTIFICATION` so
+     * rows where OEM providers store `NULL` instead of `0` are not dropped by SQL three-valued
+     * logic. Converts `DATE_MODIFIED` (seconds) to milliseconds (`* 1000L`).
+     */
     @Command
     fun scanMediaStoreAudio(invoke: Invoke) {
         val readPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -410,6 +485,7 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    /** Loads and starts playing a track (delegates to [MarcyAudioBridge.loadAndPlay]). */
     @Command
     fun loadAndPlay(invoke: Invoke) {
         val args = invoke.parseArgs(LoadTrackArgs::class.java)
@@ -425,6 +501,7 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve()
     }
 
+    /** Stages (or clears when `track == null`) the next track for crossfade. */
     @Command
     fun stageNext(invoke: Invoke) {
         val args = invoke.parseArgs(StageNextArgs::class.java)
@@ -445,18 +522,21 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve()
     }
 
+    /** Resumes active playback via [MarcyAudioBridge.play]. */
     @Command
     fun play(invoke: Invoke) {
         MarcyAudioBridge.play(activity)
         invoke.resolve()
     }
 
+    /** Pauses active playback and abandons focus via [MarcyAudioBridge.pause]. */
     @Command
     fun pause(invoke: Invoke) {
         MarcyAudioBridge.pause(activity)
         invoke.resolve()
     }
 
+    /** Seeks active playback to `SeekArgs.positionMs` (milliseconds). */
     @Command
     fun seek(invoke: Invoke) {
         val args = invoke.parseArgs(SeekArgs::class.java)
@@ -464,6 +544,7 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve()
     }
 
+    /** Sets linear master volume in `[0.0, 1.0]`. */
     @Command
     fun setVolume(invoke: Invoke) {
         val args = invoke.parseArgs(VolumeArgs::class.java)
@@ -471,6 +552,7 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve()
     }
 
+    /** Sets playback speed multiplier in `[0.5, 3.0]`. */
     @Command
     fun setSpeed(invoke: Invoke) {
         val args = invoke.parseArgs(SpeedArgs::class.java)
@@ -478,6 +560,7 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve()
     }
 
+    /** Sets requested crossfade duration in milliseconds (`[0, 12000]`). */
     @Command
     fun setCrossfadeMs(invoke: Invoke) {
         val args = invoke.parseArgs(CrossfadeArgs::class.java)
@@ -485,6 +568,7 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve()
     }
 
+    /** Updates the 10-band EQ (`enabled`, `preampDb` and `bandsDb` in dB). */
     @Command
     fun setEq(invoke: Invoke) {
         val args = invoke.parseArgs(EqArgs::class.java)
@@ -500,6 +584,9 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
         val lastModifiedMs: Long
     )
 
+    // Fast SAF directory walk using a single DocumentsContract cursor per folder instead of
+    // per-child DocumentFile IPC calls; recursion capped at depth > 8. Pairs sibling .lrc files
+    // by lowercased stem within the same directory.
     private fun collectRawEntriesFast(treeUri: Uri, parentDocId: String, out: JSArray, depth: Int) {
         if (depth > 8) return
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
@@ -579,6 +666,7 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    // Fallback traversal when getTreeDocumentId fails; depth capped at 8, pairs sibling .lrc files.
     private fun collectRawEntries(dir: DocumentFile, out: JSArray, depth: Int) {
         if (depth > 8) return
         val children = dir.listFiles()
@@ -615,6 +703,7 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    // Full SAF walk extracting lightweight tags via MediaMetadataRetriever per file (depth <= 8).
     private fun collectDocumentFiles(dir: DocumentFile, out: JSArray, depth: Int) {
         if (depth > 8) return
         for (child in dir.listFiles()) {
@@ -647,6 +736,7 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
         val durationMs: Long
     )
 
+    // Always releases MediaMetadataRetriever in finally to avoid leaking native media handles.
     private fun extractLightweightMeta(uri: Uri, fileName: String): LightMeta {
         val fallbackTitle = fileName.substringBeforeLast('.')
         val retriever = MediaMetadataRetriever()

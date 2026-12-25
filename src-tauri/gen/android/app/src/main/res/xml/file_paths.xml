@@ -1,4 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+    Scoped path allowlist for `androidx.core.content.FileProvider` (`${applicationId}.fileprovider`).
+    Least-privilege invariant: exposes only `<cache-dir>/shared/` under virtual alias `marcy_cache`
+    so grantable content URIs cannot traverse internal databases, prefs, or external storage.
+-->
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
   <cache-path name="marcy_cache" path="shared/" />
 </paths>

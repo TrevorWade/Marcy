@@ -29,14 +29,42 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
+/**
+ * Foreground [MediaSessionService] that owns Android playback for Marcy.
+ *
+ * Hosts two [ExoPlayer] instances (`playerA` / `playerB`) wired through per-player
+ * [MarcyEqAudioProcessor] sinks to support gapless pre-preparation and equal-power
+ * crossfading, plus a single shared `AudioFocus` lease and system notification / media
+ * button integration via [MediaSession].
+ *
+ * Cross-layer callers/consumers:
+ * - Controlled via `MediaController` and the `@Volatile` [activeService] shortcut from
+ *   [MarcyAudioBridge] (originating in `MarcyAudioPlugin` `@Command` calls).
+ * - Emits `"state"`, `"position"`, `"completed"`, `"transitioned"`, `"remote"`, and
+ *   `"error"` events back to Rust via `MarcyAudioBridge.emit*`.
+ *
+ * Critical invariants:
+ * - Both players disable Media3's built-in audio focus management
+ *   (`setAudioAttributes(mediaAttrs, false)`) so starting the standby player during a
+ *   crossfade does not steal focus and pause the outgoing player.
+ * - Crossfades are disabled for audiobooks (either current or staged next track).
+ * - Resume metadata is persisted to `SharedPreferences` (`marcy_playback_resume`) so
+ *   cold [MediaSession.Callback.onPlaybackResumption] can restore after process death.
+ */
 @OptIn(UnstableApi::class)
 class MarcyMediaSessionService : MediaSessionService() {
 
     companion object {
+        /**
+         * Currently running service instance, set in [onCreate] and cleared in [onDestroy].
+         * Read from main-thread paths in [MarcyAudioBridge] to invoke dual-player methods
+         * directly without round-tripping through custom `MediaSession` commands.
+         */
         @Volatile
         var activeService: MarcyMediaSessionService? = null
             private set
 
+        // SharedPreferences backing store for cold playback resumption after process death.
         private const val PREFS_RESUME = "marcy_playback_resume"
         private const val KEY_URI = "uri"
         private const val KEY_TITLE = "title"
@@ -86,6 +114,8 @@ class MarcyMediaSessionService : MediaSessionService() {
     private var lastPositionEmitMs: Long = 0L
     private var isDestroyed: Boolean = false
 
+    // Shared AudioFocus listener marshaled onto the main thread because AudioManager
+    // may invoke it on a binder/worker thread, and ExoPlayer must only be touched on main.
     private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         mainHandler.post {
             if (isDestroyed) return@post
@@ -104,6 +134,7 @@ class MarcyMediaSessionService : MediaSessionService() {
                 }
 
                 AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                    // Audiobooks pause on ducking to avoid losing spoken words; music ducks to 25%.
                     if (currentIsAudiobook) {
                         val shouldResume = resumeOnFocusGain || activePlayer.playWhenReady
                         hasAudioFocus = false
@@ -116,6 +147,7 @@ class MarcyMediaSessionService : MediaSessionService() {
                 }
 
                 AudioManager.AUDIOFOCUS_GAIN -> {
+                    // Restore duck attenuation before resuming playback or updating active volume.
                     hasAudioFocus = true
                     duckMultiplier = 1.0f
                     applyActiveVolumeIfNotFading()
@@ -128,6 +160,8 @@ class MarcyMediaSessionService : MediaSessionService() {
         }
     }
 
+    // Drives the equal-power crossfade curve (cos/sin over [0, PI/2]) between fadingPlayer
+    // and activePlayer on the main thread.
     private val fadeTicker = object : Runnable {
         override fun run() {
             val outgoing = fadingPlayer ?: return
@@ -135,6 +169,7 @@ class MarcyMediaSessionService : MediaSessionService() {
             val now = SystemClock.elapsedRealtime()
 
             // Wait briefly for incoming decoder to begin rendering before sweeping volume
+            // (capped at 500 ms so a stalled decoder cannot freeze the crossfade indefinitely).
             if (!fadeStartedAudio) {
                 if (incoming.isPlaying || (now - fadeTriggerMs) >= 500L) {
                     fadeStartedAudio = true
@@ -167,6 +202,8 @@ class MarcyMediaSessionService : MediaSessionService() {
         }
     }
 
+    // Polls at 150 ms while playing to drive crossfade timing precisely while throttling
+    // IPC position events (>= 380 ms) and SharedPreferences resume writes (>= 5000 ms).
     private val positionTicker = object : Runnable {
         override fun run() {
             val p = activePlayer
@@ -194,6 +231,7 @@ class MarcyMediaSessionService : MediaSessionService() {
         super.onCreate()
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
+        // Hydrate cached DSP/playback state sent before the service was started.
         eqA.updateConfig(MarcyAudioBridge.eqEnabled, MarcyAudioBridge.eqPreampDb, MarcyAudioBridge.eqBandsDb)
         eqB.updateConfig(MarcyAudioBridge.eqEnabled, MarcyAudioBridge.eqPreampDb, MarcyAudioBridge.eqBandsDb)
         masterVolume = MarcyAudioBridge.currentMasterVolume
@@ -228,6 +266,8 @@ class MarcyMediaSessionService : MediaSessionService() {
                             )
                         )
                     }
+                    // Cold resumption path: reconstruct the last track from SharedPreferences
+                    // when the service was recreated with no in-memory MediaItem.
                     val restored = loadResumeMediaItem()
                     return if (restored != null) {
                         val (mediaItem, posMs, isBook) = restored
@@ -247,6 +287,7 @@ class MarcyMediaSessionService : MediaSessionService() {
                 }
             })
 
+        // Wire tapping the media notification back to the single-top launcher activity.
         packageManager.getLaunchIntentForPackage(packageName)?.let { launchIntent ->
             launchIntent.flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             val pendingIntent = PendingIntent.getActivity(
@@ -262,6 +303,13 @@ class MarcyMediaSessionService : MediaSessionService() {
         activeService = this
     }
 
+    /**
+     * Constructs an [ExoPlayer] instance whose audio sink routes through [eq].
+     *
+     * Media3's internal audio focus handling is intentionally disabled (`false`) because
+     * this service coordinates one shared focus lease across both players;
+     * `setHandleAudioBecomingNoisy(true)` still pauses on headphone/Bluetooth disconnect.
+     */
     private fun buildExoPlayer(eq: MarcyEqAudioProcessor): ExoPlayer {
         val renderersFactory = object : DefaultRenderersFactory(this) {
             override fun buildAudioSink(
@@ -287,6 +335,15 @@ class MarcyMediaSessionService : MediaSessionService() {
             }
     }
 
+    /**
+     * Requests or re-requests the shared `AUDIOFOCUS_GAIN` lease matching [currentIsAudiobook].
+     *
+     * On API 26+ (Android O), audiobooks request `CONTENT_TYPE_SPEECH` with
+     * `setWillPauseWhenDucked(true)`, while music requests `CONTENT_TYPE_MUSIC` and allows
+     * transient ducking. Re-requests whenever switching between music and audiobook modes.
+     *
+     * @return One of `AudioManager.AUDIOFOCUS_REQUEST_*`.
+     */
     private fun requestAudioFocusIfNeeded(): Int {
         val wantAudiobook = currentIsAudiobook
         if (hasAudioFocus && focusForAudiobook == wantAudiobook) {
@@ -345,6 +402,7 @@ class MarcyMediaSessionService : MediaSessionService() {
         return result
     }
 
+    /** Releases the held audio focus request (if any) and clears [focusForAudiobook]. */
     private fun abandonAudioFocusIfHeld() {
         if (!hasAudioFocus && focusRequest == null) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -358,6 +416,10 @@ class MarcyMediaSessionService : MediaSessionService() {
         focusForAudiobook = null
     }
 
+    /**
+     * Asynchronously saves track URI, metadata, [positionMs] (ms, clamped >= 0), and
+     * [isAudiobook] to `SharedPreferences` for cold [MediaSession.Callback.onPlaybackResumption].
+     */
     private fun persistResumeTrack(item: MediaItem, positionMs: Long, isAudiobook: Boolean) {
         val uri = item.localConfiguration?.uri?.toString() ?: return
         val meta = item.mediaMetadata
@@ -371,11 +433,16 @@ class MarcyMediaSessionService : MediaSessionService() {
             .apply()
     }
 
+    /** Persists the current [activePlayer] item at [positionMs] (ms) if a track is loaded. */
     private fun persistResumePosition(positionMs: Long) {
         val item = activePlayer.currentMediaItem ?: return
         persistResumeTrack(item, positionMs, currentIsAudiobook)
     }
 
+    /**
+     * Reconstructs the last persisted `(MediaItem, positionMs, isAudiobook)` from
+     * `SharedPreferences`, or `null` if no non-blank URI was saved.
+     */
     private fun loadResumeMediaItem(): Triple<MediaItem, Long, Boolean>? {
         val prefs = getSharedPreferences(PREFS_RESUME, Context.MODE_PRIVATE)
         val uriStr = prefs.getString(KEY_URI, null)?.takeIf { it.isNotBlank() } ?: return null
@@ -401,12 +468,17 @@ class MarcyMediaSessionService : MediaSessionService() {
         return Triple(item, posMs, isBook)
     }
 
+    // Avoid overriding gain envelopes while fadeTicker owns both players' volumes.
     private fun applyActiveVolumeIfNotFading() {
         if (fadingPlayer == null) {
             activePlayer.volume = (masterVolume * duckMultiplier).coerceIn(0f, 1f)
         }
     }
 
+    /**
+     * Subscribes to playback state, noisy-audio disconnect, end-of-track, and error callbacks.
+     * Callbacks from the inactive player are ignored except for standby pre-load errors.
+     */
     private fun attachListener(exo: ExoPlayer) {
         exo.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -421,6 +493,8 @@ class MarcyMediaSessionService : MediaSessionService() {
 
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                 if (exo !== activePlayer) return
+                // On AUDIO_BECOMING_NOISY (e.g. unplugged headset/Bluetooth), never auto-resume
+                // on a future focus gain; drop focus and save the exact stop position.
                 if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY) {
                     resumeOnFocusGain = false
                     cancelCrossfade()
@@ -442,6 +516,7 @@ class MarcyMediaSessionService : MediaSessionService() {
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                // Record failed standby URI so positionTicker does not loop re-preparing it.
                 if (exo === standbyPlayer && exo !== fadingPlayer) {
                     val failedUri = standbyPreparedUri
                     if (failedUri != null) {
@@ -460,6 +535,14 @@ class MarcyMediaSessionService : MediaSessionService() {
         })
     }
 
+    /**
+     * Replaces the active track immediately, cancelling any in-flight crossfade and clearing
+     * the staged next track in both the service and [MarcyAudioBridge].
+     *
+     * Must be called on the main thread. Starts playback only if audio focus is granted.
+     *
+     * @param startPosMs Initial seek offset in milliseconds (clamped >= 0).
+     */
     fun loadTrackAndPlay(item: MediaItem, isAudiobook: Boolean, startPosMs: Long) {
         cancelCrossfade()
         resetStandby()
@@ -483,6 +566,7 @@ class MarcyMediaSessionService : MediaSessionService() {
         }
     }
 
+    /** Updates the staged next track used for crossfade pre-preparation. Main thread only. */
     fun setStagedNext(staged: MarcyAudioBridge.StagedTrackInfo?) {
         stagedTrack = staged
         standbyFailedUri = null
@@ -493,6 +577,7 @@ class MarcyMediaSessionService : MediaSessionService() {
         }
     }
 
+    /** Requests audio focus and resumes [activePlayer]. Main thread only. */
     fun playActive() {
         if (requestAudioFocusIfNeeded() == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
             activePlayer.play()
@@ -501,6 +586,7 @@ class MarcyMediaSessionService : MediaSessionService() {
         }
     }
 
+    /** User-initiated pause: clears delayed-resume intent, cancels crossfade, and drops focus. */
     fun pauseAll() {
         pauseAllInternal(clearResume = true)
     }
@@ -517,16 +603,19 @@ class MarcyMediaSessionService : MediaSessionService() {
         }
     }
 
+    /** Seeks [activePlayer] to [positionMs] (ms, clamped >= 0) after cancelling any crossfade. */
     fun seekActive(positionMs: Long) {
         cancelCrossfade()
         activePlayer.seekTo(positionMs.coerceAtLeast(0L))
     }
 
+    /** Sets linear master volume in `[0.0, 1.0]` (non-finite defaults to `1.0`). */
     fun setMasterVolume(volume: Float) {
         masterVolume = if (volume.isFinite()) volume.coerceIn(0f, 1f) else 1f
         applyActiveVolumeIfNotFading()
     }
 
+    /** Sets playback speed multiplier in `[0.5, 3.0]` (pitch locked at `1.0f`). */
     fun setPlaybackSpeed(speed: Float) {
         currentSpeed = if (speed.isFinite()) speed.coerceIn(0.5f, 3.0f) else 1.0f
         activePlayer.setPlaybackParameters(PlaybackParameters(currentSpeed, 1.0f))
@@ -535,15 +624,24 @@ class MarcyMediaSessionService : MediaSessionService() {
         }
     }
 
+    /** Sets requested crossfade duration in milliseconds, clamped to `[0, 12000]`. */
     fun setCrossfadeMs(durationMs: Int) {
         requestedCrossfadeMs = durationMs.coerceIn(0, 12000)
     }
 
+    /** Pushes EQ configuration (gain values in dB) to both players' [MarcyEqAudioProcessor]s. */
     fun setEqConfig(enabled: Boolean, preampDb: Float, bandsDb: FloatArray) {
         eqA.updateConfig(enabled, preampDb, bandsDb)
         eqB.updateConfig(enabled, preampDb, bandsDb)
     }
 
+    /**
+     * Returns the clamped crossfade length in milliseconds, or `0` if disabled.
+     *
+     * Disabled when no track is staged, either track is an audiobook, requested duration
+     * is `< 200 ms`, or current duration is `<= 1000 ms`. Capped at half of each track's
+     * duration (using `12000 ms` fallback if the next track's duration is unknown/`<= 1000 ms`).
+     */
     private fun computeEffectiveCrossfadeMs(durationMs: Long, next: MarcyAudioBridge.StagedTrackInfo?): Int {
         if (next == null || currentIsAudiobook || next.isAudiobook || requestedCrossfadeMs < 200 || durationMs <= 1000L) {
             return 0
@@ -554,6 +652,8 @@ class MarcyMediaSessionService : MediaSessionService() {
         return if (eff >= 200) eff else 0
     }
 
+    // Pre-prepares standbyPlayer ~2.5 s ahead of the crossfade point so decoder warm-up
+    // completes before the volume sweep begins.
     private fun maybePreprepareOrCrossfade(cur: ExoPlayer, posMs: Long, durMs: Long) {
         if (fadingPlayer != null) return
         val next = stagedTrack ?: return
@@ -577,6 +677,10 @@ class MarcyMediaSessionService : MediaSessionService() {
         }
     }
 
+    /**
+     * Swaps [activePlayer] and [standbyPlayer], repoints the [MediaSession] to the incoming
+     * player, starts [fadeTicker], and emits a `"transitioned"` event to Rust.
+     */
     private fun triggerCrossfade(
         outgoing: ExoPlayer,
         incoming: ExoPlayer,
@@ -618,6 +722,7 @@ class MarcyMediaSessionService : MediaSessionService() {
         MarcyAudioBridge.emitTransitioned(next.uri, 0L, next.durationMs.coerceAtLeast(0L))
     }
 
+    // Stops and clears the outgoing player and restores steady-state master/duck volume.
     private fun finishFadeOut() {
         mainHandler.removeCallbacks(fadeTicker)
         fadingPlayer?.let { outgoing ->
@@ -663,6 +768,7 @@ class MarcyMediaSessionService : MediaSessionService() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         val p = activePlayer
+        // Keep the foreground service alive if playback is active; stop only when idle/paused.
         if (!p.playWhenReady || p.playbackState == Player.STATE_IDLE || p.playbackState == Player.STATE_ENDED) {
             stopSelf()
         }
@@ -670,6 +776,7 @@ class MarcyMediaSessionService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        // Guard queued focusChangeListener runnables posted to mainHandler.
         isDestroyed = true
         resumeOnFocusGain = false
         if (activePlayer.playbackState != Player.STATE_IDLE) {
@@ -689,6 +796,14 @@ class MarcyMediaSessionService : MediaSessionService() {
         super.onDestroy()
     }
 
+    /**
+     * Wraps the active [ExoPlayer] inside [MediaSession] so system/headset transport
+     * controls participate in Marcy's shared AudioFocus lease, crossfade cancellation,
+     * and Rust-managed queue navigation.
+     *
+     * Always advertises Next/Previous commands and forwards them as `"remote"` IPC events
+     * because each [ExoPlayer] holds only a single [MediaItem] at a time.
+     */
     private inner class MarcyForwardingPlayer(wrapped: Player) : ForwardingPlayer(wrapped) {
         override fun getAvailableCommands(): Player.Commands {
             return super.getAvailableCommands().buildUpon()

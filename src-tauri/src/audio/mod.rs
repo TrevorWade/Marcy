@@ -1,3 +1,26 @@
+//! Cross-platform audio orchestration layer (`PlayerController`, `AudioBackend`, and policy helpers).
+//!
+//! Platform backends diverge by target OS:
+//! - Android (`#[cfg(target_os = "android")]`): [`android::AndroidAudioEngine`] forwards commands
+//!   to `tauri_plugin_marcy_audio` (native Kotlin/Media3 playback, DSP, and MediaSession).
+//! - Desktop (`#[cfg(not(target_os = "android"))]`): [`desktop::DesktopAudioEngine`] runs
+//!   `symphonia` decoding, [`dsp`] WSOLA/biquad EQ, `cpal` output, and `souvlaki` SMTC/MPRIS on a
+//!   dedicated Rust worker thread.
+//!
+//! Cross-layer callers/consumers:
+//! - Tauri IPC commands invoke [`PlayerController`] methods and return snapshots.
+//! - [`PlayerController`] emits `marcy://playback-state`, `marcy://queue-updated`, and
+//!   `marcy://audio-event` to the webview.
+//! - Backends report lifecycle, tick, native crossfade, remote-control, and error events back via
+//!   [`PlayerController::handle_backend_event`].
+//!
+//! Key invariants:
+//! - Always drop the `self.state` mutex before calling `self.backend.*`, `app.emit(...)`, or
+//!   slow DB I/O to avoid deadlocks with synchronous backend callbacks.
+//! - Effective crossfade is forced to `0` ms whenever the current or staged next track is
+//!   [`MediaType::Audiobook`], while `requested_crossfade_ms` retains the user's preference.
+//! - `music_speed` is isolated from per-audiobook `playback_speed` stored in `audiobook_progress`.
+
 pub mod dsp;
 pub mod types;
 
@@ -14,24 +37,48 @@ use crate::db::{Database, PersistedAudioSettings};
 use crate::queue::{QueueManager, QueueSnapshot};
 pub use types::*;
 
+/// Thread-safe backend contract implemented by [`desktop::DesktopAudioEngine`],
+/// [`android::AndroidAudioEngine`], and unit-test mocks.
+///
+/// Units:
+/// - `start_pos_ms`, `pos_ms`, and `duration_ms` are in **milliseconds**.
+/// - `gain` is linear amplitude in `0.0..=1.0`.
+/// - `rate` is playback speed multiplier in `0.5..=3.0`.
+/// - `config` gains (`preamp_db`, `bands_db`) are in **dB** (`-12.0..=12.0`).
 pub trait AudioBackend: Send + Sync {
+    /// Opens `track` and begins playback from `start_pos_ms` ms.
     fn load_and_play(&self, track: AudioTrackItem, start_pos_ms: u64) -> Result<(), String>;
+    /// Stages (or clears with `None`) the next track for gapless/crossfade transition.
     fn stage_next(&self, track: Option<AudioTrackItem>) -> Result<(), String>;
+    /// Resumes playback of the currently loaded track.
     fn play(&self) -> Result<(), String>;
+    /// Pauses output without unloading the current track.
     fn pause(&self) -> Result<(), String>;
+    /// Seeks the active track to `pos_ms` ms.
     fn seek(&self, pos_ms: u64) -> Result<(), String>;
+    /// Sets linear output gain (`0.0..=1.0`).
     fn set_volume(&self, gain: f32) -> Result<(), String>;
+    /// Sets playback rate multiplier (`0.5..=3.0`).
     fn set_speed(&self, rate: f32) -> Result<(), String>;
+    /// Sets effective crossfade duration in ms (`0` disables crossfading).
     fn set_crossfade_ms(&self, duration_ms: u32) -> Result<(), String>;
+    /// Applies a 10-band equalizer configuration.
     fn set_eq(&self, config: EqConfig) -> Result<(), String>;
 }
 
+/// Internal state guarded by [`PlayerController::state`].
 struct ControllerState {
     queue: QueueManager,
+    /// `false` after cold DB restore or queue exhaustion so [`PlayerController::play`] loads the
+    /// current track via `activate_track` instead of calling plain `backend.play()`.
     backend_loaded: bool,
+    /// User-configured crossfade preference in ms (`0..=12_000`), preserved even while
+    /// `snapshot.crossfade_ms` is forced to `0` for audiobooks.
     requested_crossfade_ms: u32,
+    /// Global playback speed multiplier for music tracks (`0.5..=3.0`), isolated from audiobooks.
     music_speed: f32,
     active_eq_preset: Option<String>,
+    /// Timestamp of the last DB progress write (used for the 5-second tick throttle).
     last_progress_persist: Option<Instant>,
     snapshot: PlaybackSnapshot,
 }
@@ -50,14 +97,19 @@ impl Default for ControllerState {
     }
 }
 
+/// Central playback state machine shared across Tauri commands and backend event threads.
 pub struct PlayerController<R: Runtime> {
     backend: Arc<dyn AudioBackend>,
     state: Mutex<ControllerState>,
+    /// `None` in headless unit tests (skips Tauri event emission).
     app: Option<AppHandle<R>>,
     db: Option<Arc<Database>>,
 }
 
 impl<R: Runtime> PlayerController<R> {
+    /// Creates a controller wrapping `backend` with no database attached.
+    ///
+    /// Call [`Self::with_db`] at startup to hydrate saved audio settings and queue state.
     pub fn new(backend: Arc<dyn AudioBackend>, app: Option<AppHandle<R>>) -> Self {
         Self {
             backend,
@@ -67,6 +119,11 @@ impl<R: Runtime> PlayerController<R> {
         }
     }
 
+    /// Attaches persistence and restores saved EQ, crossfade, `music_speed`, and queue state.
+    ///
+    /// Restored tracks start in [`PlaybackStatus::Paused`] with `backend_loaded = false` so the
+    /// next [`Self::play`] triggers a cold resume via `activate_track`. If the restored track is
+    /// an audiobook, its per-book speed overrides `music_speed` and effective crossfade is `0` ms.
     pub fn with_db(mut self, db: Arc<Database>) -> Self {
         let mut init_eq: Option<EqConfig> = None;
         let mut init_cf: Option<u32> = None;
@@ -152,6 +209,9 @@ impl<R: Runtime> PlayerController<R> {
         self
     }
 
+    /// Replaces the queue with `tracks` (unshuffled, label `"Library"`) and plays `index`.
+    ///
+    /// `start_pos_ms`: optional override in ms; `None` lets audiobooks resume from saved progress.
     pub fn set_tracks_and_play(
         &self,
         tracks: Vec<AudioTrackItem>,
@@ -161,6 +221,10 @@ impl<R: Runtime> PlayerController<R> {
         self.play_context(tracks, index, false, "Library".to_string(), start_pos_ms)
     }
 
+    /// Replaces the playback context with `tracks`, optionally shuffling, and plays `index`.
+    ///
+    /// Persists the outgoing track's progress first. Returns an error if `index` is out of bounds
+    /// or the backend fails to load the track.
     pub fn play_context(
         &self,
         tracks: Vec<AudioTrackItem>,
@@ -180,6 +244,9 @@ impl<R: Runtime> PlayerController<R> {
         self.activate_track(track, start_pos_ms)
     }
 
+    /// Shuffles `tracks` into a new playback context and begins playing the first shuffled item.
+    ///
+    /// Returns an error if `tracks` is empty or the backend fails to load the selected track.
     pub fn shuffle_all(
         &self,
         tracks: Vec<AudioTrackItem>,
@@ -196,6 +263,12 @@ impl<R: Runtime> PlayerController<R> {
         self.activate_track(track, None)
     }
 
+    /// Transitions controller state and backend to `track` at the resolved position and speed.
+    ///
+    /// Snapshots `prev_state` before mutating controller state; if `set_crossfade_ms` or
+    /// `load_and_play` fails, rolls back both `backend.set_speed(prev_state.2.speed)` and the
+    /// in-memory snapshot/`backend_loaded`/`last_progress_persist` fields.
+    /// Lock is dropped before all backend, DB, and Tauri emit calls.
     fn activate_track(
         &self,
         track: AudioTrackItem,
@@ -243,6 +316,7 @@ impl<R: Runtime> PlayerController<R> {
             .set_crossfade_ms(eff_cf)
             .and_then(|()| self.backend.load_and_play(track, resolved_start_ms));
         if let Err(err) = load_res {
+            // Roll back backend speed and controller snapshot on load failure to stay consistent.
             let _ = self.backend.set_speed(prev_state.2.speed);
             let mut guard = self.state.lock().unwrap();
             guard.backend_loaded = prev_state.0;
@@ -257,6 +331,12 @@ impl<R: Runtime> PlayerController<R> {
         Ok(snap)
     }
 
+    /// Resolves `(start_pos_ms, speed)` for `track`, also marking the track played in the DB.
+    ///
+    /// - Music uses `explicit_pos_ms.unwrap_or(0)` and global `music_speed`.
+    /// - Audiobooks restore saved `playback_speed` (clamped to `0.5..=3.0`, default `1.0`) and
+    ///   saved `position_ms` when `explicit_pos_ms` is `None`, `position_ms > 0`, and at least
+    ///   `2_000` ms remain before `duration_ms` (or `duration_ms == 0`).
     fn resolve_start_state(
         &self,
         track: &AudioTrackItem,
@@ -305,6 +385,7 @@ impl<R: Runtime> PlayerController<R> {
         (explicit_pos_ms.unwrap_or(0), speed)
     }
 
+    /// Persists current EQ, preset name, `requested_crossfade_ms`, and `music_speed`.
     fn persist_audio_settings_now(&self) {
         let Some(db) = &self.db else {
             return;
@@ -321,6 +402,7 @@ impl<R: Runtime> PlayerController<R> {
         let _ = db.save_audio_settings(&settings);
     }
 
+    /// Persists the serialized queue structure alongside the current `position_ms`.
     fn persist_queue_now(&self) {
         let Some(db) = &self.db else {
             return;
@@ -332,6 +414,9 @@ impl<R: Runtime> PlayerController<R> {
         let _ = db.save_queue_state(&persisted);
     }
 
+    /// Writes current playback position to the DB (and audiobook progress + chapter index).
+    ///
+    /// When `force` is `false`, writes are throttled to at most once every `5` seconds.
     fn persist_current_progress(&self, force: bool) {
         let Some(db) = &self.db else {
             return;
@@ -375,6 +460,8 @@ impl<R: Runtime> PlayerController<R> {
         }
     }
 
+    /// Resumes playback. If the backend has not yet loaded the restored track (`!backend_loaded`),
+    /// performs a cold resume via [`Self::activate_track`] at the saved `position_ms`.
     pub fn play(&self) -> Result<PlaybackSnapshot, String> {
         let cold_resume = {
             let guard = self.state.lock().unwrap();
@@ -403,6 +490,7 @@ impl<R: Runtime> PlayerController<R> {
         Ok(snap)
     }
 
+    /// Pauses output and forces an immediate DB progress save.
     pub fn pause(&self) -> Result<PlaybackSnapshot, String> {
         self.backend.pause()?;
         let snap = {
@@ -415,6 +503,7 @@ impl<R: Runtime> PlayerController<R> {
         Ok(snap)
     }
 
+    /// Toggles between [`Self::pause`] (when `Playing`) and [`Self::play`] (all other states).
     pub fn toggle_play_pause(&self) -> Result<PlaybackSnapshot, String> {
         let status = self.state.lock().unwrap().snapshot.status;
         if status == PlaybackStatus::Playing {
@@ -424,10 +513,13 @@ impl<R: Runtime> PlayerController<R> {
         }
     }
 
+    /// Manually skips to the next queued track (`auto_completed = false`).
     pub fn next(&self) -> Result<PlaybackSnapshot, String> {
         self.advance_queue(false)
     }
 
+    /// Advances the queue to the next track, or transitions to [`PlaybackStatus::Stopped`] and
+    /// clears `backend_loaded` when the queue is exhausted.
     fn advance_queue(&self, auto_completed: bool) -> Result<PlaybackSnapshot, String> {
         self.persist_current_progress(true);
         let next_track = {
@@ -457,6 +549,8 @@ impl<R: Runtime> PlayerController<R> {
         }
     }
 
+    /// Restarts the current track if `position_ms > 3_000` ms; otherwise activates the previous
+    /// track in queue history at `0` ms.
     pub fn previous(&self) -> Result<PlaybackSnapshot, String> {
         self.persist_current_progress(true);
         let (should_restart, prev_track) = {
@@ -479,6 +573,7 @@ impl<R: Runtime> PlayerController<R> {
         }
     }
 
+    /// Seeks the backend to `pos_ms` ms, updates the snapshot, and forces progress persistence.
     pub fn seek(&self, pos_ms: u64) -> Result<PlaybackSnapshot, String> {
         self.backend.seek(pos_ms)?;
         let snap = {
@@ -491,6 +586,9 @@ impl<R: Runtime> PlayerController<R> {
         Ok(snap)
     }
 
+    /// Sets linear output gain (non-finite defaults to `1.0`; finite clamped to `0.0..=1.0`).
+    ///
+    /// Calls the backend before updating `snapshot.volume` so failures leave state untouched.
     pub fn set_volume(&self, gain: f32) -> Result<PlaybackSnapshot, String> {
         let clamped = if gain.is_finite() {
             gain.clamp(0.0, 1.0)
@@ -507,6 +605,13 @@ impl<R: Runtime> PlayerController<R> {
         Ok(snap)
     }
 
+    /// Sets playback speed multiplier (non-finite defaults to `1.0`; finite clamped to `0.5..=3.0`).
+    ///
+    /// Calls `backend.set_speed` **before** locking/mutating state so a backend error leaves
+    /// `music_speed`, `snapshot.speed`, and persisted DB values unchanged.
+    ///
+    /// Per-audiobook speed isolation: when the active track is [`MediaType::Audiobook`], only
+    /// `snapshot.speed` and that book's DB progress row are updated — global `music_speed` is untouched.
     pub fn set_speed(&self, rate: f32) -> Result<PlaybackSnapshot, String> {
         let clamped = if rate.is_finite() {
             rate.clamp(0.5, 3.0)
@@ -536,6 +641,10 @@ impl<R: Runtime> PlayerController<R> {
         Ok(snap)
     }
 
+    /// Sets the user crossfade preference in ms (clamped to `0..=12_000` ms) and pushes the
+    /// effective crossfade ([`effective_crossfade_for`]) to the backend.
+    ///
+    /// Note: in-memory state is updated before calling `backend.set_crossfade_ms(eff)?`.
     pub fn set_crossfade_ms(&self, duration_ms: u32) -> Result<PlaybackSnapshot, String> {
         let clamped = duration_ms.min(12_000);
         let (eff, snap) = {
@@ -556,10 +665,16 @@ impl<R: Runtime> PlayerController<R> {
         Ok(snap)
     }
 
+    /// Applies a custom EQ configuration (clears `active_eq_preset` to `None`).
     pub fn set_eq(&self, config: EqConfig) -> Result<PlaybackSnapshot, String> {
         self.set_eq_with_preset(config, None)
     }
 
+    /// Sanitizes and applies an EQ configuration (in dB) along with its optional preset label.
+    ///
+    /// Non-finite `preamp_db` / `bands_db` values are replaced with `0.0` dB and all values are
+    /// clamped to `-12.0..=12.0` dB before calling `backend.set_eq`. State and DB are updated only
+    /// if the backend succeeds.
     pub fn set_eq_with_preset(
         &self,
         mut config: EqConfig,
@@ -590,34 +705,42 @@ impl<R: Runtime> PlayerController<R> {
         Ok(snap)
     }
 
+    /// Returns a cloned snapshot of the current queue sections and shuffle/repeat flags.
     pub fn get_queue_snapshot(&self) -> QueueSnapshot {
         self.state.lock().unwrap().queue.snapshot()
     }
 
+    /// Inserts `track` at the front of the user "Up Next" queue and re-stages the backend.
     pub fn enqueue_next(&self, track: AudioTrackItem) -> Result<QueueSnapshot, String> {
         self.try_mutate_queue(|q| q.enqueue_next(track))
     }
 
+    /// Appends `track` to the end of the user "Up Next" queue and re-stages the backend.
     pub fn enqueue_end(&self, track: AudioTrackItem) -> Result<QueueSnapshot, String> {
         self.try_mutate_queue(|q| q.enqueue_end(track))
     }
 
+    /// Reorders an item within the combined "Up Next" list (`from_idx`, `to_idx` are 0-based).
     pub fn reorder_up_next(&self, from_idx: usize, to_idx: usize) -> Result<QueueSnapshot, String> {
         self.try_mutate_queue(|q| q.reorder_up_next(from_idx, to_idx))
     }
 
+    /// Removes the item at 0-based `index` from "Up Next" and re-stages the backend.
     pub fn remove_up_next(&self, index: usize) -> Result<QueueSnapshot, String> {
         self.try_mutate_queue(|q| q.remove_up_next(index))
     }
 
+    /// Promotes a context track at 0-based `index` into the user queue.
     pub fn promote_to_user_queue(&self, index: usize) -> Result<QueueSnapshot, String> {
         self.try_mutate_queue(|q| q.promote_to_user_queue(index).map(|_| ()))
     }
 
+    /// Clears all manually queued tracks while preserving the underlying context queue.
     pub fn clear_user_queue(&self) -> QueueSnapshot {
         self.mutate_queue(|q| q.clear_user_queue())
     }
 
+    /// Jumps directly to 0-based `index` in "Up Next" and activates it from `0` ms.
     pub fn jump_to_up_next(&self, index: usize) -> Result<PlaybackSnapshot, String> {
         self.persist_current_progress(true);
         let track = {
@@ -630,14 +753,17 @@ impl<R: Runtime> PlayerController<R> {
         self.activate_track(track, Some(0))
     }
 
+    /// Enables or disables shuffle, recomputes effective crossfade, and re-stages the next track.
     pub fn set_shuffle(&self, enabled: bool) -> QueueSnapshot {
         self.mutate_queue(|q| q.set_shuffle(enabled))
     }
 
+    /// Updates repeat mode, recomputes effective crossfade, and re-stages the next track.
     pub fn set_repeat(&self, mode: RepeatMode) -> QueueSnapshot {
         self.mutate_queue(|q| q.set_repeat(mode))
     }
 
+    /// Convenience wrapper over [`Self::try_mutate_queue`] for infallible queue mutations.
     fn mutate_queue<F>(&self, f: F) -> QueueSnapshot
     where
         F: FnOnce(&mut QueueManager),
@@ -649,6 +775,8 @@ impl<R: Runtime> PlayerController<R> {
         .unwrap()
     }
 
+    /// Applies a queue mutation under lock, then updates effective crossfade, re-stages the next
+    /// track, persists the queue, and emits both `playback-state` and `queue-updated` events.
     fn try_mutate_queue<F>(&self, f: F) -> Result<QueueSnapshot, String>
     where
         F: FnOnce(&mut QueueManager) -> Result<(), String>,
@@ -683,10 +811,15 @@ impl<R: Runtime> PlayerController<R> {
         Ok(q_snap)
     }
 
+    /// Returns a cloned copy of the current [`PlaybackSnapshot`].
     pub fn get_snapshot(&self) -> PlaybackSnapshot {
         self.state.lock().unwrap().snapshot.clone()
     }
 
+    /// Processes an incoming [`AudioEvent`] from either the desktop worker or Android event thread.
+    ///
+    /// Always re-emits the raw event on `marcy://audio-event` first, then updates controller state.
+    /// A `duration_ms` of `0` is ignored so transient backend ticks never erase a known duration.
     pub fn handle_backend_event(&self, event: AudioEvent) {
         self.emit_event(&event);
         match event {
@@ -745,6 +878,11 @@ impl<R: Runtime> PlayerController<R> {
         }
     }
 
+    /// Reconciles controller/queue state after a backend natively crossfaded into `uri`.
+    ///
+    /// Unlike [`Self::activate_track`], this **never** calls `load_and_play` because the backend
+    /// is already playing the incoming deck. Guards against stale/duplicate notifications by
+    /// confirming `queue.peek_next().uri == uri` before advancing.
     fn handle_track_transitioned(&self, uri: &str, position_ms: u64, duration_ms: u64) {
         self.persist_current_progress(true);
         let (music_speed, peek_uri) = {
@@ -755,6 +893,7 @@ impl<R: Runtime> PlayerController<R> {
             )
         };
 
+        // Ignore stale or out-of-order transition notifications if the queue changed mid-fade.
         if peek_uri.as_deref() != Some(uri) {
             return;
         }
@@ -810,18 +949,21 @@ impl<R: Runtime> PlayerController<R> {
         self.emit_queue(&q_snap);
     }
 
+    /// Emits `marcy://playback-state` to the frontend webview when attached.
     fn emit_snapshot(&self, snap: &PlaybackSnapshot) {
         if let Some(app) = &self.app {
             let _ = app.emit("marcy://playback-state", snap);
         }
     }
 
+    /// Emits `marcy://queue-updated` to the frontend webview when attached.
     fn emit_queue(&self, queue: &QueueSnapshot) {
         if let Some(app) = &self.app {
             let _ = app.emit("marcy://queue-updated", queue);
         }
     }
 
+    /// Emits the raw backend [`AudioEvent`] on `marcy://audio-event` when attached.
     fn emit_event(&self, event: &AudioEvent) {
         if let Some(app) = &self.app {
             let _ = app.emit("marcy://audio-event", event);
@@ -829,6 +971,10 @@ impl<R: Runtime> PlayerController<R> {
     }
 }
 
+/// Computes the effective crossfade duration (in ms) for a transition from `current` to `next`.
+///
+/// Forces `0` ms whenever either `current` or `next` is [`MediaType::Audiobook`] so spoken-word
+/// chapters never overlap; otherwise clamps `requested_ms` to `0..=12_000` ms.
 pub fn effective_crossfade_for(
     current: &AudioTrackItem,
     next: Option<&AudioTrackItem>,

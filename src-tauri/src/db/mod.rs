@@ -1,3 +1,26 @@
+//! SQLite persistence layer for Marcy's library index, playback queue, audio DSP settings,
+//! lyrics cache, audiobook progress/bookmarks, favorites, user playlists, and Spotify importer.
+//!
+//! Architecture & callers:
+//! - Managed as a shared `Arc<Database>` Tauri singleton in `src/lib.rs`, used by Tauri IPC
+//!   commands, `scanner`, `lyrics`, `importer`, and `PlayerController`.
+//! - Schema DDL and ordered `PRAGMA user_version` (v0 -> v3) migrations live in `schema.rs`
+//!   (`journal_mode = WAL`, `foreign_keys = ON`, `synchronous = NORMAL`, `busy_timeout = 5000`).
+//! - Serde-serialized IPC records live in `models.rs` and are re-exported here.
+//!
+//! Critical invariants & concurrency:
+//! - `Database` serializes all access through a non-reentrant `std::sync::Mutex<Connection>`.
+//!   Methods that call another `Database` method (e.g., `upsert_folder` ->
+//!   `reclassify_folder_tracks` -> `rebuild_search_index`, `remove_folder`,
+//!   `save_eq_preset`) MUST drop the mutex guard before calling the helper to avoid deadlock.
+//! - On Windows, `importer_settings.spotify_client_secret` is encrypted at rest with DPAPI
+//!   (`dpapi:` hex prefix via `secret_store`). Legacy plaintext rows remain readable and are
+//!   re-encrypted in place on read. Non-Windows builds (including Android) pass plaintext
+//!   through because the desktop Spotify importer does not run there.
+//! - Periodic playback position saves use `update_queue_position` (single-row `UPDATE` on
+//!   `queue_meta`) rather than `save_queue_state` (full delete-and-reinsert of `queue_items`).
+//! - Timestamps written via `unix_now_secs()` are Unix epoch seconds; `*_ms` fields are ms.
+
 pub mod models;
 pub mod schema;
 
@@ -11,6 +34,11 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use crate::audio::dsp::builtin_eq_presets;
 use crate::audio::{AudioTrackItem, EqConfig, EqPreset, MediaType};
 
+/// Validates and trims a Spotify Client ID or Client Secret before persistence or CLI use.
+///
+/// Allows an empty string (credentials cleared). Non-empty values must be 16–64 ASCII
+/// alphanumeric characters and must not start with `-`, blocking CLI flag injection when
+/// credentials are forwarded to external importer tools.
 pub(crate) fn validate_spotify_credential(label: &str, value: &str) -> Result<String, String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -28,9 +56,16 @@ pub(crate) fn validate_spotify_credential(label: &str, value: &str) -> Result<St
     Ok(trimmed.to_string())
 }
 
+/// Platform-specific at-rest protection for `importer_settings.spotify_client_secret`.
+///
+/// On Windows, wraps `CryptProtectData` / `CryptUnprotectData` (Windows DPAPI, user-scoped)
+/// and stores ciphertext as lowercase hex prefixed with `dpapi:`. On non-Windows targets,
+/// functions are no-op passthroughs.
 mod secret_store {
+    /// Prefix marking a SQLite secret value as DPAPI ciphertext rather than legacy plaintext.
     const DPAPI_PREFIX: &str = "dpapi:";
 
+    /// Returns `true` if `stored` carries the `dpapi:` ciphertext prefix.
     pub fn is_encrypted(stored: &str) -> bool {
         stored.starts_with(DPAPI_PREFIX)
     }
@@ -41,8 +76,10 @@ mod secret_store {
         use std::ffi::c_void;
         use std::ptr;
 
+        // Disallow Windows credential UI prompts during headless background DB access.
         const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
 
+        /// Win32 `DATA_BLOB` layout expected by `crypt32.dll`.
         #[repr(C)]
         struct DataBlob {
             cb_data: u32,
@@ -74,6 +111,8 @@ mod secret_store {
 
         #[link(name = "kernel32")]
         extern "system" {
+            // Buffers returned in `out_blob.pb_data` by CryptProtectData/CryptUnprotectData
+            // are allocated by Windows and must be released with `LocalFree`.
             fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
         }
 
@@ -107,6 +146,8 @@ mod secret_store {
             Ok(out)
         }
 
+        /// Encrypts `plaintext` with user-scoped Windows DPAPI and returns `dpapi:<hex>`.
+        /// Empty strings are stored unencrypted as `""`.
         pub fn protect(plaintext: &str) -> Result<String, String> {
             if plaintext.is_empty() {
                 return Ok(String::new());
@@ -144,6 +185,9 @@ mod secret_store {
             Ok(format!("{DPAPI_PREFIX}{}", hex_encode(&enc_bytes)))
         }
 
+        /// Decrypts a `dpapi:<hex>` secret via Windows DPAPI.
+        /// Empty strings return `""`; values lacking the `dpapi:` prefix are returned verbatim
+        /// as legacy plaintext so `get_importer_settings` can migrate them in place.
         pub fn unprotect(stored: &str) -> Result<String, String> {
             if stored.is_empty() {
                 return Ok(String::new());
@@ -190,24 +234,32 @@ mod secret_store {
     #[cfg(not(target_os = "windows"))]
     mod platform {
         // Non-Windows platforms: Android does not run the desktop Spotify importer.
+        /// Passthrough fallback on non-Windows targets (stores secret unmodified).
         pub fn protect(plaintext: &str) -> Result<String, String> {
             Ok(plaintext.to_string())
         }
 
+        /// Passthrough fallback on non-Windows targets (returns stored value unmodified).
         pub fn unprotect(stored: &str) -> Result<String, String> {
             Ok(stored.to_string())
         }
     }
 
+    /// Encrypts `plaintext` using the platform secret store (DPAPI on Windows, no-op elsewhere).
     pub fn protect(plaintext: &str) -> Result<String, String> {
         platform::protect(plaintext)
     }
 
+    /// Decrypts `stored` using the platform secret store (DPAPI on Windows, no-op elsewhere).
     pub fn unprotect(stored: &str) -> Result<String, String> {
         platform::unprotect(stored)
     }
 }
 
+/// Persisted global audio DSP settings stored in singleton row `audio_settings (id = 1)`.
+///
+/// `crossfade_ms` is clamped to `[0, 12_000]` ms; `music_speed` to `[0.5, 3.0]`; EQ preamp
+/// and band gains are clamped to `[-12.0, 12.0]` dB on both save and load.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedAudioSettings {
@@ -217,6 +269,9 @@ pub struct PersistedAudioSettings {
     pub music_speed: f32,
 }
 
+/// Cached lyrics payload keyed by `track_uri` in the `lyrics_cache` table.
+///
+/// `offset_ms` is a signed sync adjustment in milliseconds; `fetched_at` is Unix epoch seconds.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CachedLyricsRecord {
@@ -229,6 +284,9 @@ pub struct CachedLyricsRecord {
     pub fetched_at: i64,
 }
 
+/// Full serialized snapshot of `QueueManager` stored across `queue_meta` and `queue_items`.
+///
+/// `current_position_ms` is in milliseconds. `repeat_mode` stores `"off"`, `"all"`, or `"one"`.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedQueueState {
@@ -250,12 +308,17 @@ pub use models::{
     SpotifyImportRecord, TopSearchResult, TrackRecord, UserPlaylistSummary,
 };
 
+/// Lightweight file fingerprint `(mtime_ms, size_bytes, media_type, lrc_uri)` (Unix epoch
+/// milliseconds for `mtime_ms`) used by the scanner to skip unchanged files without re-reading
+/// audio tags.
 pub type FileFingerprint = (i64, u64, MediaType, Option<String>);
 
+/// Thread-safe handle to Marcy's SQLite database protected by a `Mutex<Connection>`.
 pub struct Database {
     conn: Mutex<Connection>,
 }
 
+/// Returns the current wall-clock time as Unix epoch seconds (or `0` if before epoch).
 fn unix_now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -301,6 +364,7 @@ fn row_to_track(row: &Row<'_>) -> rusqlite::Result<TrackRecord> {
     })
 }
 
+/// Shared `SELECT` projection for `TrackRecord`, including the correlated `chapter_count`.
 const TRACK_SELECT_SQL: &str = "
     SELECT t.id, t.folder_id, t.uri, t.file_name, t.media_type, t.title, t.artist,
            t.album_artist, t.album, t.track_no, t.disc_no, t.duration_ms, t.art_hash,
@@ -310,6 +374,8 @@ const TRACK_SELECT_SQL: &str = "
 ";
 
 impl Database {
+    /// Opens (or creates) the SQLite database file at `path`, creates missing parent
+    /// directories, applies PRAGMAs, and runs pending v0 -> v3 schema migrations.
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -323,6 +389,7 @@ impl Database {
         })
     }
 
+    /// Opens an isolated in-memory SQLite database initialized to schema v3 (used by tests).
     pub fn open_in_memory() -> Result<Self, String> {
         let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
         schema::initialize_schema(&conn).map_err(|e| e.to_string())?;
@@ -331,6 +398,10 @@ impl Database {
         })
     }
 
+    /// Inserts or updates a watched folder by `uri_or_path` while preserving `custom_art_hash`.
+    ///
+    /// Also reclassifies existing tracks in that folder if `kind` changed (and rebuilds
+    /// FTS5 when any track flips between music and audiobook).
     pub fn upsert_folder(
         &self,
         uri_or_path: &str,
@@ -339,6 +410,7 @@ impl Database {
     ) -> Result<FolderRecord, String> {
         let folder = {
             let conn = self.conn.lock().unwrap();
+            // Do not include `custom_art_hash` in DO UPDATE so rescans preserve user cover art.
             conn.execute(
                 "INSERT INTO folders (uri_or_path, name, kind)
                  VALUES (?1, ?2, ?3)
@@ -365,10 +437,15 @@ impl Database {
             .map_err(|e| e.to_string())?
         };
 
+        // Mutex guard is already dropped above to avoid deadlocking on `reclassify_folder_tracks`.
         self.reclassify_folder_tracks(folder.id, kind)?;
         Ok(folder)
     }
 
+    /// Updates `tracks.media_type` for any track in `folder_id` whose current classification
+    /// differs from `classify_media_type(file_name, folder_kind)`.
+    ///
+    /// Rebuilds the FTS5 index if at least one track changed; returns the count of updated rows.
     pub fn reclassify_folder_tracks(
         &self,
         folder_id: i64,
@@ -421,6 +498,8 @@ impl Database {
         Ok(updated)
     }
 
+    /// Changes a folder's `FolderKind`, reclassifies its tracks (and FTS5 index), and returns
+    /// the updated `FolderRecord`. Errors if `folder_id` does not exist.
     pub fn set_folder_kind(
         &self,
         folder_id: i64,
@@ -485,6 +564,8 @@ impl Database {
         .map_err(|e| e.to_string())
     }
 
+    /// Sets or clears (`None`) the custom cover art hash stored on a watched folder.
+    /// Errors if `folder_id` does not exist.
     pub fn set_folder_custom_art(
         &self,
         folder_id: i64,
@@ -505,6 +586,9 @@ impl Database {
             .ok_or_else(|| format!("Folder {folder_id} not found"))
     }
 
+    /// Deletes a folder and relies on `ON DELETE CASCADE` to remove its tracks, chapters,
+    /// audiobook progress, bookmarks, favorites, playlist entries, and `spotify_imports` rows,
+    /// then rebuilds the FTS5 index.
     pub fn remove_folder(&self, folder_id: i64) -> Result<(), String> {
         {
             let conn = self.conn.lock().unwrap();
@@ -555,6 +639,8 @@ impl Database {
         Ok(map)
     }
 
+    /// Upserts a track keyed by `uri` and atomically replaces all of its `chapters` rows
+    /// inside a single transaction. Returns the track's row ID.
     pub fn upsert_track_with_chapters(
         &self,
         input: &NewTrackInput,
@@ -788,6 +874,7 @@ impl Database {
             .map_err(|e| e.to_string())
     }
 
+    /// Updates `tracks.last_played_at` to the current Unix epoch second for recently played views.
     pub fn mark_track_played(&self, track_id: i64) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -819,6 +906,8 @@ impl Database {
             .map_err(|e| e.to_string())
     }
 
+    /// Upserts resume position (`position_ms` in ms), 0-based `chapter_index`, and
+    /// `playback_speed` (clamped to `[0.5, 3.0]`) for an audiobook.
     pub fn save_audiobook_progress(
         &self,
         track_id: i64,
@@ -964,6 +1053,10 @@ impl Database {
         Ok(())
     }
 
+    /// Rebuilds the entire `search_fts` virtual table from `tracks` inside a single transaction.
+    ///
+    /// Indexes four entity types: `song`, `audiobook`, `artist` (music only), and `album`
+    /// (music only, using `album\talbum_artist` as the composite `entity_id`).
     pub fn rebuild_search_index(&self) -> Result<(), String> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction().map_err(|e| e.to_string())?;
@@ -1017,6 +1110,16 @@ impl Database {
         Ok(())
     }
 
+    /// Executes a grouped FTS5 prefix search across songs, audiobooks, artists, and albums.
+    ///
+    /// Anti-starvation strategy:
+    /// 1. Queries 1 global top hit ordered by `bm25(search_fts) ASC` to anchor `top_result`.
+    /// 2. Runs a separate BM25-ranked query per entity type (`song`: 25, `audiobook`: 15,
+    ///    `artist`: 12, `album`: 12 candidates) before hydrating and capping results to
+    ///    10 songs, 6 audiobooks, 5 artists, and 6 albums. This prevents large song matches
+    ///    from starving artists, albums, or audiobooks out of the top-N window.
+    ///
+    /// Returns an empty `GroupedSearchResults` if `query` yields no alphanumeric tokens.
     pub fn search_grouped(&self, query: &str) -> Result<GroupedSearchResults, String> {
         let started = Instant::now();
         let Some(fts_query) = build_fts_prefix_query(query) else {
@@ -1024,6 +1127,7 @@ impl Database {
         };
 
         let conn = self.conn.lock().unwrap();
+        // Phase 1: global best match determines `top_result` regardless of entity type.
         let mut global_stmt = conn
             .prepare(
                 "SELECT entity_type, entity_id
@@ -1038,6 +1142,9 @@ impl Database {
             .optional()
             .map_err(|e| e.to_string())?;
 
+        // Phase 2: per-group candidate fetch prevents high-count song libraries from crowding
+        // out matching artists, albums, or audiobooks; headroom above display caps handles
+        // duplicates and stale rows.
         let mut group_stmt = conn
             .prepare(
                 "SELECT entity_type, entity_id
@@ -1192,6 +1299,11 @@ impl Database {
         Ok(results)
     }
 
+    /// Atomically replaces the entire persisted queue (`queue_meta` row and all `queue_items`
+    /// sections: `history`, `user_queue`, `context_queue`, `original_order`).
+    ///
+    /// Use this when queue membership, order, shuffle, or repeat mode changes. For periodic
+    /// playback position ticks alone, prefer `update_queue_position`.
     pub fn save_queue_state(&self, state: &PersistedQueueState) -> Result<(), String> {
         let now = unix_now_secs();
         let current_json = state
@@ -1252,6 +1364,8 @@ impl Database {
         Ok(())
     }
 
+    /// Lightweight partial update that writes only `current_position_ms` (ms) and `updated_at`
+    /// on `queue_meta (id = 1)`, leaving `queue_items`, shuffle, repeat, and context untouched.
     pub fn update_queue_position(&self, position_ms: u64) -> Result<(), String> {
         let now = unix_now_secs();
         let conn = self.conn.lock().unwrap();
@@ -1263,6 +1377,10 @@ impl Database {
         Ok(())
     }
 
+    /// Loads the persisted queue snapshot if `queue_meta (id = 1)` exists.
+    ///
+    /// Corrupt or unparseable JSON items are skipped individually so one bad row does not
+    /// break queue restoration on startup.
     pub fn load_queue_state(&self) -> Result<Option<PersistedQueueState>, String> {
         let conn = self.conn.lock().unwrap();
         let meta = conn
@@ -1328,6 +1446,8 @@ impl Database {
         Ok(Some(state))
     }
 
+    /// Saves global EQ, preset name, crossfade duration (`0..=12_000` ms), and music playback
+    /// speed (`0.5..=3.0`) to singleton row `audio_settings (id = 1)`.
     pub fn save_audio_settings(&self, settings: &PersistedAudioSettings) -> Result<(), String> {
         let now = unix_now_secs();
         let bands_json = serde_json::to_string(&settings.eq.bands_db).map_err(|e| e.to_string())?;
@@ -1358,6 +1478,8 @@ impl Database {
         Ok(())
     }
 
+    /// Loads persisted audio settings from `audio_settings (id = 1)`, clamping EQ gains to
+    /// `[-12.0, 12.0]` dB, crossfade to `[0, 12_000]` ms, and speed to `[0.5, 3.0]`.
     pub fn load_audio_settings(&self) -> Result<Option<PersistedAudioSettings>, String> {
         let conn = self.conn.lock().unwrap();
         let row = conn
@@ -1425,6 +1547,10 @@ impl Database {
         Ok(presets)
     }
 
+    /// Creates or updates a user-defined EQ preset and returns the refreshed preset list.
+    ///
+    /// Rejects empty names and case-insensitive collisions with built-in preset names; clamps
+    /// `preamp_db` and all 10 band gains to `[-12.0, 12.0]` dB.
     pub fn save_eq_preset(
         &self,
         name: &str,
@@ -1532,6 +1658,11 @@ impl Database {
         Ok(())
     }
 
+    /// Loads `importer_settings (id = 1)` (or defaults if unset), decrypting
+    /// `spotify_client_secret` via `secret_store`.
+    ///
+    /// On Windows, if a non-empty secret lacks the `dpapi:` prefix (legacy plaintext row),
+    /// it is best-effort re-encrypted in place before returning plaintext to the caller.
     pub fn get_importer_settings(&self) -> Result<ImporterSettings, String> {
         let conn = self.conn.lock().unwrap();
         let row = conn
@@ -1554,6 +1685,7 @@ impl Database {
         let stored_secret = settings.spotify_client_secret.clone();
         if !stored_secret.is_empty() {
             let decrypted = secret_store::unprotect(&stored_secret)?;
+            // Migrate legacy plaintext rows to DPAPI ciphertext transparently on Windows.
             #[cfg(target_os = "windows")]
             if !secret_store::is_encrypted(&stored_secret) {
                 if let Ok(encrypted) = secret_store::protect(&decrypted) {
@@ -1568,6 +1700,12 @@ impl Database {
         Ok(settings)
     }
 
+    /// Validates, normalizes, and persists `importer_settings (id = 1)`.
+    ///
+    /// Accepts `mp3`, `m4a`, `flac`, or `ogg` (blank defaults to `mp3`). Requires both Spotify
+    /// credentials to be provided together or both left blank, validates both via
+    /// `validate_spotify_credential`, and encrypts `spotify_client_secret` via `secret_store`
+    /// before writing to SQLite. Returns the normalized settings with plaintext secret.
     pub fn save_importer_settings(
         &self,
         settings: &ImporterSettings,
@@ -1689,6 +1827,9 @@ impl Database {
         .map_err(|e| e.to_string())
     }
 
+    /// Upserts a Spotify import record keyed by `canonical_key`.
+    ///
+    /// Preserves an existing `thumbnail_url` via `COALESCE` when a re-sync omits one.
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_spotify_import(
         &self,
@@ -1736,6 +1877,7 @@ impl Database {
             .ok_or_else(|| "Failed to load saved Spotify import record".to_string())
     }
 
+    /// Clears `spotify_imports` and `importer_settings` without deleting library `folders`.
     pub fn clear_importer_data(&self) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM spotify_imports", [])
@@ -1747,6 +1889,8 @@ impl Database {
 
     // ---------- Favorites ("Liked Songs") ----------
 
+    /// Toggles a track's Liked Songs membership, returning `true` if now favorited or `false`
+    /// if removed. Recovers from a poisoned mutex rather than panicking.
     pub fn toggle_favorite(&self, track_id: i64) -> Result<bool, String> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let deleted = conn
@@ -1792,6 +1936,8 @@ impl Database {
 
     // ---------- Editable User Playlists ----------
 
+    /// Loads a playlist summary including track count, total duration (ms), and up to 4
+    /// distinct cover `art_hashes` ordered by earliest `position` for mosaic artwork.
     fn load_user_playlist_summary(
         conn: &Connection,
         playlist_id: i64,
@@ -1956,6 +2102,9 @@ impl Database {
             .map_err(|e| e.to_string())
     }
 
+    /// Appends `track_id` to `playlist_id` idempotently (`ON CONFLICT DO NOTHING`).
+    ///
+    /// Returns `true` if the track was newly inserted, or `false` if already present.
     pub fn add_track_to_playlist(&self, playlist_id: i64, track_id: i64) -> Result<bool, String> {
         let now = unix_now_secs();
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -1986,6 +2135,8 @@ impl Database {
         }
     }
 
+    /// Removes `track_id` from `playlist_id` and compacts remaining `position` values to a
+    /// dense 0-based sequence inside a single transaction.
     pub fn remove_track_from_playlist(&self, playlist_id: i64, track_id: i64) -> Result<(), String> {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction().map_err(|e| e.to_string())?;
@@ -2022,6 +2173,8 @@ impl Database {
         Ok(())
     }
 
+    /// Moves the track at 0-based `from_index` to `to_index` and rewrites dense 0-based
+    /// `position` values atomically. Errors if either index is out of bounds.
     pub fn reorder_playlist_track(
         &self,
         playlist_id: i64,
@@ -2070,6 +2223,11 @@ impl Database {
     }
 }
 
+/// Sanitizes raw user search input into an FTS5 prefix-match expression.
+///
+/// Splits on non-alphanumeric characters and wraps each token as `"<token>"*` joined by
+/// spaces. Quoting prevents FTS5 reserved operators (`AND`, `OR`, `NOT`, `NEAR`) and stray
+/// punctuation from causing query syntax errors or injection. Returns `None` if no tokens remain.
 pub fn build_fts_prefix_query(raw: &str) -> Option<String> {
     let tokens: Vec<String> = raw
         .split(|c: char| !c.is_alphanumeric())

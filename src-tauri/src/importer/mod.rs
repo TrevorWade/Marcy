@@ -1,3 +1,43 @@
+//! Spotify playlist, album, and track importer powered by `spotDL` + `FFmpeg`.
+//!
+//! ## Role in Marcy
+//! - Called by Tauri IPC commands (`check_importer_status`, `install_importer_tools`,
+//!   `uninstall_importer_tools`, `preview_spotify_url`, `start_spotify_import`,
+//!   `cancel_spotify_import`, `read_clipboard_text`, `list_imports`).
+//! - Emits `marcy://spotify-setup-progress`, `marcy://spotify-import-progress`, and
+//!   `marcy://library-updated` events to the webview.
+//! - After each import (even if cancelled), invokes [`crate::scanner::scan_folder`]
+//!   so any tracks already written to disk appear in Marcy immediately.
+//!
+//! ## Platform split
+//! - Desktop (`#[cfg(not(target_os = "android"))]`): manages optional downloaded
+//!   `spotdl.exe` (Windows) and FFmpeg discovery, runs `spotdl download --simple-tui`
+//!   in a hidden console window, tracks child PIDs for tree termination, and handles
+//!   per-job credential temp dirs.
+//! - Android (`#[cfg(target_os = "android")]`): stub module returning
+//!   `supported: false` / explanatory errors (URL preview still works via HTTPS).
+//!
+//! ## Security & supply-chain invariants
+//! - **spotDL binary allowlist & integrity**: [`validate_spotdl_download_url`] restricts
+//!   initial asset and checksum URLs to
+//!   `https://github.com/spotDL/spotify-downloader/releases/download/...` (no port, no
+//!   userinfo). [`build_spotdl_download_client`] restricts redirects (max 5) to GitHub
+//!   release hosts. Downloads are capped at [`MAX_SPOTDL_DOWNLOAD_BYTES`] (150 MiB),
+//!   checksum files at [`MAX_SPOTDL_CHECKSUM_BYTES`] (64 KiB), and SHA-256 verification
+//!   is mandatory before moving `spotdl.exe.part` to `spotdl.exe`.
+//! - **SSRF redirect allowlists**: short Spotify links follow redirects (max 5) only
+//!   within [`is_allowed_spotify_redirect_host`]; thumbnails follow redirects (max 3)
+//!   only within [`is_allowed_spotify_cdn_host`] (raw IPs blocked) and are capped at
+//!   [`MAX_THUMBNAIL_DOWNLOAD_BYTES`] (10 MiB); [`http_client`] disables redirects.
+//!
+//! ## Concurrency invariant (`uninstall_tools` vs `start_import`)
+//! - `uninstall_tools` sets `installing = true` (`SeqCst`) **before** locking
+//!   `active_job` and checking `.is_some()`.
+//! - `start_import` locks `active_job` **before** checking `installing.load(SeqCst)`
+//!   and writing `Some(job)`.
+//! - Because both synchronize on `active_job` with `SeqCst` flag accesses, uninstall
+//!   and import cannot overlap.
+
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -8,6 +48,7 @@ use tauri::{AppHandle, Runtime};
 use crate::db::{Database, SpotifyImportRecord};
 use crate::scanner::ArtCache;
 
+/// Availability and source report for `spotDL` and `FFmpeg`, plus default download root.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImporterStatus {
@@ -21,19 +62,23 @@ pub struct ImporterStatus {
     pub default_download_root: String,
 }
 
+/// Summary returned after removing Marcy-managed `spotDL` tools and archive markers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UninstallImporterResult {
     pub removed_tools_dir: bool,
+    /// Currently always `false`; Marcy does not delete the user's shared `~/.spotdl` directory.
     pub removed_spotdl_home: bool,
     pub removed_archives: usize,
     pub bytes_freed: u64,
     pub status: ImporterStatus,
 }
 
+/// Resolved metadata and existing-library match for a pasted Spotify link.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpotifyUrlPreview {
+    /// Stable deduplication key formatted as `"{kind}:{spotify_id}"`.
     pub canonical_key: String,
     pub canonical_url: String,
     pub kind: String,
@@ -42,9 +87,11 @@ pub struct SpotifyUrlPreview {
     pub thumbnail_url: Option<String>,
     pub existing_folder_id: Option<i64>,
     pub existing_folder_name: Option<String>,
+    /// Unix timestamp of the last sync when `existing_folder_id` is present.
     pub last_synced_at: Option<i64>,
 }
 
+/// Event payload emitted on `marcy://spotify-setup-progress`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpotifySetupProgressEvent {
@@ -53,6 +100,7 @@ pub struct SpotifySetupProgressEvent {
     pub progress_pct: Option<u8>,
 }
 
+/// Compact per-track outcome attached to [`SpotifyImportProgressEvent::recent_event`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpotifyTrackEvent {
@@ -60,6 +108,7 @@ pub struct SpotifyTrackEvent {
     pub label: String,
 }
 
+/// Event payload emitted on `marcy://spotify-import-progress`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpotifyImportProgressEvent {
@@ -81,20 +130,25 @@ pub struct SpotifyImportProgressEvent {
     pub error: Option<String>,
 }
 
+/// Normalized Spotify playlist, album, or track target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedSpotifyUrl {
     pub kind: String,
     pub spotify_id: String,
+    /// Stable key formatted as `"{kind}:{spotify_id}"`.
     pub canonical_key: String,
     pub canonical_url: String,
 }
 
+/// Result of parsing a user-supplied Spotify URL, URI, or short link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedSpotifyTarget {
     Direct(ParsedSpotifyUrl),
+    /// Short redirector URL (`spotify.link` / `spoti.fi`) that must be resolved via HTTPS.
     ShortLink(String),
 }
 
+/// Classified output line emitted by `spotdl --simple-tui`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpotdlLineAction {
     TotalTracks(u32),
@@ -104,6 +158,8 @@ pub enum SpotdlLineAction {
     Log(String),
 }
 
+/// Handle to the currently executing desktop import job, shared between the
+/// background worker thread and [`platform::cancel_import`].
 #[cfg(not(target_os = "android"))]
 struct ActiveJob {
     job_id: u64,
@@ -111,6 +167,9 @@ struct ActiveJob {
     child_pid: std::sync::Mutex<Option<u32>>,
 }
 
+/// Tauri-managed state coordinating desktop `spotDL` installs, uninstalls, and imports.
+///
+/// On drop (desktop), cancels any active import job and terminates its process tree.
 pub struct SpotifyImporter {
     #[cfg(not(target_os = "android"))]
     active_job: std::sync::Mutex<Option<Arc<ActiveJob>>>,
@@ -139,12 +198,17 @@ impl SpotifyImporter {
     }
 }
 
+/// Maximum allowed size for the downloaded `spotdl.exe` binary (150 MiB).
 const MAX_SPOTDL_DOWNLOAD_BYTES: u64 = 150 * 1024 * 1024;
+/// Maximum allowed size for a GitHub release checksum file (64 KiB).
 const MAX_SPOTDL_CHECKSUM_BYTES: usize = 64 * 1024;
+/// Maximum allowed size for a downloaded Spotify playlist thumbnail (10 MiB).
 const MAX_THUMBNAIL_DOWNLOAD_BYTES: usize = 10 * 1024 * 1024;
+/// Required path prefix on `github.com` for both `spotdl.exe` binaries and checksum assets.
 const SPOTDL_RELEASE_DOWNLOAD_PATH_PREFIX: &str =
     "/spotDL/spotify-downloader/releases/download/";
 
+/// Host allowlist for resolving shortened Spotify links (`Policy::custom` SSRF guard).
 fn is_allowed_spotify_redirect_host(host: &str) -> bool {
     let h = host.to_ascii_lowercase();
     matches!(
@@ -153,6 +217,7 @@ fn is_allowed_spotify_redirect_host(host: &str) -> bool {
     )
 }
 
+/// Host allowlist for Spotify cover-art CDNs; explicitly rejects raw IP literals.
 fn is_allowed_spotify_cdn_host(host: &str) -> bool {
     let h = host.to_ascii_lowercase();
     if h.parse::<std::net::IpAddr>().is_ok() {
@@ -164,6 +229,7 @@ fn is_allowed_spotify_cdn_host(host: &str) -> bool {
         || h.ends_with(".spotifycdn.com")
 }
 
+/// Host allowlist for GitHub release binary redirects.
 fn is_allowed_github_download_host(host: &str) -> bool {
     let h = host.to_ascii_lowercase();
     matches!(
@@ -172,6 +238,8 @@ fn is_allowed_github_download_host(host: &str) -> bool {
     )
 }
 
+/// Ensures an initial `spotDL` asset or checksum URL uses HTTPS on `github.com`
+/// with no custom port, no embedded credentials, and the exact upstream releases prefix.
 fn validate_spotdl_download_url(url: &str) -> Result<(), String> {
     let parsed = reqwest::Url::parse(url)
         .map_err(|_| "Invalid spotDL download URL.".to_string())?;
@@ -189,6 +257,8 @@ fn validate_spotdl_download_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validates and normalizes an oEmbed thumbnail URL against [`is_allowed_spotify_cdn_host`],
+/// rejecting non-HTTPS schemes, custom ports, userinfo, and raw IP hosts.
 fn validate_spotify_thumbnail_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -209,6 +279,8 @@ fn validate_spotify_thumbnail_url(raw: &str) -> Option<String> {
     Some(parsed.to_string())
 }
 
+/// Shared HTTP client with redirects disabled (15 s timeout), used for Spotify oEmbed
+/// and GitHub Releases API metadata requests.
 fn http_client() -> &'static Client {
     static CLIENT: OnceLock<Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
@@ -225,6 +297,8 @@ fn http_client() -> &'static Client {
     })
 }
 
+/// Shared HTTP client for expanding short Spotify links (`spotify.link`, `spoti.fi`).
+/// Enforces max 5 HTTPS redirects restricted to [`is_allowed_spotify_redirect_host`].
 fn spotify_redirect_client() -> &'static Client {
     static CLIENT: OnceLock<Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
@@ -257,6 +331,8 @@ fn spotify_redirect_client() -> &'static Client {
     })
 }
 
+/// Builds an HTTP client for downloading `spotDL` binaries and checksum assets.
+/// Enforces max 5 HTTPS redirects restricted to [`is_allowed_github_download_host`].
 fn build_spotdl_download_client(timeout_secs: u64) -> Result<Client, String> {
     let policy = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 5 {
@@ -285,6 +361,8 @@ fn build_spotdl_download_client(timeout_secs: u64) -> Result<Client, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Builds an HTTP client for fetching Spotify playlist thumbnails.
+/// Enforces max 3 HTTPS redirects restricted to [`is_allowed_spotify_cdn_host`].
 fn build_thumbnail_client() -> Result<Client, String> {
     let policy = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 3 {
@@ -320,6 +398,11 @@ impl Drop for SpotifyImporter {
     }
 }
 
+/// Parses a Spotify URL (`open.spotify.com`, `play.spotify.com`), `spotify:` URI,
+/// or short link (`spotify.link`, `spoti.fi`) into a canonical target.
+///
+/// Strips optional `/intl-<locale>` and `/embed` path prefixes and only accepts
+/// `playlist`, `album`, or `track` IDs matching 10..=40 ASCII alphanumeric chars.
 pub fn parse_spotify_url(raw: &str) -> Result<ParsedSpotifyTarget, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -410,6 +493,13 @@ fn is_valid_spotify_id(id: &str) -> bool {
     (10..=40).contains(&len) && id.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
+/// Sanitizes a Spotify playlist/album title into a filesystem-safe folder name
+/// compatible with both Windows and Android storage.
+///
+/// Replaces Windows-illegal characters (`< > : " / \ | ? *`) and control chars with
+/// spaces, collapses whitespace, trims leading/trailing dots and spaces, truncates to
+/// 80 chars, and substitutes `"Spotify <id prefix>"` when empty or matching a Windows
+/// reserved device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`9`, `LPT1`–`9`).
 pub fn sanitize_folder_name(title: &str, fallback_id: &str) -> String {
     let cleaned_chars: String = title
         .chars()
@@ -444,6 +534,7 @@ pub fn sanitize_folder_name(title: &str, fallback_id: &str) -> String {
     }
 }
 
+/// Returns `true` if `name`'s stem (before the first `.`) matches a Windows reserved device name.
 fn is_windows_reserved_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     let stem = upper.split('.').next().unwrap_or(&upper);
@@ -474,6 +565,8 @@ fn is_windows_reserved_name(name: &str) -> bool {
     )
 }
 
+/// Strips ANSI CSI escape sequences (`\x1b[...@-~`) and control characters
+/// (preserving `\t`) from `spotDL` console output.
 pub fn strip_ansi_codes(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -494,6 +587,8 @@ pub fn strip_ansi_codes(input: &str) -> String {
     out
 }
 
+/// Parses a single stripped output line from `spotdl --simple-tui` into progress
+/// actions while routing Python/`rich` logging noise safely to [`SpotdlLineAction::Log`].
 pub fn parse_spotdl_line(raw_line: &str) -> SpotdlLineAction {
     let line = strip_ansi_codes(raw_line).trim().to_string();
     if line.is_empty() {
@@ -550,6 +645,8 @@ pub fn parse_spotdl_line(raw_line: &str) -> SpotdlLineAction {
     SpotdlLineAction::Log(line)
 }
 
+/// Identifies Python traceback and `rich` logging lines that contain template text
+/// like `'Skipping %s (file already exists)'` so they never skew track counters.
 fn is_python_logging_noise(line: &str) -> bool {
     line.starts_with("--- Logging error ---")
         || line.starts_with("Traceback (most recent call last):")
@@ -635,6 +732,9 @@ async fn fetch_spotify_oembed(canonical_url: &str) -> Option<SpotifyOEmbedRespon
     resp.json::<SpotifyOEmbedResponse>().await.ok()
 }
 
+/// Resolves a raw Spotify link (following allowlisted redirects for short links)
+/// and fetches optional title/thumbnail metadata via Spotify oEmbed plus any
+/// matching existing Marcy library folder.
 pub async fn preview_spotify_url(
     db: &Arc<Database>,
     raw_url: &str,
@@ -703,6 +803,7 @@ mod platform {
         }
     }
 
+    /// Android stub: returns an unsupported error (direct `spotDL` downloads are desktop-only).
     pub async fn install_tools<R: Runtime>(
         app: AppHandle<R>,
         importer: Arc<SpotifyImporter>,
@@ -711,6 +812,7 @@ mod platform {
         Err("Spotify direct download runs on Marcy Desktop (Windows/PC). Copy downloaded playlist folders to your phone and pick them with Add Music Folder.".to_string())
     }
 
+    /// Android stub: returns an error because `spotDL` is never installed on Android.
     pub async fn uninstall_tools<R: Runtime>(
         app: AppHandle<R>,
         db: Arc<Database>,
@@ -720,6 +822,7 @@ mod platform {
         Err("spotDL is not installed on Android.".to_string())
     }
 
+    /// Android stub: returns an unsupported error (direct `spotDL` downloads are desktop-only).
     pub async fn start_import<R: Runtime>(
         app: AppHandle<R>,
         db: Arc<Database>,
@@ -732,6 +835,7 @@ mod platform {
         Err("Spotify direct download runs on Marcy Desktop (Windows/PC). Copy downloaded playlist folders to your phone and pick them with Add Music Folder.".to_string())
     }
 
+    /// Android stub: no-op returning `Ok(false)`.
     pub fn cancel_import(importer: &SpotifyImporter) -> Result<bool, String> {
         let _ = importer;
         Ok(false)
@@ -1001,6 +1105,8 @@ mod platform {
         s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
     }
 
+    /// Returns the SHA-256 hex digest from GitHub's asset `digest` field
+    /// (`"sha256:<64 hex>"` or `"SHA256:<64 hex>"`), if present and valid.
     pub(super) fn parse_asset_sha256_digest(asset: &GitHubAsset) -> Option<String> {
         let raw = asset.digest.as_deref()?.trim();
         let hex = raw
@@ -1009,6 +1115,10 @@ mod platform {
         is_valid_sha256_hex(hex).then(|| hex.to_ascii_lowercase())
     }
 
+    /// Extracts a 64-char SHA-256 hex digest for `asset_name` from a checksum file.
+    ///
+    /// Supports standard `<hex>  [*|./]<filename>` lines; `allow_bare_hash` is only
+    /// enabled for dedicated per-asset `<asset>.sha256[sum]` files.
     pub(super) fn find_checksum_in_text(
         text: &str,
         asset_name: &str,
@@ -1038,6 +1148,8 @@ mod platform {
         None
     }
 
+    /// Reads a response body up to `max_bytes`, returning `None` if `Content-Length`
+    /// or accumulated chunk bytes exceed the cap.
     async fn read_body_capped(mut resp: reqwest::Response, max_bytes: usize) -> Option<Vec<u8>> {
         if resp.content_length().unwrap_or(0) > max_bytes as u64 {
             return None;
@@ -1062,6 +1174,16 @@ mod platform {
         out
     }
 
+    /// Resolves the expected SHA-256 digest for a `spotDL` release binary.
+    ///
+    /// Lookup order:
+    /// 1. GitHub API asset `digest` field.
+    /// 2. Dedicated `<asset>.sha256` / `<asset>.sha256sum` assets (bare hash allowed).
+    /// 3. Aggregate `sha256sums[.txt]` / `checksums.txt` / `sha256sum.txt` assets
+    ///    (filename match required).
+    ///
+    /// Every checksum asset URL is validated with [`validate_spotdl_download_url`]
+    /// and capped at [`MAX_SPOTDL_CHECKSUM_BYTES`]. Returns `Err` if no digest is found.
     async fn resolve_expected_sha256(
         asset: &GitHubAsset,
         all_assets: &[GitHubAsset],
@@ -1117,6 +1239,7 @@ mod platform {
         )
     }
 
+    /// Removes leftover `job-cred-*` temporary config directories from prior crashes.
     fn cleanup_stale_cred_dirs(tools_root: &Path) {
         if let Ok(entries) = std::fs::read_dir(tools_root) {
             for entry in entries.flatten() {
@@ -1128,6 +1251,7 @@ mod platform {
         }
     }
 
+    /// RAII guard that removes a `.part` download file unless disarmed after rename.
     struct PartFileGuard {
         path: PathBuf,
         armed: bool,
@@ -1141,6 +1265,8 @@ mod platform {
         }
     }
 
+    /// RAII guard that deletes a temporary directory on scope exit (used for per-job
+    /// Spotify credential config files).
     struct TempDirCleanup(PathBuf);
 
     impl Drop for TempDirCleanup {
@@ -1149,6 +1275,8 @@ mod platform {
         }
     }
 
+    /// Picks the Windows `spotdl*.exe` asset from a GitHub release, preferring `win32`,
+    /// then `win64`, then any asset containing `win`.
     pub(super) fn select_windows_asset(assets: &[GitHubAsset]) -> Option<&GitHubAsset> {
         assets
             .iter()
@@ -1170,6 +1298,13 @@ mod platform {
             })
     }
 
+    /// Downloads and verifies `spotDL` (Windows) and runs `spotdl --download-ffmpeg`
+    /// if FFmpeg is not already available.
+    ///
+    /// Serialized against both concurrent installs and [`uninstall_tools`] via
+    /// `importer.installing` (`compare_exchange(false, true, SeqCst, SeqCst)`).
+    /// Verifies SHA-256 while streaming to `spotdl.exe.part` under the 150 MiB cap
+    /// and refuses to finalize on missing or mismatched digests.
     pub async fn install_tools<R: Runtime>(
         app: AppHandle<R>,
         importer: Arc<SpotifyImporter>,
@@ -1405,6 +1540,13 @@ mod platform {
             .sum()
     }
 
+    /// Removes Marcy's managed `tools/` directory, `.marcy-spotdl-archive.txt` markers,
+    /// and importer DB metadata (leaves the user's `~/.spotdl` cache untouched).
+    ///
+    /// Race-free exclusion with [`start_import`]: sets `installing = true` (`SeqCst`)
+    /// **before** locking `active_job` and checking `.is_some()`. `start_import` acquires
+    /// `active_job` **before** checking `installing`. Thus the two operations can never
+    /// overlap.
     pub async fn uninstall_tools<R: Runtime>(
         app: AppHandle<R>,
         db: Arc<Database>,
@@ -1530,6 +1672,9 @@ mod platform {
         let _ = app.emit("marcy://spotify-import-progress", evt);
     }
 
+    /// Reads a child stdout/stderr stream and sends lines to `tx`, splitting on both
+    /// `\n` and `\r` so carriage-return progress updates from `spotDL`'s TUI are
+    /// parsed immediately rather than buffered until exit.
     fn pump_stream_lines<R: Read>(
         reader: R,
         tx: mpsc::Sender<String>,
@@ -1566,6 +1711,9 @@ mod platform {
         }
     }
 
+    /// Kills a `spotDL` process and its spawned children (e.g. `ffmpeg`/`yt-dlp`).
+    /// Uses `taskkill /F /T /PID` on Windows and process-group `kill -TERM -- -<pid>`
+    /// (with single-PID fallback) on Unix.
     fn terminate_process_tree(pid: u32) {
         #[cfg(target_os = "windows")]
         {
@@ -1598,6 +1746,8 @@ mod platform {
         }
     }
 
+    /// Signals cancellation for the active import job and terminates its process tree
+    /// if a child PID has already been registered.
     pub fn cancel_import(importer: &SpotifyImporter) -> Result<bool, String> {
         let job_opt = importer
             .active_job
@@ -1640,6 +1790,18 @@ mod platform {
         }
     }
 
+    /// Reserves the single active import slot, resolves the Spotify link & destination
+    /// folder, pre-fetches any allowlisted cover thumbnail, and spawns the blocking
+    /// `spotDL` worker thread.
+    ///
+    /// Duplicate-safe sync behavior:
+    /// - Reuses an existing folder when `force_folder_id` or `canonical_key` matches.
+    /// - Otherwise sanitizes the title via [`sanitize_folder_name`] and appends
+    ///   ` (<first 6 chars of id>)` if an unrelated folder already owns that exact path
+    ///   (except single tracks, which always group into `"Spotify Singles"`).
+    ///
+    /// Race-free exclusion with [`uninstall_tools`]: locks `active_job` **before**
+    /// checking `installing.load(SeqCst)` and assigning `Some(job)`.
     pub async fn start_import<R: Runtime>(
         app: AppHandle<R>,
         db: Arc<Database>,
@@ -2128,6 +2290,8 @@ mod platform {
             }
         };
 
+        // Re-check cancel_flag under child_pid lock to close the race where cancel_import()
+        // ran between cmd.spawn() and storing Some(pid).
         let pid = child.id();
         let should_kill = {
             let mut pid_guard = job.child_pid.lock().unwrap_or_else(|e| e.into_inner());
@@ -2354,6 +2518,7 @@ mod platform {
         *job.child_pid.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
         let cancelled = job.cancel_flag.load(Ordering::SeqCst);
+        // Reconcile stdout/stderr counters with actual new files on disk (handles quiet/buffered output).
         let after_files = list_audio_filenames(&target_dir);
         let disk_added = after_files.difference(&before_files).count() as u32;
         if disk_added > downloaded_count {
@@ -2545,10 +2710,12 @@ mod platform {
     }
 }
 
+/// Returns whether the importer is supported and whether `spotDL` + `FFmpeg` are ready.
 pub fn check_importer_status<R: Runtime>(app: &AppHandle<R>) -> ImporterStatus {
     platform::check_status(app)
 }
 
+/// Installs/verifies `spotDL` and `FFmpeg` on desktop (unsupported stub on Android).
 pub async fn install_importer_tools<R: Runtime>(
     app: AppHandle<R>,
     importer: Arc<SpotifyImporter>,
@@ -2556,6 +2723,7 @@ pub async fn install_importer_tools<R: Runtime>(
     platform::install_tools(app, importer).await
 }
 
+/// Removes Marcy-managed `spotDL` tools, archive files, and DB import records (desktop only).
 pub async fn uninstall_importer_tools<R: Runtime>(
     app: AppHandle<R>,
     db: Arc<Database>,
@@ -2564,6 +2732,7 @@ pub async fn uninstall_importer_tools<R: Runtime>(
     platform::uninstall_tools(app, db, importer).await
 }
 
+/// Starts a Spotify import or re-sync job and returns its monotonic `job_id` (desktop only).
 pub async fn start_spotify_import<R: Runtime>(
     app: AppHandle<R>,
     db: Arc<Database>,
@@ -2575,14 +2744,17 @@ pub async fn start_spotify_import<R: Runtime>(
     platform::start_import(app, db, art_cache, importer, raw_url, force_folder_id).await
 }
 
+/// Cancels the active Spotify import job and returns `true` if one was running.
 pub fn cancel_spotify_import(importer: &SpotifyImporter) -> Result<bool, String> {
     platform::cancel_import(importer)
 }
 
+/// Reads plain text from the OS clipboard (Windows PowerShell helper; errors elsewhere).
 pub fn read_clipboard_text() -> Result<String, String> {
     platform::read_clipboard_text()
 }
 
+/// Lists all recorded Spotify import entries from SQLite.
 pub fn list_imports(db: &Database) -> Result<Vec<SpotifyImportRecord>, String> {
     db.list_spotify_imports()
 }

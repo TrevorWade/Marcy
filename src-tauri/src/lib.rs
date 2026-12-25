@@ -1,3 +1,24 @@
+//! Core Tauri library crate for Marcy (`marcy_lib`), shared by desktop (`src/main.rs`) and
+//! Android (`#[cfg_attr(mobile, tauri::mobile_entry_point)]`).
+//!
+//! Responsibilities:
+//! - Wires together the subsystems: `audio` (desktop & Android playback engines + DSP), `db`
+//!   (SQLite library/queue/settings store), `importer` (desktop Spotify importer), `lyrics`,
+//!   `queue`, and `scanner` (metadata, chapters, and cover `ArtCache`).
+//! - Registers the asynchronous `marcy-art://` custom URI protocol to serve cached JPEG cover
+//!   art with path-traversal validation delegated to `ArtCache::resolve_path`.
+//! - Manages four shared `Arc` state singletons in `setup()`: `Database`, `ArtCache`,
+//!   `SpotifyImporter`, and `PlayerController<Wry>`.
+//! - Exposes all frontend IPC commands via `tauri::generate_handler!` and emits
+//!   `marcy://library-updated` after mutating folder/library state.
+//!
+//! Cross-platform invariants:
+//! - Android-only IPC commands (SAF permissions/battery optimization, MediaStore scans) run
+//!   inside `spawn_blocking` to keep the async runtime responsive, while `engine.bind_events()`
+//!   runs synchronously in `setup()` and spawns its own `"marcy-android-events"` thread.
+//! - Desktop-only features (window show/center/focus, Spotify importer) are guarded by
+//!   `#[cfg(desktop)]` or handled gracefully on non-Android/non-Windows platforms.
+
 pub mod audio;
 pub mod db;
 pub mod importer;
@@ -23,6 +44,7 @@ use importer::{ImporterStatus, SpotifyImporter, SpotifyUrlPreview, UninstallImpo
 use queue::QueueSnapshot;
 use scanner::ArtCache;
 
+/// Basic application and host-platform metadata returned by `get_app_info`.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppInfo {
@@ -32,6 +54,7 @@ pub struct AppInfo {
     pub arch: String,
 }
 
+/// Returns Marcy's package version and target OS/architecture strings.
 #[tauri::command]
 fn get_app_info() -> AppInfo {
     AppInfo {
@@ -42,6 +65,7 @@ fn get_app_info() -> AppInfo {
     }
 }
 
+/// Checks audio/storage runtime permissions (Android invokes native plugin; desktop always grants).
 #[tauri::command]
 async fn check_storage_permissions(app: AppHandle<Wry>) -> Result<PermissionStatus, String> {
     #[cfg(target_os = "android")]
@@ -59,6 +83,7 @@ async fn check_storage_permissions(app: AppHandle<Wry>) -> Result<PermissionStat
     }
 }
 
+/// Requests audio/storage runtime permissions on Android; returns granted status on desktop.
 #[tauri::command]
 async fn request_storage_permissions(app: AppHandle<Wry>) -> Result<PermissionStatus, String> {
     #[cfg(target_os = "android")]
@@ -76,6 +101,7 @@ async fn request_storage_permissions(app: AppHandle<Wry>) -> Result<PermissionSt
     }
 }
 
+/// Returns whether Marcy is exempt from Android battery optimization (`true` on desktop).
 #[tauri::command]
 async fn check_battery_optimization(app: AppHandle<Wry>) -> Result<bool, String> {
     #[cfg(target_os = "android")]
@@ -93,6 +119,7 @@ async fn check_battery_optimization(app: AppHandle<Wry>) -> Result<bool, String>
     }
 }
 
+/// Opens the Android system battery optimization settings screen (no-op on desktop).
 #[tauri::command]
 async fn open_battery_optimization_settings(app: AppHandle<Wry>) -> Result<(), String> {
     #[cfg(target_os = "android")]
@@ -110,6 +137,7 @@ async fn open_battery_optimization_settings(app: AppHandle<Wry>) -> Result<(), S
     }
 }
 
+/// Opens the platform folder picker (SAF tree URI on Android, native directory dialog on desktop).
 #[tauri::command]
 async fn pick_folder(app: AppHandle<Wry>) -> Result<Option<PersistedFolder>, String> {
     #[cfg(target_os = "android")]
@@ -125,6 +153,7 @@ async fn pick_folder(app: AppHandle<Wry>) -> Result<Option<PersistedFolder>, Str
     }
 }
 
+/// Lists playable audio files inside `tree_uri` without indexing them into SQLite.
 #[tauri::command]
 async fn list_folder_audio(
     app: AppHandle<Wry>,
@@ -145,6 +174,7 @@ async fn list_folder_audio(
     }
 }
 
+/// Queries Android's MediaStore for audio files; returns an error on non-Android platforms.
 #[tauri::command]
 async fn scan_mediastore_audio(app: AppHandle<Wry>) -> Result<Vec<AudioTrackItem>, String> {
     #[cfg(target_os = "android")]
@@ -162,6 +192,8 @@ async fn scan_mediastore_audio(app: AppHandle<Wry>) -> Result<Vec<AudioTrackItem
     }
 }
 
+/// Upserts a watched folder, runs a blocking library scan, and emits `marcy://library-updated`
+/// both immediately after folder creation and after scan completion.
 #[tauri::command]
 async fn add_and_scan_folder(
     app: AppHandle<Wry>,
@@ -185,6 +217,7 @@ async fn add_and_scan_folder(
     Ok(summary)
 }
 
+/// Updates a folder's `FolderKind`, reclassifies its tracks, and emits `marcy://library-updated`.
 #[tauri::command]
 async fn set_folder_kind(
     app: AppHandle<Wry>,
@@ -197,6 +230,8 @@ async fn set_folder_kind(
     Ok(updated)
 }
 
+/// Stores custom cover art bytes in `ArtCache` (or clears when `None`/empty), updates
+/// `folders.custom_art_hash`, and emits `marcy://library-updated`.
 #[tauri::command]
 async fn set_folder_custom_art(
     app: AppHandle<Wry>,
@@ -221,6 +256,7 @@ async fn set_folder_custom_art(
     Ok(updated)
 }
 
+/// Rescans a single folder by `folder_id` on a blocking thread.
 #[tauri::command]
 async fn scan_folder_cmd(
     app: AppHandle<Wry>,
@@ -238,6 +274,7 @@ async fn scan_folder_cmd(
     .map_err(|e| e.to_string())?
 }
 
+/// Rescans all registered folders sequentially on a blocking thread, then emits `marcy://library-updated`.
 #[tauri::command]
 async fn scan_all_folders(
     app: AppHandle<Wry>,
@@ -266,6 +303,8 @@ async fn scan_all_folders(
     Ok(summaries)
 }
 
+/// Imports Android MediaStore music entries into SQLite and emits `marcy://library-updated`.
+/// Returns an error on non-Android platforms.
 #[tauri::command]
 async fn import_mediastore_to_library(
     app: AppHandle<Wry>,
@@ -297,6 +336,7 @@ async fn list_folders(db: State<'_, Arc<Database>>) -> Result<Vec<FolderRecord>,
     db.list_folders()
 }
 
+/// Removes a watched folder (cascading its tracks/imports in SQLite) and emits `marcy://library-updated`.
 #[tauri::command]
 async fn remove_folder(
     app: AppHandle<Wry>,
@@ -342,6 +382,7 @@ async fn get_track_chapters(
     db.get_chapters(track_id)
 }
 
+/// Runs a grouped anti-starvation FTS5 prefix search across songs, audiobooks, artists, and albums.
 #[tauri::command]
 async fn search_library(
     db: State<'_, Arc<Database>>,
@@ -438,6 +479,7 @@ fn delete_user_playlist(db: State<'_, Arc<Database>>, playlist_id: i64) -> Resul
     db.delete_user_playlist(playlist_id)
 }
 
+/// Saves custom cover art in `ArtCache` (or clears when `None`/empty) for a user playlist.
 #[tauri::command]
 async fn set_user_playlist_custom_art(
     db: State<'_, Arc<Database>>,
@@ -602,6 +644,7 @@ fn delete_eq_preset(
     db.delete_eq_preset(&name)
 }
 
+/// Resolves synced/plain lyrics via local LRC files, SQLite cache, or remote fetch.
 #[tauri::command]
 async fn get_track_lyrics(
     app: AppHandle<Wry>,
@@ -806,6 +849,8 @@ async fn start_spotify_import(
     .await
 }
 
+/// Triggers a rescan/re-import for a folder previously linked in `spotify_imports`.
+/// Returns an error if `folder_id` has no associated Spotify import record.
 #[tauri::command]
 async fn resync_spotify_folder(
     app: AppHandle<Wry>,
@@ -840,10 +885,20 @@ async fn read_clipboard_text() -> Result<String, String> {
         .map_err(|e| e.to_string())?
 }
 
+/// Builds and runs the Tauri application, registering plugins, the `marcy-art://` protocol,
+/// managed backend state, IPC commands, and platform lifecycle hooks.
+///
+/// Android builds invoke this via `#[cfg_attr(mobile, tauri::mobile_entry_point)]`.
+/// Desktop builds invoke it from `src/main.rs`.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_marcy_audio::init())
+        // Async custom protocol serving cached cover JPEGs (`marcy-art://<hash>[.jpg]`, where
+        // `ArtCache::store_artwork` writes 32-hex truncated SHA-256 keys).
+        // Security boundary: `ArtCache::resolve_path` enforces non-empty ASCII hex hashes
+        // (max 64 chars, optional trailing `.jpg`) joined directly under the cache root,
+        // rejecting path-traversal segments (`..`, slashes, etc.) with HTTP 404.
         .register_asynchronous_uri_scheme_protocol("marcy-art", |ctx, request, responder| {
             let app = ctx.app_handle().clone();
             let raw_path = request.uri().path().trim_start_matches('/').to_string();
@@ -854,6 +909,7 @@ pub fn run() {
                     .and_then(|file_path| std::fs::read(file_path).ok());
 
                 let resp = match bytes {
+                    // Content-addressed by hash, so clients can cache responses immutably.
                     Some(body) => tauri::http::Response::builder()
                         .status(200)
                         .header("Content-Type", "image/jpeg")
@@ -873,6 +929,7 @@ pub fn run() {
             });
         })
         .setup(|app| {
+            // Ensure the desktop window is restored, centered, and focused even if relaunched minimized.
             #[cfg(desktop)]
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.unminimize();
@@ -883,6 +940,8 @@ pub fn run() {
 
             let app_handle = app.handle().clone();
 
+            // Persistent library/queue/settings DB goes in `app_data_dir`; regenerable cover
+            // JPEGs go in `app_cache_dir` so OS cache eviction never destroys user data.
             let data_dir = app
                 .path()
                 .app_data_dir()
@@ -902,6 +961,7 @@ pub fn run() {
             #[cfg(target_os = "android")]
             let backend: Arc<dyn audio::AudioBackend> = {
                 let engine = Arc::new(audio::android::AndroidAudioEngine::new(app_handle.clone()));
+                // Keep startup resilient if native event listener binding fails; log for diagnostics.
                 if let Err(e) = engine.bind_events() {
                     eprintln!("[Marcy] Warning: failed to bind Android audio events: {e}");
                 }
@@ -912,6 +972,8 @@ pub fn run() {
             let backend: Arc<dyn audio::AudioBackend> =
                 Arc::new(audio::desktop::DesktopAudioEngine::new(app_handle.clone()));
 
+            // Wire `Database` into `PlayerController` so persisted queue/EQ/crossfade/speed
+            // settings hydrate at startup and auto-save on state transitions.
             let controller =
                 Arc::new(PlayerController::new(backend, Some(app_handle)).with_db(db));
             app.manage(controller);
@@ -919,11 +981,13 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            // App info & Android permissions
             get_app_info,
             check_storage_permissions,
             request_storage_permissions,
             check_battery_optimization,
             open_battery_optimization_settings,
+            // Folder picking, library indexing & search
             pick_folder,
             list_folder_audio,
             scan_mediastore_audio,
@@ -941,12 +1005,14 @@ pub fn run() {
             list_recently_played,
             get_track_chapters,
             search_library,
+            // Audiobook progress & bookmarks
             get_audiobook_progress,
             save_audiobook_progress,
             list_recent_audiobooks,
             add_bookmark,
             list_bookmarks,
             delete_bookmark,
+            // Favorites ("Liked Songs") & editable user playlists
             toggle_favorite,
             list_favorite_track_ids,
             list_favorite_tracks,
@@ -959,6 +1025,7 @@ pub fn run() {
             add_track_to_playlist,
             remove_track_from_playlist,
             reorder_playlist_track,
+            // Playback transport, DSP/EQ presets & lyrics
             play_track_at,
             player_play,
             player_pause,
@@ -975,6 +1042,7 @@ pub fn run() {
             get_track_lyrics,
             clear_track_lyrics_cache,
             get_playback_state,
+            // Queue management
             queue_play_context,
             queue_shuffle_all,
             queue_get_state,
@@ -987,6 +1055,7 @@ pub fn run() {
             queue_jump_to,
             queue_set_shuffle,
             queue_set_repeat,
+            // Desktop Spotify importer & clipboard helper
             check_importer_status,
             install_importer_tools,
             uninstall_importer_tools,
@@ -1003,11 +1072,14 @@ pub fn run() {
         .expect("error while building tauri application");
 
     app.run(|app_handle, event| {
+        // Terminate any active Spotify importer subprocesses cleanly on shutdown.
         if let RunEvent::Exit = event {
             if let Some(imp) = app_handle.try_state::<Arc<importer::SpotifyImporter>>() {
                 let _ = importer::cancel_spotify_import(&imp);
             }
         }
+        // On Android, recreate the WebView window bound to the requested Activity ID after
+        // process/activity re-entry (e.g., tapping the media notification).
         #[cfg(target_os = "android")]
         if let RunEvent::ActivityRequested { activity_id, .. } = event {
             let _ = tauri::WebviewWindowBuilder::new(

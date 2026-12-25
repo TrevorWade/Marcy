@@ -1,15 +1,26 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+    Manifest fragment for the `tauri-plugin-marcy-audio` Android library module, merged into
+    the host app manifest at build time.
+
+    Declares foreground media-playback permissions, version-scoped audio read permissions,
+    the exported Media3 `MarcyMediaSessionService` (discovered by Android Auto, lock screen,
+    and media notification controllers), and `MediaButtonReceiver` for hardware headset keys.
+-->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- Required on API 34+ for services declaring foregroundServiceType="mediaPlayback". -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- API 33+ granular audio permission; paired with capped READ_EXTERNAL_STORAGE below. -->
     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
 
     <application>
+        <!-- Exported so system media controllers and media button intents can bind/resume. -->
         <service
             android:name="com.marcy.audio.MarcyMediaSessionService"
             android:exported="true"
@@ -20,6 +31,7 @@
             </intent-filter>
         </service>
 
+        <!-- Kept explicitly in proguard-rules.pro; handles ACTION_MEDIA_BUTTON broadcasts. -->
         <receiver
             android:name="androidx.media3.session.MediaButtonReceiver"
             android:exported="true">

@@ -1,11 +1,31 @@
+//! Playback queue state machine owned by `PlayerController` and persisted to SQLite.
+//!
+//! Core invariants:
+//! - **Audiobook vs. music isolation**: a queue contains strictly one `MediaType` at a time.
+//!   Starting a new context drops incompatible history/`user_queue` entries, manual enqueue
+//!   returns `Err` on mismatch, and `from_persisted` sanitizes mixed snapshots on restore.
+//! - **Two-tier up-next queue**: `user_queue` always drains ahead of `context_queue` (even
+//!   when shuffle is enabled). Unified up-next indices address `user_queue` first, then
+//!   `context_queue` (`ctx_idx = index - user_queue.len()`).
+//! - **True Fisher-Yates shuffle**: `original_order` preserves the unshuffled context so
+//!   toggling shuffle off/on or wrapping under `RepeatMode::All` rebuilds `context_queue`
+//!   without repetition in a single cycle.
+//! - **Bounded history**: `history` is capped at `MAX_HISTORY` (200) entries, evicting oldest first.
+//!
+//! Serialized snapshots (`QueueSnapshot`) are returned by the `queue_*` Tauri commands in
+//! `src/lib.rs`, and `PersistedQueueState` round-trips through `Database::save_queue_state`
+//! / `Database::load_queue_state`.
+
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 
 use crate::audio::{AudioTrackItem, MediaType, RepeatMode};
 use crate::db::PersistedQueueState;
 
+/// Maximum number of recently played tracks retained for `step_previous`.
 const MAX_HISTORY: usize = 200;
 
+/// Serializable view of the queue exposed over Tauri IPC (`queue_*` commands).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueSnapshot {
@@ -27,6 +47,8 @@ pub fn fisher_yates_shuffle<T, R: Rng>(items: &mut [T], rng: &mut R) {
     }
 }
 
+/// In-memory queue state managing the active track, history stack, manual `user_queue`,
+/// context playback order (`context_queue`), and unshuffled `original_order`.
 #[derive(Debug, Clone, Default)]
 pub struct QueueManager {
     current: Option<AudioTrackItem>,
@@ -40,10 +62,13 @@ pub struct QueueManager {
 }
 
 impl QueueManager {
+    /// Creates an empty queue with shuffle off and `RepeatMode::Off`.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Reconstructs a `QueueManager` from SQLite state, sanitizing any mixed music/audiobook
+    /// items to match the restored `current_track`'s `MediaType`.
     pub fn from_persisted(state: PersistedQueueState) -> Self {
         let mut mgr = Self {
             current: state.current_track,
@@ -55,12 +80,15 @@ impl QueueManager {
             repeat_mode: RepeatMode::from_str(&state.repeat_mode),
             context_label: state.context_label,
         };
+        // Guard against corrupt or legacy persisted rows mixing audiobooks and songs.
         if let Some(cur) = mgr.current.as_ref().map(|t| t.media_type) {
             mgr.retain_media_type(cur);
         }
         mgr
     }
 
+    /// Returns the active `MediaType` enforced for new enqueues, checking `current`,
+    /// then `user_queue`, then `context_queue`.
     fn active_media_type(&self) -> Option<MediaType> {
         self.current
             .as_ref()
@@ -69,6 +97,8 @@ impl QueueManager {
             .map(|t| t.media_type)
     }
 
+    /// Drops any items from history, `user_queue`, `context_queue`, and `original_order`
+    /// that do not match `media_type`.
     fn retain_media_type(&mut self, media_type: MediaType) {
         self.history.retain(|t| t.media_type == media_type);
         self.user_queue.retain(|t| t.media_type == media_type);
@@ -76,6 +106,7 @@ impl QueueManager {
         self.original_order.retain(|t| t.media_type == media_type);
     }
 
+    /// Captures the full queue state plus `current_position_ms` (in ms) for SQLite persistence.
     pub fn to_persisted(&self, current_position_ms: u64) -> PersistedQueueState {
         PersistedQueueState {
             current_track: self.current.clone(),
@@ -90,31 +121,43 @@ impl QueueManager {
         }
     }
 
+    /// Returns the currently loaded track, if any.
     pub fn current(&self) -> Option<&AudioTrackItem> {
         self.current.as_ref()
     }
 
+    /// Returns whether Fisher-Yates shuffle is currently active for `context_queue`.
     pub fn shuffle_enabled(&self) -> bool {
         self.shuffle_enabled
     }
 
+    /// Returns the active `RepeatMode` (`Off`, `All`, or `One`).
     pub fn repeat_mode(&self) -> RepeatMode {
         self.repeat_mode
     }
 
+    /// Returns the combined length of `user_queue` and `context_queue`.
     pub fn up_next_len(&self) -> usize {
         self.user_queue.len() + self.context_queue.len()
     }
 
+    /// Returns total tracks in the active queue (`current` + `up_next_len()`).
     pub fn total_len(&self) -> usize {
         usize::from(self.current.is_some()) + self.up_next_len()
     }
 
+    /// Returns the 0-based index of `current` within `original_order`, matched by URI.
     pub fn current_context_index(&self) -> Option<usize> {
         let cur = self.current.as_ref()?;
         self.original_order.iter().position(|t| t.uri == cur.uri)
     }
 
+    /// Replaces the playback context starting at `items[start_idx]` (0-based).
+    ///
+    /// Filters `items` to the `MediaType` of `items[start_idx]`, strips mismatched items
+    /// from `history` and `user_queue`, records the previous track in history only if its
+    /// `MediaType` matches, and optionally Fisher-Yates shuffles the remaining context tracks.
+    /// Returns `None` if `items` is empty or `start_idx` is out of bounds.
     pub fn play_context(
         &mut self,
         items: Vec<AudioTrackItem>,
@@ -134,6 +177,7 @@ impl QueueManager {
         self.history.retain(|t| t.media_type == target_type);
         self.user_queue.retain(|t| t.media_type == target_type);
 
+        // Remap `start_idx` while filtering so mixed input lists still start on the chosen track.
         let mut filtered = Vec::with_capacity(items.len());
         let mut filtered_start_idx = 0usize;
         for (orig_idx, item) in items.into_iter().enumerate() {
@@ -155,6 +199,7 @@ impl QueueManager {
         self.current = Some(selected.clone());
 
         if shuffle {
+            // Exclude the already-selected track so it cannot repeat in this shuffle cycle.
             let mut remaining: Vec<AudioTrackItem> = filtered
                 .into_iter()
                 .enumerate()
@@ -173,6 +218,10 @@ impl QueueManager {
         Some(selected)
     }
 
+    /// Shuffles all eligible tracks into a new context queue and returns the first track.
+    ///
+    /// Prefers `MediaType::Music` when present; if `items` contains no music tracks, falls
+    /// back to the `MediaType` of `items[0]` so audiobooks stay separated.
     pub fn shuffle_all(
         &mut self,
         items: Vec<AudioTrackItem>,
@@ -215,6 +264,11 @@ impl QueueManager {
         Some(first)
     }
 
+    /// Enables or disables shuffle while leaving `current` and `user_queue` untouched.
+    ///
+    /// When enabled, rebuilds `context_queue` by Fisher-Yates shuffling all tracks in
+    /// `original_order` except `current`. When disabled, restores the linear slice of
+    /// `original_order` strictly following `current` (or the full order if not found).
     pub fn set_shuffle(&mut self, enabled: bool) {
         if self.shuffle_enabled == enabled {
             return;
@@ -248,10 +302,14 @@ impl QueueManager {
         }
     }
 
+    /// Sets the repeat mode (`Off`, `All`, or `One`).
     pub fn set_repeat(&mut self, mode: RepeatMode) {
         self.repeat_mode = mode;
     }
 
+    /// Inserts `track` at the front of `user_queue` so it plays immediately after `current`.
+    ///
+    /// Returns an error if `track.media_type` conflicts with the active queue's media type.
     pub fn enqueue_next(&mut self, track: AudioTrackItem) -> Result<(), String> {
         if let Some(active) = self.active_media_type() {
             if active != track.media_type {
@@ -262,6 +320,9 @@ impl QueueManager {
         Ok(())
     }
 
+    /// Appends `track` to the end of `user_queue` (FIFO ahead of `context_queue`).
+    ///
+    /// Returns an error if `track.media_type` conflicts with the active queue's media type.
     pub fn enqueue_end(&mut self, track: AudioTrackItem) -> Result<(), String> {
         if let Some(active) = self.active_media_type() {
             if active != track.media_type {
@@ -272,13 +333,16 @@ impl QueueManager {
         Ok(())
     }
 
+    /// Removes all manually queued tracks while leaving `current` and `context_queue` intact.
     pub fn clear_user_queue(&mut self) {
         self.user_queue.clear();
     }
 
-    /// Moves an up-next track into the end of `user_queue` (FIFO: each swiped track
-    /// stacks underneath previously queued tracks) without leaving a duplicate copy
-    /// in `context_queue`.
+    /// Moves an up-next track (0-based unified index across `user_queue` then `context_queue`)
+    /// into the end of `user_queue` (FIFO: each swiped track stacks underneath previously
+    /// queued tracks) without leaving a duplicate copy in `context_queue`.
+    ///
+    /// Returns an error if `index` is outside `0..up_next_len()`.
     pub fn promote_to_user_queue(&mut self, index: usize) -> Result<AudioTrackItem, String> {
         let user_len = self.user_queue.len();
         if index < user_len {
@@ -295,6 +359,10 @@ impl QueueManager {
         Err(format!("Queue promote index {index} out of bounds"))
     }
 
+    /// Moves an item within the unified up-next list (`user_queue` followed by `context_queue`),
+    /// shifting the boundary between the two sections when an item crosses it.
+    ///
+    /// Indices are 0-based; returns an error if either index is out of bounds.
     pub fn reorder_up_next(&mut self, from_idx: usize, to_idx: usize) -> Result<(), String> {
         let total = self.up_next_len();
         if from_idx >= total || to_idx >= total {
@@ -314,6 +382,8 @@ impl QueueManager {
         let item = combined.remove(from_idx);
         combined.insert(to_idx, item);
 
+        // Moving across the `user_queue`/`context_queue` boundary adjusts `user_queue`'s size by 1
+        // so dragging a context track up promotes it to the manual queue (and vice versa).
         let new_user_len = match (from_idx < user_len, to_idx < user_len) {
             (true, false) => user_len.saturating_sub(1),
             (false, true) => (user_len + 1).min(total),
@@ -325,6 +395,9 @@ impl QueueManager {
         Ok(())
     }
 
+    /// Removes the item at 0-based unified index `index` from `user_queue` or `context_queue`.
+    ///
+    /// Returns an error if `index >= up_next_len()`.
     pub fn remove_up_next(&mut self, index: usize) -> Result<(), String> {
         let user_len = self.user_queue.len();
         if index < user_len {
@@ -339,6 +412,10 @@ impl QueueManager {
         Err(format!("Queue remove index {index} out of bounds"))
     }
 
+    /// Jumps directly to the up-next track at 0-based unified index `index`.
+    ///
+    /// Pushes the previous `current` onto `history`. Jumping into `context_queue` drops any
+    /// skipped context tracks before `ctx_idx` while preserving `user_queue` untouched.
     pub fn jump_to_up_next(&mut self, index: usize) -> Option<AudioTrackItem> {
         let user_len = self.user_queue.len();
         let next = if index < user_len {
@@ -362,6 +439,12 @@ impl QueueManager {
         Some(next)
     }
 
+    /// Advances playback to the next track following priority:
+    /// 1. If `auto_completed` and `RepeatMode::One`, replays `current` (manual Next skips it).
+    /// 2. Pops FIFO from `user_queue`.
+    /// 3. Pops FIFO from `context_queue`.
+    /// 4. Under `RepeatMode::All`, restarts `original_order` (reshuffled if shuffle is enabled).
+    /// 5. Otherwise sets `current` to `None` and stops at end of queue.
     pub fn advance_next(&mut self, auto_completed: bool) -> Option<AudioTrackItem> {
         if auto_completed && self.repeat_mode == RepeatMode::One {
             return self.current.clone();
@@ -389,6 +472,7 @@ impl QueueManager {
             if self.shuffle_enabled && cycle.len() > 1 {
                 let mut rng = rand::rng();
                 fisher_yates_shuffle(&mut cycle, &mut rng);
+                // Avoid playing the just-finished track twice back-to-back across a shuffle wrap.
                 if let Some(last_uri) = finished_uri {
                     if cycle[0].uri == last_uri {
                         let last_idx = cycle.len() - 1;
@@ -405,6 +489,11 @@ impl QueueManager {
         None
     }
 
+    /// Steps back to the previous track in `history`, pushing the outgoing `current` onto the
+    /// front of `context_queue`.
+    ///
+    /// When `history` is empty, wraps to `original_order.last()` under `RepeatMode::All`, or
+    /// returns `current` unchanged otherwise.
     pub fn step_previous(&mut self) -> Option<AudioTrackItem> {
         if let Some(prev) = self.history.pop() {
             if let Some(cur) = self.current.take() {
@@ -426,6 +515,10 @@ impl QueueManager {
         self.current.clone()
     }
 
+    /// Predicts the next track for gapless/crossfade preloading without mutating queue state.
+    ///
+    /// Returns `None` at the end of a shuffled `RepeatMode::All` cycle because the next
+    /// Fisher-Yates cycle order is only materialized when `advance_next` runs.
     pub fn peek_next(&self) -> Option<AudioTrackItem> {
         if self.repeat_mode == RepeatMode::One {
             return self.current.clone();
@@ -442,6 +535,7 @@ impl QueueManager {
         None
     }
 
+    /// Returns a cloned snapshot suitable for Tauri IPC serialization.
     pub fn snapshot(&self) -> QueueSnapshot {
         QueueSnapshot {
             current: self.current.clone(),
@@ -454,6 +548,7 @@ impl QueueManager {
         }
     }
 
+    /// Appends `track` to `history` and evicts the oldest entries if it exceeds `MAX_HISTORY`.
     fn push_history(&mut self, track: AudioTrackItem) {
         self.history.push(track);
         if self.history.len() > MAX_HISTORY {

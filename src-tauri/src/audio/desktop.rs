@@ -1,3 +1,24 @@
+//! Desktop [`AudioBackend`] implementation (Windows, macOS, Linux).
+//!
+//! Compiled only under `#[cfg(not(target_os = "android"))]`. Unlike [`super::android`] — which
+//! delegates decoding, DSP, crossfading, and MediaSession handling to Kotlin/Media3 — this module
+//! performs the full audio pipeline in Rust on a dedicated worker thread:
+//! 1. Demux/decode via `symphonia` ([`open_decoder`], [`decode_next_chunk`]).
+//! 2. Surround-to-stereo downmix and linear sample-rate conversion to the CPAL device rate.
+//! 3. Pitch-preserving tempo scaling via [`WsolaTimeStretch`] (`0.5x`–`3.0x`).
+//! 4. Dual-deck equal-power crossfading ([`equal_power_gains`]) with audiobook suppression.
+//! 5. 10-band RBJ biquad EQ ([`EqualizerDsp`]) or bypass soft limiting ([`soft_limit_interleaved`]).
+//! 6. Lock-free-try CPAL audio output callback ([`fill_stereo_frames`]) + `souvlaki` SMTC/MPRIS.
+//!
+//! Critical invariants:
+//! - The CPAL output callback **must never block**: [`fill_stereo_frames`] uses `try_lock()` and
+//!   emits silence on lock contention or while paused.
+//! - Stream errors set `stream_error: AtomicBool` (`SeqCst`); the worker drops the stream and
+//!   retries `setup_cpal_output` once per second, rescaling DSP/crossfade state if the hot-plugged
+//!   output device reports a new sample rate.
+//! - `decoded.capacity()` is in **frames**, whereas `SampleBuffer::capacity()` is in total
+//!   interleaved **samples** (`frames * channels`). Never compare them directly.
+
 use std::collections::VecDeque;
 use std::fs::File;
 use std::path::Path;
@@ -30,25 +51,39 @@ use super::{
     PlaybackStatus, PlayerController, RemoteCommand,
 };
 
+/// Commands sent asynchronously from [`DesktopAudioEngine`] (Tauri/controller threads) to the
+/// single-threaded [`run_audio_worker`] loop.
 enum DesktopCmd {
     LoadAndPlay {
         track: AudioTrackItem,
+        /// Target start offset in milliseconds.
         start_pos_ms: u64,
     },
     StageNext(Option<AudioTrackItem>),
     Play,
     Pause,
+    /// Target seek position in milliseconds.
     Seek(u64),
+    /// Linear volume gain in `0.0..=1.0`.
     SetVolume(f32),
+    /// Playback speed multiplier in `0.5..=3.0`.
     SetSpeed(f32),
+    /// Effective crossfade duration in milliseconds (`0..=12_000`).
     SetCrossfadeMs(u32),
     SetEq(EqConfig),
 }
 
+/// Ring buffer and transport flags shared between [`run_audio_worker`] (producer) and the
+/// real-time CPAL audio callback (consumer).
 struct SharedAudioBuffer {
+    /// Interleaved **stereo** `f32` samples (`L, R, L, R, ...`) ready for output.
+    /// Pre-allocated for 1 second at 48 kHz (`48_000 * 2` samples); worker targets ~250 ms fill.
     samples: VecDeque<f32>,
+    /// Linear output volume gain (`0.0..=1.0`).
     volume: f32,
     paused: bool,
+    /// Set when the active decoder hits EOF (and WSOLA tail is flushed). `TrackCompleted` fires
+    /// only after the CPAL callback drains `samples` to empty.
     eof_reached: bool,
 }
 
@@ -63,12 +98,14 @@ impl Default for SharedAudioBuffer {
     }
 }
 
+/// Desktop [`AudioBackend`] handle backed by a dedicated audio worker thread and OS media controls.
 pub struct DesktopAudioEngine {
     tx: Sender<DesktopCmd>,
     smtc: Arc<Mutex<Option<MediaControls>>>,
 }
 
 impl DesktopAudioEngine {
+    /// Initializes OS media controls (`souvlaki`) and spawns the background [`run_audio_worker`] thread.
     pub fn new<R: Runtime>(app: AppHandle<R>) -> Self {
         let (tx, rx) = mpsc::channel::<DesktopCmd>();
         let smtc = Arc::new(Mutex::new(init_smtc(&app)));
@@ -83,6 +120,7 @@ impl DesktopAudioEngine {
     }
 }
 
+/// Updates OS media-control metadata (title/artist/album/duration) and playing progress (`ms`).
 fn update_smtc_track(
     smtc: &Arc<Mutex<Option<MediaControls>>>,
     track: &AudioTrackItem,
@@ -175,6 +213,10 @@ impl AudioBackend for DesktopAudioEngine {
     }
 }
 
+/// Initializes `souvlaki` OS media controls (Windows SMTC, Linux MPRIS, macOS Now Playing).
+///
+/// On Windows, attaches the `"main"` webview `HWND` (required by SMTC). Failures log a warning
+/// and degrade gracefully to `None` so audio playback still works without media keys.
 fn init_smtc<R: Runtime>(app: &AppHandle<R>) -> Option<MediaControls> {
     #[cfg(target_os = "windows")]
     let hwnd = app
@@ -224,32 +266,49 @@ fn init_smtc<R: Runtime>(app: &AppHandle<R>) -> Option<MediaControls> {
     Some(controls)
 }
 
+/// Per-track decoding, resampling, and WSOLA time-stretching state owned solely by the worker thread.
 struct ActiveDecoder {
     track: AudioTrackItem,
     format: Box<dyn FormatReader>,
     decoder: Box<dyn Decoder>,
     track_id: u32,
+    /// Total track duration in milliseconds (from container metadata, or `track.duration_ms`).
     duration_ms: u64,
+    /// Current decoded packet timestamp in milliseconds.
     position_ms: u64,
+    /// Native decoded sample rate in Hz (updated per packet).
     src_sample_rate: u32,
+    /// Native decoded channel count (updated per packet, >= 1).
     src_channels: usize,
+    /// Fractional source-frame read cursor carried across packets during linear resampling.
     resample_pos: f64,
+    /// Unconsumed interleaved stereo tail carried into the next packet for linear interpolation.
     pending_interleaved: Vec<f32>,
+    /// Reusable conversion buffer from Symphonia's planar/packed `AudioBufferRef` to interleaved `f32`.
     sample_buf: Option<SampleBuffer<f32>>,
+    /// Sample rate (Hz) and channel count that `sample_buf` was allocated for.
     sample_buf_rate: u32,
     sample_buf_channels: usize,
+    /// Consecutive `ResetRequired` / `DecodeError` counter (capped at `64`).
     consecutive_decode_errors: u32,
     stretch: WsolaTimeStretch,
     eof: bool,
+    /// Interleaved stereo `f32` samples produced by WSOLA and waiting to be mixed/pushed to CPAL.
     ready_samples: VecDeque<f32>,
 }
 
+/// Active dual-deck equal-power crossfade state.
+///
+/// Counts are in **stereo frames** (not interleaved samples).
 struct CrossfadeMix {
     outgoing: ActiveDecoder,
     frames_done: usize,
     total_frames: usize,
 }
 
+/// Opens `track.uri` from the local filesystem, probes container format, and constructs its decoder.
+///
+/// Initializes [`WsolaTimeStretch`] for the active CPAL output rate (`dst_sample_rate` in Hz).
 fn open_decoder(track: &AudioTrackItem, dst_sample_rate: u32) -> Result<ActiveDecoder, String> {
     let path = &track.uri;
     let file = File::open(path).map_err(|e| format!("Failed to open audio file: {e}"))?;
@@ -308,6 +367,11 @@ fn open_decoder(track: &AudioTrackItem, dst_sample_rate: u32) -> Result<ActiveDe
     })
 }
 
+/// Opens the default CPAL output device, builds a format-converting stream (`F32`, `I16`, `U16`),
+/// and starts playback.
+///
+/// Returns `(stream, sample_rate_hz)`. Any runtime device/stream error sets `stream_error` so
+/// [`run_audio_worker`] tears down and retries output initialization (handling hot-plug/unplug).
 fn setup_cpal_output(
     shared: Arc<Mutex<SharedAudioBuffer>>,
     stream_error: Arc<AtomicBool>,
@@ -371,12 +435,19 @@ fn setup_cpal_output(
     Ok((stream, sample_rate))
 }
 
+/// Real-time CPAL audio callback that drains interleaved stereo `f32` samples from `shared`.
+///
+/// Lock-safety invariant: uses `try_lock()` so the OS audio thread never blocks on the worker
+/// thread; outputs silence (`convert(0.0)`) on contention or while `paused`. For devices with
+/// `>2` channels, writes stereo to channels `0`/`1` and zeroes extra channels; for mono devices,
+/// averages `(L + R) * 0.5`.
 fn fill_stereo_frames<T: Copy>(
     out: &mut [T],
     out_channels: usize,
     shared: &Arc<Mutex<SharedAudioBuffer>>,
     convert: impl Fn(f32) -> T,
 ) {
+    // Non-blocking lock: silence is preferable to blocking the real-time audio thread.
     let Ok(mut guard) = shared.try_lock() else {
         for sample in out.iter_mut() {
             *sample = convert(0.0);
@@ -409,12 +480,24 @@ fn fill_stereo_frames<T: Copy>(
     }
 }
 
+/// Dispatches a backend [`AudioEvent`] to the managed `Arc<PlayerController<R>>`, if present.
 fn emit_to_controller<R: Runtime>(app: &AppHandle<R>, event: AudioEvent) {
     if let Some(ctrl) = app.try_state::<Arc<PlayerController<R>>>() {
         ctrl.handle_backend_event(event);
     }
 }
 
+/// Main desktop audio worker loop spawned by [`DesktopAudioEngine::new`].
+///
+/// Polls every `8` ms to:
+/// 1. Recover from CPAL stream errors / hot-plug changes (1-second retry cadence, rescaling DSP
+///    and crossfade frame counts if the new device sample rate differs).
+/// 2. Drain queued [`DesktopCmd`] commands.
+/// 3. Trigger dual-deck equal-power crossfades for music tracks when wall-clock remaining time
+///    (`remaining_ms / speed`) reaches effective crossfade duration.
+/// 4. Keep `shared.samples` topped up to ~250 ms (`dst_sample_rate * 2 / 4` interleaved stereo
+///    samples), running [`EqualizerDsp`] (or [`soft_limit_interleaved`] when EQ is bypassed).
+/// 5. Emit `PositionTick` every `250` ms and `TrackCompleted` once `eof_reached && queued_len == 0`.
 fn run_audio_worker<R: Runtime>(
     rx: Receiver<DesktopCmd>,
     app: AppHandle<R>,
@@ -442,6 +525,7 @@ fn run_audio_worker<R: Runtime>(
     let mut target_queue_samples = (dst_sample_rate as usize) * 2 / 4; // ~250ms stereo buffer
 
     loop {
+        // Handle CPAL device disconnect/error flagged by the stream error callback.
         if stream_error.swap(false, Ordering::SeqCst) {
             stream = None;
             last_stream_retry = Instant::now();
@@ -451,6 +535,8 @@ fn run_audio_worker<R: Runtime>(
             match setup_cpal_output(shared.clone(), stream_error.clone()) {
                 Ok((new_stream, new_sr)) => {
                     stream = Some(new_stream);
+                    // Hot-plugged device changed sample rate: retune EQ, buffer target, WSOLA,
+                    // and rescale in-flight crossfade frame progress proportionally.
                     if new_sr != dst_sample_rate {
                         let old_sr = dst_sample_rate.max(1);
                         dst_sample_rate = new_sr;
@@ -581,13 +667,15 @@ fn run_audio_worker<R: Runtime>(
             (g.paused, g.samples.len(), g.eof_reached)
         };
 
-        // Check dual-deck crossfade trigger cleanly before hitting end of track
+        // Check dual-deck crossfade trigger cleanly before hitting end of track.
+        // Suppressed whenever either deck is an audiobook or effective duration < 200 ms.
         if !is_paused && crossfade.is_none() && crossfade_ms >= 200 {
             if let (Some(dec), Some(next_track)) = (active.as_ref(), staged_next.as_ref()) {
                 let allows_cf = dec.track.media_type != MediaType::Audiobook
                     && next_track.media_type != MediaType::Audiobook
                     && dec.duration_ms > 1_000;
                 if allows_cf {
+                    // Cap crossfade to half of each track's duration (or 12 s if next duration unknown).
                     let max_cf_ms = dec.duration_ms / 2;
                     let max_next_ms = if next_track.duration_ms > 1_000 {
                         next_track.duration_ms / 2
@@ -596,6 +684,7 @@ fn run_audio_worker<R: Runtime>(
                     };
                     let eff_cf_ms = (crossfade_ms as u64).min(max_cf_ms).min(max_next_ms);
                     let remaining_ms = dec.duration_ms.saturating_sub(dec.position_ms);
+                    // Convert media-time remaining into wall-clock remaining at the active speed.
                     let wall_remaining_ms =
                         ((remaining_ms as f64) / (speed.clamp(0.5, 3.0) as f64)).round() as u64;
                     if eff_cf_ms >= 200 && wall_remaining_ms <= eff_cf_ms {
@@ -615,6 +704,7 @@ fn run_audio_worker<R: Runtime>(
                             active = Some(incoming_dec);
                             completed_emitted = false;
                             shared.lock().unwrap().eof_reached = false;
+                            // Notify PlayerController immediately so UI/queue advance while decks mix.
                             emit_to_controller(
                                 &app,
                                 AudioEvent::TrackTransitioned {
@@ -717,6 +807,10 @@ fn run_audio_worker<R: Runtime>(
     }
 }
 
+/// Decodes and time-stretches packets until `dec.ready_samples` holds at least `target_frames`
+/// stereo frames (`target_frames * 2` interleaved samples) or EOF is reached.
+///
+/// Flushes the remaining [`WsolaTimeStretch`] overlap tail when `decode_next_chunk` hits EOF.
 fn ensure_deck_samples(
     dec: &mut ActiveDecoder,
     dst_sample_rate: u32,
@@ -739,6 +833,8 @@ fn ensure_deck_samples(
     Ok(())
 }
 
+/// Performs a coarse container seek to `pos_ms` ms and resets decoder, resampler, WSOLA, and
+/// buffered sample state so subsequent output reflects the new position cleanly.
 fn seek_decoder(dec: &mut ActiveDecoder, pos_ms: u64) -> Result<(), String> {
     let secs = pos_ms / 1000;
     let frac = (pos_ms % 1000) as f64 / 1000.0;
@@ -762,6 +858,11 @@ fn seek_decoder(dec: &mut ActiveDecoder, pos_ms: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// Demuxes and decodes the next audio packet into resampled, interleaved stereo `f32` samples
+/// at `dst_sample_rate` Hz.
+///
+/// Returns `Ok(None)` on unexpected EOF. Tolerates up to `64` consecutive `ResetRequired` or
+/// `DecodeError` conditions before returning an error.
 fn decode_next_chunk(
     dec: &mut ActiveDecoder,
     dst_sample_rate: u32,
@@ -825,6 +926,10 @@ fn decode_next_chunk(
             dec.position_ms = (time.seconds * 1000) + ((time.frac * 1000.0) as u64);
         }
 
+        // CRITICAL UNIT DISTINCTION: `decoded.capacity()` is in **frames**, while
+        // `SampleBuffer::capacity()` is in total interleaved **samples** (`frames * channels`).
+        // Comparing frames against samples would under-allocate by `src_channels` and panic in
+        // `copy_interleaved_ref`. `SampleBuffer::new` takes frame count.
         let needed_frames = decoded.capacity();
         let needed_samples = needed_frames.saturating_mul(dec.src_channels);
         let needs_realloc = dec.sample_buf.as_ref().is_none_or(|b| {
@@ -844,7 +949,7 @@ fn decode_next_chunk(
             continue;
         }
 
-        // Convert to stereo interleaved (with surround downmix for >2 channels)
+        // Convert to stereo interleaved (FC/RL/RR at -3 dB = 0.707; extra channel pairs >= 6 at -6 dB = 0.5)
         let frames = src.len() / dec.src_channels;
         let mut stereo = Vec::with_capacity(frames * 2);
         for f in 0..frames {
@@ -895,6 +1000,7 @@ fn decode_next_chunk(
             return Ok(Some(stereo));
         }
 
+        // Carry unconsumed boundary frame across packets so linear interpolation stays continuous.
         let mut combined = std::mem::take(&mut dec.pending_interleaved);
         combined.extend_from_slice(&stereo);
         let total_frames = combined.len() / 2;
@@ -925,6 +1031,7 @@ fn decode_next_chunk(
     }
 }
 
+/// Returns always-granted permissions on desktop (`persisted_folders` is unused outside Android SAF).
 pub fn check_permissions() -> PermissionStatus {
     PermissionStatus {
         audio_granted: true,
@@ -933,6 +1040,7 @@ pub fn check_permissions() -> PermissionStatus {
     }
 }
 
+/// Opens the native OS folder chooser via `rfd`, returning `None` if canceled.
 pub fn pick_folder() -> Option<super::PersistedFolder> {
     rfd::FileDialog::new()
         .set_title("Select Music or Audiobook Folder")
@@ -946,6 +1054,12 @@ pub fn pick_folder() -> Option<super::PersistedFolder> {
         })
 }
 
+/// Recursively scans `folder_path` (max depth `8`) for supported audio files and reads tags
+/// via `lofty`.
+///
+/// Supported extensions: `mp3`, `flac`, `ogg`, `wav`, `m4a`, `m4b`, `mp4`. Files ending in
+/// `.m4b` or `.m4b.mp4` are classified as [`MediaType::Audiobook`]; all others as
+/// [`MediaType::Music`]. Results are sorted case-insensitively by `title`.
 pub fn list_folder_audio(folder_path: &str) -> Result<Vec<AudioTrackItem>, String> {
     let root = Path::new(folder_path);
     if !root.exists() {

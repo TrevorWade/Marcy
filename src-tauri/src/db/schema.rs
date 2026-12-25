@@ -1,5 +1,32 @@
+//! SQLite schema definition and ordered `PRAGMA user_version` migrations for Marcy.
+//!
+//! Called exclusively by `Database::open` and `Database::open_in_memory` in `db/mod.rs`.
+//! Every table definition in the initial DDL batch is written with `IF NOT EXISTS` and
+//! reflects the latest schema (v3), while the subsequent `user_version` blocks upgrade
+//! pre-existing databases created under older app versions.
+//!
+//! Critical invariants:
+//! - `foreign_keys = ON` must remain enabled on every connection so deleting a folder or
+//!   track cascades cleanly through `tracks`, `chapters`, `audiobook_progress`, `bookmarks`,
+//!   `spotify_imports`, `favorites`, and `user_playlist_tracks`.
+//! - Migrations are strictly ordered (v0 -> v1 -> v2 -> v3) and idempotent so an
+//!   interrupted or repeated startup safely converges on `user_version = 3`.
+//! - Singleton settings/state tables (`queue_meta`, `audio_settings`, `importer_settings`)
+//!   enforce `CHECK (id = 1)` so upserts target a single canonical row.
+
 use rusqlite::Connection;
 
+/// Configures connection PRAGMAs, creates missing tables/indexes, and runs pending
+/// `PRAGMA user_version` migrations up to schema version 3.
+///
+/// PRAGMAs applied on every open:
+/// - `journal_mode = WAL`: allows concurrent readers alongside writers and improves crash recovery.
+/// - `foreign_keys = ON`: enforces `ON DELETE CASCADE` integrity across library and playlist tables.
+/// - `synchronous = NORMAL`: safe with WAL while avoiding an fsync on every small write.
+/// - `busy_timeout = 5000`: waits up to 5000 ms for transient SQLite locks before failing.
+///
+/// Returns any SQLite error encountered during DDL execution or migration; callers treat
+/// this as fatal to opening the database.
 pub fn initialize_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "
@@ -182,8 +209,12 @@ pub fn initialize_schema(conn: &Connection) -> rusqlite::Result<()> {
         ",
     )?;
 
+    // Schema migrations are checked against `PRAGMA user_version` rather than table presence
+    // alone, so each upgrade step runs once and leaves older installs at version 3.
     let user_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
 
+    // v0 -> v1: Add `folders.custom_art_hash` for user-supplied folder/playlist cover art
+    // while preserving existing folder rows.
     if user_version < 1 {
         let mut stmt = conn.prepare("PRAGMA table_info(folders)")?;
         let has_custom_art = stmt
@@ -191,6 +222,7 @@ pub fn initialize_schema(conn: &Connection) -> rusqlite::Result<()> {
             .collect::<rusqlite::Result<Vec<_>>>()?
             .iter()
             .any(|name| name == "custom_art_hash");
+        // Finalize the PRAGMA reader before issuing ALTER TABLE on the same connection.
         drop(stmt);
 
         if !has_custom_art {
@@ -199,6 +231,8 @@ pub fn initialize_schema(conn: &Connection) -> rusqlite::Result<()> {
         conn.pragma_update(None, "user_version", 1i64)?;
     }
 
+    // v1 -> v2: Drop the legacy `UNIQUE` constraint on `spotify_imports.folder_id` so multiple
+    // imported singles can share one destination folder while `canonical_key` stays unique.
     if user_version < 2 {
         let create_sql: Option<String> = conn
             .query_row(
@@ -208,6 +242,8 @@ pub fn initialize_schema(conn: &Connection) -> rusqlite::Result<()> {
             )
             .ok();
 
+        // Collapse whitespace before matching so formatting variations in sqlite_master DDL
+        // still detect the old inline UNIQUE constraint.
         let needs_rebuild = create_sql
             .as_deref()
             .map(|sql| {
@@ -221,6 +257,8 @@ pub fn initialize_schema(conn: &Connection) -> rusqlite::Result<()> {
             .unwrap_or(false);
 
         if needs_rebuild {
+            // SQLite cannot drop a column-level UNIQUE constraint with ALTER TABLE; rebuild
+            // atomically via a staging table and copy all existing rows intact.
             let tx = conn.unchecked_transaction()?;
             tx.execute_batch(
                 "
@@ -257,6 +295,8 @@ pub fn initialize_schema(conn: &Connection) -> rusqlite::Result<()> {
         conn.pragma_update(None, "user_version", 2i64)?;
     }
 
+    // v2 -> v3: Add Liked Songs (`favorites`) and editable playlists (`user_playlists`,
+    // `user_playlist_tracks` ordered by `position ASC`).
     if user_version < 3 {
         conn.execute_batch(
             "

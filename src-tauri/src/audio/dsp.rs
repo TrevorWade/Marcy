@@ -1,7 +1,31 @@
+//! Platform-independent audio DSP primitives used by the desktop audio worker (`desktop.rs`).
+//!
+//! Includes:
+//! - Built-in 10-band EQ preset definitions ([`builtin_eq_presets`]).
+//! - Constant-power crossfade gain curve ([`equal_power_gains`]).
+//! - Transparent soft limiter with non-finite sanitization ([`soft_limit`], [`soft_limit_interleaved`]).
+//! - 10-band RBJ biquad equalizer filter bank ([`EqualizerDsp`]).
+//! - Pitch-preserving stereo WSOLA time-stretcher ([`WsolaTimeStretch`]).
+//!
+//! Note on platform divergence: Android delegates runtime EQ, speed, and crossfading to the
+//! native Kotlin/Media3 plugin (`tauri_plugin_marcy_audio`); only the preset/config DTOs are shared.
+//!
+//! Units invariant:
+//! - EQ gains (`preamp_db`, `bands_db`) are in dB (`-12.0..=12.0`), converted to linear amplitude
+//!   internally (`10^(dB / 20)` for preamp, `10^(dB / 40)` for RBJ biquad `A`).
+//! - Sample rates are in Hz and floored to `8_000` Hz.
+//! - [`WsolaTimeStretch`] stores internal ring/overlap buffers in **frames**, while its public
+//!   `push_stereo` / `flush` slices are **interleaved stereo samples** (`2 * frames`).
+
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 use super::{EqConfig, EqPreset, EQ_BAND_FREQUENCIES_HZ};
 
+/// Returns the 7 built-in 10-band EQ presets (`Flat`, `Bass Boost`, `Vocal`, `Acoustic`,
+/// `Electronic`, `Treble Boost`, `Audiobook Voice`).
+///
+/// Non-flat presets apply negative `preamp_db` headroom (`-2.0` to `-3.0` dB) so positive band
+/// boosts are less likely to engage [`soft_limit`].
 pub fn builtin_eq_presets() -> Vec<EqPreset> {
     vec![
         EqPreset {
@@ -50,13 +74,21 @@ pub fn builtin_eq_presets() -> Vec<EqPreset> {
 }
 
 /// Equal-power crossfade gains `(fade_out, fade_in)` for `progress` in `0.0..=1.0`.
-/// Maintains constant acoustic power (`fade_out^2 + fade_in^2 == 1.0`).
+///
+/// Clamps `progress` to `0.0..=1.0`, maps it linearly to `0..=π/2`, and returns
+/// `(cos(t), sin(t))` so acoustic power remains constant (`fade_out^2 + fade_in^2 == 1.0`).
 #[inline]
 pub fn equal_power_gains(progress: f32) -> (f32, f32) {
     let t = progress.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2;
     (t.cos(), t.sin())
 }
 
+/// Applies a soft-knee hyperbolic-tangent limiter and sanitizes non-finite samples to `0.0`.
+///
+/// - `NaN` / `±Inf` → `0.0` (prevents poisoning downstream buffers or audio hardware).
+/// - `|x| <= 0.90` → passed through untouched (unity linear region).
+/// - `|x| > 0.90` → smoothly compressed via `0.90 + 0.10 * tanh((|x| - 0.90) / 0.10)` and
+///   hard-capped at `0.999` (preserving sign), guaranteeing output stays strictly in `(-1.0, 1.0)`.
 #[inline]
 pub fn soft_limit(x: f32) -> f32 {
     if !x.is_finite() {
@@ -73,12 +105,17 @@ pub fn soft_limit(x: f32) -> f32 {
     }
 }
 
+/// Applies [`soft_limit`] in place to every sample in an interleaved buffer of any channel count.
 pub fn soft_limit_interleaved(samples: &mut [f32]) {
     for s in samples.iter_mut() {
         *s = soft_limit(*s);
     }
 }
 
+/// Normalized RBJ Audio EQ Cookbook biquad coefficients (`a0` already divided out).
+///
+/// Stored in `f64` to preserve numerical precision for low-frequency bands (e.g. `31` Hz at
+/// `48_000` Hz), where `f32` quantization can cause pole drift or instability.
 #[derive(Debug, Clone, Copy)]
 struct BiquadCoeffs {
     b0: f64,
@@ -95,6 +132,7 @@ impl Default for BiquadCoeffs {
 }
 
 impl BiquadCoeffs {
+    /// Identity passthrough filter (`y[n] = x[n]`).
     fn unity() -> Self {
         Self {
             b0: 1.0,
@@ -105,11 +143,17 @@ impl BiquadCoeffs {
         }
     }
 
+    /// Derives RBJ low-shelf coefficients for `freq_hz` (Hz) and `gain_db` (dB).
+    ///
+    /// Uses `alpha = sin(w0) * 1/sqrt(2)` (Butterworth shelf slope `S = 1`) and clamps `freq_hz`
+    /// to `[10.0, sample_rate * 0.45]` to stay safely below Nyquist. Returns unity when
+    /// `|gain_db| < 0.01` or `sample_rate <= 0.0`.
     fn low_shelf(sample_rate: f64, freq_hz: f64, gain_db: f64) -> Self {
         if gain_db.abs() < 0.01 || sample_rate <= 0.0 {
             return Self::unity();
         }
         let freq = freq_hz.clamp(10.0, sample_rate * 0.45);
+        // RBJ shelf/peaking amplitude factor: A = sqrt(10^(dB/20)) = 10^(dB/40).
         let a = 10.0_f64.powf(gain_db / 40.0);
         let w0 = 2.0 * PI * freq / sample_rate;
         let cos_w0 = w0.cos();
@@ -133,6 +177,10 @@ impl BiquadCoeffs {
         }
     }
 
+    /// Derives RBJ high-shelf coefficients for `freq_hz` (Hz) and `gain_db` (dB).
+    ///
+    /// Mirrors [`Self::low_shelf`] (slope `S = 1`, frequency clamped to `10..=0.45*sr`, unity
+    /// bypass when `|gain_db| < 0.01` or `sample_rate <= 0.0`) with high-shelf signs.
     fn high_shelf(sample_rate: f64, freq_hz: f64, gain_db: f64) -> Self {
         if gain_db.abs() < 0.01 || sample_rate <= 0.0 {
             return Self::unity();
@@ -161,6 +209,12 @@ impl BiquadCoeffs {
         }
     }
 
+    /// Derives RBJ peaking-EQ coefficients for center `freq_hz` (Hz), quality factor `q`, and
+    /// `gain_db` (dB).
+    ///
+    /// Called with `q = 1.414` (`≈ sqrt(2)`, ~1-octave bandwidth) to match the octave-spaced
+    /// center frequencies in [`EQ_BAND_FREQUENCIES_HZ`]. Returns unity when `|gain_db| < 0.01`
+    /// or `sample_rate <= 0.0`.
     fn peaking(sample_rate: f64, freq_hz: f64, q: f64, gain_db: f64) -> Self {
         if gain_db.abs() < 0.01 || sample_rate <= 0.0 {
             return Self::unity();
@@ -189,6 +243,7 @@ impl BiquadCoeffs {
     }
 }
 
+/// Per-channel Transposed Direct Form II delay registers (`z1`, `z2` in `f64`).
 #[derive(Debug, Clone, Default)]
 struct BiquadState {
     z1: f64,
@@ -196,6 +251,11 @@ struct BiquadState {
 }
 
 impl BiquadState {
+    /// Steps one sample `x` through the biquad using normalized coefficients `c`.
+    ///
+    /// On any non-finite intermediate (`NaN`/`Inf`), both delay lines are zeroed and `0.0` is
+    /// returned so a bad sample cannot permanently poison the filter. Near-zero states
+    /// (`|z| < 1e-18`) are flushed to `0.0` to prevent denormal CPU stalls during silence.
     #[inline]
     fn process(&mut self, x: f64, c: &BiquadCoeffs) -> f64 {
         let y = c.b0 * x + self.z1;
@@ -212,6 +272,7 @@ impl BiquadState {
         }
     }
 
+    /// Clears the delay registers (`z1`, `z2`) to zero.
     fn reset(&mut self) {
         self.z1 = 0.0;
         self.z2 = 0.0;
@@ -230,6 +291,8 @@ pub struct EqualizerDsp {
 }
 
 impl EqualizerDsp {
+    /// Constructs a bypassed 10-band EQ for `sample_rate` (Hz, floored to `8_000`) and
+    /// `channels` (floored to `1`).
     pub fn new(sample_rate: u32, channels: usize) -> Self {
         let mut dsp = Self {
             sample_rate: sample_rate.max(8_000),
@@ -243,6 +306,8 @@ impl EqualizerDsp {
         dsp
     }
 
+    /// Updates the sample rate (Hz, floored to `8_000`) and recomputes biquad coefficients only
+    /// when the rate actually changes.
     pub fn set_sample_rate(&mut self, sample_rate: u32) {
         let sr = sample_rate.max(8_000);
         if self.sample_rate != sr {
@@ -251,6 +316,8 @@ impl EqualizerDsp {
         }
     }
 
+    /// Replaces the EQ configuration, sanitizing `NaN`/`Inf` gains to `0.0` dB and clamping
+    /// `preamp_db` and every band to `-12.0..=12.0` dB before recomputing coefficients.
     pub fn set_config(&mut self, mut config: EqConfig) {
         config.preamp_db = if config.preamp_db.is_finite() {
             config.preamp_db.clamp(-12.0, 12.0)
@@ -269,6 +336,7 @@ impl EqualizerDsp {
         self.recompute_coeffs();
     }
 
+    /// Zeroes all per-channel biquad delay lines (call on track load or seek to avoid tail bleed).
     pub fn reset_state(&mut self) {
         for ch_states in &mut self.states {
             for s in ch_states {
@@ -277,6 +345,8 @@ impl EqualizerDsp {
         }
     }
 
+    /// Recomputes `preamp_linear` (`10^(preamp_db / 20)`) and all 10 RBJ filter stages:
+    /// band `0` low-shelf (`31` Hz), bands `1..=8` peaking (`Q = 1.414`), band `9` high-shelf (`16` kHz).
     fn recompute_coeffs(&mut self) {
         let sr = self.sample_rate as f64;
         self.preamp_linear = 10.0_f64.powf(self.config.preamp_db as f64 / 20.0);
@@ -290,10 +360,16 @@ impl EqualizerDsp {
         }
     }
 
+    /// Returns `true` when EQ processing is enabled; otherwise [`Self::process_interleaved`] is a no-op.
     pub fn is_enabled(&self) -> bool {
         self.config.enabled
     }
 
+    /// Processes an interleaved PCM buffer in place with stride `self.channels`.
+    ///
+    /// Signal chain per sample: `f64` cast → preamp linear gain → 10 cascaded RBJ biquads →
+    /// [`soft_limit`] back to `f32`. Callers bypassing EQ when `!is_enabled()` should still run
+    /// [`soft_limit_interleaved`] to guard against decoded peaks or non-finite samples.
     pub fn process_interleaved(&mut self, samples: &mut [f32]) {
         if !self.config.enabled {
             return;
@@ -315,24 +391,40 @@ impl EqualizerDsp {
 }
 
 /// Pitch-preserving stereo WSOLA time-stretcher (`0.5x`–`3.0x`).
-/// At `1.0x`, passes input samples straight through with zero latency.
+///
+/// Uses a ~44 ms Hann window with 50% overlap (~22 ms hop, constant overlap-add since
+/// `hann[i] + hann[i + half_frames] == 1.0`) and normalized cross-correlation search over a
+/// ±`half_frames / 2` (~±11 ms) radius to align splice phases without pitch shifting.
+/// At `|speed - 1.0| < 0.01`, flushes any pending stretched tail and passes input straight
+/// through with zero added latency.
 pub struct WsolaTimeStretch {
+    /// Analysis/synthesis window length in **frames** (always even, >= 256).
     win_frames: usize,
+    /// Output hop and overlap length in **frames** (`win_frames / 2`, 50% overlap).
     half_frames: usize,
+    /// Half-width of the phase-alignment search window in **frames** (`max(half_frames / 2, 16)`).
     search_radius: usize,
+    /// Periodic Hann window of length `win_frames` (`0.5 * (1 - cos(2πi / N))`).
     hann: Vec<f32>,
+    /// Deinterleaved left/right input history buffers, indexed in **frames**.
     in_l: Vec<f32>,
     in_r: Vec<f32>,
+    /// Falling half-window carried from the previous synthesis step, indexed in **frames**.
     overlap_l: Vec<f32>,
     overlap_r: Vec<f32>,
     has_started: bool,
+    /// Fractional input cursor (in **frames**) advanced by `half_frames * speed` per output hop.
     nominal_pos: f64,
+    /// Natural continuation index (`prev_best + half_frames`) used as the cross-correlation template.
     prev_cont_pos: usize,
 }
 
 impl WsolaTimeStretch {
+    /// Allocates WSOLA buffers sized for `sample_rate` (Hz): ~44 ms window, ~22 ms hop,
+    /// ~11 ms search radius.
     pub fn new(sample_rate: u32) -> Self {
         let raw_win = ((sample_rate as usize * 44) / 1000).max(256);
+        // Round up to an even frame count so `half_frames` splits the Hann window symmetrically.
         let win_frames = raw_win + (raw_win % 2);
         let half_frames = win_frames / 2;
         let search_radius = (half_frames / 2).max(16);
@@ -359,6 +451,7 @@ impl WsolaTimeStretch {
         }
     }
 
+    /// Discards all buffered input, overlap tails, and cursor state (call on seek or rate change).
     pub fn reset(&mut self) {
         self.in_l.clear();
         self.in_r.clear();
@@ -369,9 +462,15 @@ impl WsolaTimeStretch {
         self.prev_cont_pos = 0;
     }
 
+    /// Feeds interleaved stereo PCM samples (`2 * frames`) and emits time-stretched interleaved
+    /// stereo samples for `speed` (clamped to `0.5..=3.0`).
+    ///
+    /// Trailing odd samples in `stereo` are ignored via `chunks_exact(2)`. Output length is
+    /// quantized to `half_frames` hops except during near-`1.0x` passthrough.
     pub fn push_stereo(&mut self, stereo: &[f32], speed: f32) -> Vec<f32> {
         let clamped_speed = speed.clamp(0.5, 3.0);
         if (clamped_speed - 1.0).abs() < 0.01 {
+            // Drain any previously buffered stretched audio before switching to zero-latency bypass.
             if self.has_started || !self.in_l.is_empty() {
                 let mut out = if self.has_started {
                     self.drain_remaining()
@@ -412,6 +511,7 @@ impl WsolaTimeStretch {
                 self.find_best_offset(min_cand, max_cand, nom)
             };
 
+            // Overlap-add rising half of candidate window with falling half saved from previous hop.
             out.reserve(self.half_frames * 2);
             for i in 0..self.half_frames {
                 let win_in = self.hann[i];
@@ -428,6 +528,7 @@ impl WsolaTimeStretch {
             }
 
             self.prev_cont_pos = best + self.half_frames;
+            // Advance input cursor faster (>1.0x) to shorten or slower (<1.0x) to lengthen duration.
             self.nominal_pos += (self.half_frames as f64) * (clamped_speed as f64);
 
             self.compact_buffers();
@@ -436,6 +537,7 @@ impl WsolaTimeStretch {
         out
     }
 
+    /// Emits remaining overlap-add tail (or raw un-started input) at EOF and resets state.
     pub fn flush(&mut self) -> Vec<f32> {
         let out = if self.has_started {
             self.drain_remaining()
@@ -451,6 +553,7 @@ impl WsolaTimeStretch {
         out
     }
 
+    /// Outputs the stored `half_frames` falling overlap tail and clears synthesis cursor state.
     fn drain_remaining(&mut self) -> Vec<f32> {
         let mut out = Vec::new();
         if self.has_started {
@@ -468,6 +571,9 @@ impl WsolaTimeStretch {
         out
     }
 
+    /// Finds the candidate start frame in `[min_cand, max_cand]` whose mono-summed waveform
+    /// best matches `prev_cont_pos` by normalized cross-correlation (decimated by step 2 in both
+    /// candidate offset and sample index to keep CPU overhead low).
     fn find_best_offset(&self, min_cand: usize, max_cand: usize, nom: usize) -> usize {
         if self.prev_cont_pos + self.half_frames > self.in_l.len() || min_cand >= max_cand {
             return nom.clamp(min_cand, max_cand);
@@ -480,6 +586,7 @@ impl WsolaTimeStretch {
         let step = 2usize;
         for cand in (min_cand..=max_cand).step_by(2) {
             let mut dot = 0.0_f64;
+            // Small floor avoids divide-by-zero / NaN correlation on digital silence.
             let mut norm_a = 1e-12_f64;
             let mut norm_b = 1e-12_f64;
             let mut i = 0;
@@ -501,6 +608,8 @@ impl WsolaTimeStretch {
         best_cand
     }
 
+    /// Drains consumed input history once more than `4096` frames can be safely discarded while
+    /// preserving both the `search_radius` lookback window and `prev_cont_pos` template.
     fn compact_buffers(&mut self) {
         let keep_from = (self.nominal_pos.floor() as usize)
             .saturating_sub(self.search_radius)

@@ -16,12 +16,27 @@ import kotlin.math.sqrt
 import kotlin.math.tanh
 
 /**
- * 10-band RBJ Biquad Graphic EQ + Preamp + Soft Limiter AudioProcessor for Media3 ExoPlayer.
- * Band centers match the Rust desktop engine: 31Hz..16kHz (-12dB..+12dB).
+ * 10-band RBJ Biquad Graphic EQ + Preamp + Soft Limiter [AudioProcessor] for Media3 ExoPlayer.
+ *
+ * Band center frequencies match the Rust desktop engine: 31 Hz (low shelf), 62 Hz–8 kHz
+ * (peaking, Q = 1.414), and 16 kHz (high shelf), with gains in `[-12.0, +12.0]` dB.
+ *
+ * Cross-layer callers/consumers:
+ * - One instance is attached to each `ExoPlayer` inside `MarcyMediaSessionService`.
+ * - Configured asynchronously via [updateConfig] from `MarcyAudioBridge.setEq` (IPC thread)
+ *   and consumed lock-free on the ExoPlayer audio rendering thread in [queueInput].
+ *
+ * Critical invariants:
+ * - Accepts only `ENCODING_PCM_16BIT` and `ENCODING_PCM_FLOAT`.
+ * - Drains only whole interleaved frames in [queueInput] so partial-frame trailing bytes
+ *   never misalign channels.
+ * - Filter delay state (`z1`/`z2`) is cleared on configure, flush, reset, and
+ *   disabled-to-enabled transitions to avoid stale-buffer clicks/pops.
  */
 @OptIn(UnstableApi::class)
 class MarcyEqAudioProcessor : BaseAudioProcessor() {
 
+    /** Normalized RBJ biquad coefficients (`a0` already divided out). */
     private data class Coeffs(
         val b0: Double = 1.0,
         val b1: Double = 0.0,
@@ -30,6 +45,7 @@ class MarcyEqAudioProcessor : BaseAudioProcessor() {
         val a2: Double = 0.0
     )
 
+    /** Immutable configuration handoff snapshot published from UI/IPC thread to audio thread. */
     private class EqConfigSnapshot(
         val enabled: Boolean,
         val preampDb: Float,
@@ -38,11 +54,15 @@ class MarcyEqAudioProcessor : BaseAudioProcessor() {
     )
 
     companion object {
+        // Center/corner frequencies in Hz for bands 0..9 (low shelf, 8 peaking, high shelf).
         private val BAND_FREQS_HZ = doubleArrayOf(
             31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0
         )
+        // Shelf slope alpha factor (S = 1 -> 1 / sqrt(2)).
         private const val FRAC_1_SQRT_2 = 0.7071067811865476
+        // Dimensionless quality factor Q for peaking bands 1..8 (~1-octave bandwidth).
         private const val PEAKING_Q = 1.414
+        // Soft-limiter engagement threshold in linear normalized sample amplitude.
         private const val LIMITER_THRESH = 0.90
     }
 
@@ -62,6 +82,7 @@ class MarcyEqAudioProcessor : BaseAudioProcessor() {
     private var preampLinear = 1.0
     private val coeffs = Array(10) { Coeffs() }
 
+    // Direct Form II Transposed delay elements laid out as [channel * 10 + band].
     private var z1 = DoubleArray(0)
     private var z2 = DoubleArray(0)
 
@@ -69,6 +90,14 @@ class MarcyEqAudioProcessor : BaseAudioProcessor() {
         return if (v.isFinite()) v.coerceIn(min, max) else fallback
     }
 
+    /**
+     * Publishes a new EQ configuration snapshot for the audio thread to pick up on the next
+     * [queueInput] call. Thread-safe (`@Synchronized` on publisher; lock-free `@Volatile` read).
+     *
+     * @param enabled When `false`, [queueInput] bypasses EQ and soft limiter completely.
+     * @param preampDb Pre-EQ gain in dB, clamped to `[-12.0, +12.0]` (non-finite -> `0.0`).
+     * @param bandsDb Per-band gains in dB (missing bands default to `0.0`, clamped to `[-12.0, +12.0]`).
+     */
     @Synchronized
     fun updateConfig(enabled: Boolean, preampDb: Float, bandsDb: FloatArray) {
         val normalized = FloatArray(10) { idx ->
@@ -83,6 +112,12 @@ class MarcyEqAudioProcessor : BaseAudioProcessor() {
         )
     }
 
+    /**
+     * Validates format, resizes/zeroes per-channel biquad state (`channelCount * 10`), and
+     * forces coefficient recomputation for the new sample rate (Hz).
+     *
+     * @throws AudioProcessor.UnhandledAudioFormatException if encoding is not 16-bit or float PCM.
+     */
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
         if (inputAudioFormat.channelCount <= 0 || inputAudioFormat.sampleRate <= 0) {
             return AudioProcessor.AudioFormat.NOT_SET
@@ -106,6 +141,13 @@ class MarcyEqAudioProcessor : BaseAudioProcessor() {
         return inputAudioFormat
     }
 
+    /**
+     * Filters interleaved PCM frames from [inputBuffer] into the output buffer.
+     *
+     * Processes only whole frames (`remaining / bytesPerFrame`) so `inputBuffer` can never
+     * underflow or shift channel order; any trailing partial-frame bytes are passed through
+     * untouched.
+     */
     override fun queueInput(inputBuffer: ByteBuffer) {
         val remaining = inputBuffer.remaining()
         if (remaining <= 0) return
@@ -132,6 +174,7 @@ class MarcyEqAudioProcessor : BaseAudioProcessor() {
                         out.putShort(pcm.toShort())
                     }
                 }
+                // Pass through any trailing bytes shorter than one interleaved frame.
                 if (inputBuffer.hasRemaining()) {
                     out.put(inputBuffer)
                 }
@@ -159,11 +202,13 @@ class MarcyEqAudioProcessor : BaseAudioProcessor() {
         out.flip()
     }
 
+    /** Clears filter delay state on seek/flush to prevent stale-history transients. */
     override fun onFlush() {
         z1.fill(0.0)
         z2.fill(0.0)
     }
 
+    /** Drops delay buffers and invalidates cached version/sample rate on processor release. */
     override fun onReset() {
         z1 = DoubleArray(0)
         z2 = DoubleArray(0)
@@ -171,6 +216,8 @@ class MarcyEqAudioProcessor : BaseAudioProcessor() {
         appliedSampleRate = 0
     }
 
+    // Recomputes biquad coefficients when pendingConfig.version or sampleRate (Hz) changes.
+    // Clears delay lines on disabled->enabled transitions to prevent clicks from stale state.
     private fun refreshCoeffsIfNeeded() {
         val sr = inputAudioFormat.sampleRate.coerceAtLeast(8000)
         val snap = pendingConfig
@@ -198,6 +245,8 @@ class MarcyEqAudioProcessor : BaseAudioProcessor() {
         }
     }
 
+    // Applies linear preamp, cascades 10 DF2T biquads for [channel], flushes denormals
+    // (< 1e-18), resets non-finite band states to zero, and finishes with softLimit.
     private fun processSample(input: Double, channel: Int): Double {
         var x = if (input.isFinite()) input * preampLinear else 0.0
         val base = channel * 10
@@ -220,6 +269,7 @@ class MarcyEqAudioProcessor : BaseAudioProcessor() {
         return softLimit(x)
     }
 
+    // Smoothly compresses peaks above LIMITER_THRESH (0.90 linear) via tanh, capped at 0.999.
     private fun softLimit(x: Double): Double {
         if (!x.isFinite()) return 0.0
         val ax = abs(x)
@@ -229,6 +279,7 @@ class MarcyEqAudioProcessor : BaseAudioProcessor() {
         return if (x < 0.0) -limited else limited
     }
 
+    /** Computes an RBJ low-shelf biquad (identity when `|gainDb| < 0.01`; [freqHz] clamped to `[10.0, 0.45 * sampleRate]`). */
     private fun lowShelf(sampleRate: Double, freqHz: Double, gainDb: Double): Coeffs {
         if (abs(gainDb) < 0.01) return Coeffs()
         val freq = freqHz.coerceIn(10.0, sampleRate * 0.45)
@@ -249,6 +300,7 @@ class MarcyEqAudioProcessor : BaseAudioProcessor() {
         return Coeffs(b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
     }
 
+    /** Computes an RBJ high-shelf biquad (identity when `|gainDb| < 0.01`; [freqHz] in Hz). */
     private fun highShelf(sampleRate: Double, freqHz: Double, gainDb: Double): Coeffs {
         if (abs(gainDb) < 0.01) return Coeffs()
         val freq = freqHz.coerceIn(10.0, sampleRate * 0.45)
@@ -269,6 +321,7 @@ class MarcyEqAudioProcessor : BaseAudioProcessor() {
         return Coeffs(b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
     }
 
+    /** Computes an RBJ peaking EQ biquad (identity when `|gainDb| < 0.01`; [freqHz] in Hz, [q] dimensionless). */
     private fun peaking(sampleRate: Double, freqHz: Double, q: Double, gainDb: Double): Coeffs {
         if (abs(gainDb) < 0.01) return Coeffs()
         val freq = freqHz.coerceIn(10.0, sampleRate * 0.45)
