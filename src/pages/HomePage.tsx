@@ -2,7 +2,6 @@ import { useMemo, useState } from "react";
 import {
   BookOpen,
   Car,
-  FolderOpen,
   FolderPlus,
   Heart,
   ListPlus,
@@ -227,18 +226,18 @@ export function HomePage() {
     <div className="h-full overflow-y-auto px-4 pt-3 pb-24 md:px-8 md:pt-6 md:pb-8 marcy-scroll">
       {/* Compact Single-Line Spotify Top Header */}
       <header className="flex items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-2.5">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
           <img
             src={marcyIcon}
             alt="Marcy"
             className="h-8 w-8 shrink-0 rounded-full border border-[#2A1619] bg-black object-cover md:hidden"
           />
-          <h1 className="whitespace-nowrap text-[20px] font-bold tracking-tight text-white md:text-2xl">
+          <h1 className="min-w-0 truncate text-[19px] font-bold tracking-tight text-white md:text-2xl">
             {getGreeting()}
           </h1>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex shrink-0 items-center gap-0.5 -mr-1.5">
           <button
             type="button"
             onClick={() => setCarModeOpen(true)}
@@ -257,19 +256,6 @@ export function HomePage() {
             title="EQ & Speed"
           >
             <SlidersHorizontal size={18} />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setLibraryTab("folders");
-              setRoute("library");
-            }}
-            className="flex h-10 w-10 items-center justify-center rounded-full text-[#A1A1AA] transition hover:bg-white/10 hover:text-white md:hidden"
-            aria-label="Manage Folders"
-            title="Manage Folders"
-          >
-            <FolderOpen size={18} />
           </button>
 
           <button
