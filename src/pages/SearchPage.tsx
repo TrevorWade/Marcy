@@ -24,6 +24,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   BookOpen,
   Disc3,
+  FolderOpen,
+  Layers,
   ListMusic,
   ListPlus,
   MoreHorizontal,
@@ -39,10 +41,31 @@ import {
 } from "../api/library";
 import { PlaylistCoverGrid } from "../components/common/PlaylistCoverGrid";
 import { TrackArtwork } from "../components/common/TrackArtwork";
+import {
+  StackedSeriesCover,
+  buildProgressMap,
+  formatBookIndexBadge,
+} from "../components/library/AudiobookLibraryView";
 import { useMarcyStore } from "../store/useMarcyStore";
+import {
+  getEffectiveAudiobookOnly,
+  groupAudiobooksByAuthor,
+  groupAudiobooksBySeries,
+} from "../utils/audiobooks";
 import { pluralize } from "../utils/chapters";
 import { formatLongDuration, formatTime } from "../utils/format";
 import { deriveFolderPlaylists } from "../utils/playlists";
+
+/** Formats `Series · #N` (or `Series`) when an audiobook carries series metadata. */
+function formatSeriesMeta(
+  series: string | null | undefined,
+  seriesIndex: number | null
+): string | null {
+  const name = series?.trim();
+  if (!name) return null;
+  const badge = formatBookIndexBadge(seriesIndex);
+  return badge ? `${name} · ${badge}` : name;
+}
 
 /**
  * Library search page displaying grouped FTS5 results (`topResult`, `songs`,
@@ -73,6 +96,8 @@ export function SearchPage() {
   const tracks = useMarcyStore((s) => s.tracks);
   const albums = useMarcyStore((s) => s.albums);
   const artists = useMarcyStore((s) => s.artists);
+  const recentBooks = useMarcyStore((s) => s.recentBooks);
+  const libraryModePref = useMarcyStore((s) => s.libraryModePref);
 
   const playContext = useMarcyStore((s) => s.playContext);
   const playAudiobook = useMarcyStore((s) => s.playAudiobook);
@@ -81,6 +106,8 @@ export function SearchPage() {
   const openAlbum = useMarcyStore((s) => s.openAlbum);
   const openArtist = useMarcyStore((s) => s.openArtist);
   const openPlaylist = useMarcyStore((s) => s.openPlaylist);
+  const openSeries = useMarcyStore((s) => s.openSeries);
+  const setAudiobookSubTab = useMarcyStore((s) => s.setAudiobookSubTab);
   const setLibraryTab = useMarcyStore((s) => s.setLibraryTab);
   const setRoute = useMarcyStore((s) => s.setRoute);
 
@@ -161,50 +188,171 @@ export function SearchPage() {
     );
   }, [folderPlaylists, query]);
 
-  // Single pass over `tracks` avoids filtering twice for Browse All counts.
-  const browseTiles = useMemo(() => {
-    let songCount = 0;
-    let bookCount = 0;
+  // Single pass over `tracks` computes counts and extracts audiobooks.
+  const { songCount, bookCount, audiobooks } = useMemo(() => {
+    let songs = 0;
+    let books = 0;
+    const bookList: typeof tracks = [];
     for (const t of tracks) {
-      if (t.mediaType === "music") songCount += 1;
-      else if (t.mediaType === "audiobook") bookCount += 1;
+      if (t.mediaType === "music") songs += 1;
+      else if (t.mediaType === "audiobook") {
+        books += 1;
+        bookList.push(t);
+      }
     }
+    return { songCount: songs, bookCount: books, audiobooks: bookList };
+  }, [tracks]);
+
+  const audiobookOnly = getEffectiveAudiobookOnly(
+    libraryModePref,
+    songCount,
+    bookCount
+  );
+
+  const progressByBookId = useMemo(
+    () => buildProgressMap(recentBooks),
+    [recentBooks]
+  );
+
+  const allSeriesGroups = useMemo(
+    () => groupAudiobooksBySeries(audiobooks, progressByBookId).series,
+    [audiobooks, progressByBookId]
+  );
+
+  const allAuthorGroups = useMemo(
+    () => groupAudiobooksByAuthor(audiobooks),
+    [audiobooks]
+  );
+
+  // Series are matched client-side (case-insensitive substring on name or author).
+  const matchingSeries = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return [];
+    return allSeriesGroups.filter(
+      (s) =>
+        s.name.toLowerCase().includes(q) || s.author.toLowerCase().includes(q)
+    );
+  }, [allSeriesGroups, query]);
+
+  const browseTiles = useMemo(() => {
+    if (audiobookOnly) {
+      return [
+        {
+          key: "books-all",
+          label: "All Books",
+          count: bookCount,
+          icon: BookOpen,
+          onClick: () => {
+            setAudiobookSubTab("all");
+            setLibraryTab("audiobooks");
+            setRoute("library");
+          },
+        },
+        {
+          key: "books-series",
+          label: "Series",
+          count: allSeriesGroups.length,
+          icon: Layers,
+          onClick: () => {
+            setAudiobookSubTab("series");
+            setLibraryTab("audiobooks");
+            setRoute("library");
+          },
+        },
+        {
+          key: "books-authors",
+          label: "Authors",
+          count: allAuthorGroups.length,
+          icon: User,
+          onClick: () => {
+            setAudiobookSubTab("authors");
+            setLibraryTab("audiobooks");
+            setRoute("library");
+          },
+        },
+        {
+          key: "books-folders",
+          label: "Folders",
+          count: folders.length,
+          icon: FolderOpen,
+          onClick: () => {
+            setLibraryTab("folders");
+            setRoute("library");
+          },
+        },
+      ];
+    }
+
     return [
       {
+        key: "playlists",
         label: "Playlists",
         count: folderPlaylists.length,
         icon: ListMusic,
-        tab: "playlists" as const,
+        onClick: () => {
+          setLibraryTab("playlists");
+          setRoute("library");
+        },
       },
       {
+        key: "songs",
         label: "Songs",
         count: songCount,
         icon: Music,
-        tab: "songs" as const,
+        onClick: () => {
+          setLibraryTab("songs");
+          setRoute("library");
+        },
       },
       {
+        key: "albums",
         label: "Albums",
         count: albums.length,
         icon: Disc3,
-        tab: "albums" as const,
+        onClick: () => {
+          setLibraryTab("albums");
+          setRoute("library");
+        },
       },
       {
+        key: "artists",
         label: "Artists",
         count: artists.length,
         icon: User,
-        tab: "artists" as const,
+        onClick: () => {
+          setLibraryTab("artists");
+          setRoute("library");
+        },
       },
       {
+        key: "audiobooks",
         label: "Audiobooks",
         count: bookCount,
         icon: BookOpen,
-        tab: "audiobooks" as const,
+        onClick: () => {
+          setLibraryTab("audiobooks");
+          setRoute("library");
+        },
       },
     ];
-  }, [folderPlaylists.length, tracks, albums.length, artists.length]);
+  }, [
+    audiobookOnly,
+    bookCount,
+    songCount,
+    allSeriesGroups.length,
+    allAuthorGroups.length,
+    folders.length,
+    folderPlaylists.length,
+    albums.length,
+    artists.length,
+    setAudiobookSubTab,
+    setLibraryTab,
+    setRoute,
+  ]);
 
   const hasMatches =
     matchingPlaylists.length > 0 ||
+    matchingSeries.length > 0 ||
     Boolean(
       results &&
         (results.topResult ||
@@ -239,7 +387,11 @@ export function SearchPage() {
             type="search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Songs, artists, albums, or audiobooks..."
+            placeholder={
+              audiobookOnly
+                ? "Search audiobooks, series, or authors..."
+                : "Songs, artists, albums, or audiobooks..."
+            }
             aria-label="Search library"
             className="min-h-[52px] w-full rounded-2xl border border-[#2A1619] bg-[#161012] pl-11 pr-12 text-sm text-white placeholder-[#A1A1AA] outline-none transition focus:border-[#EF4444] focus:ring-2 focus:ring-[#EF4444]/30"
           />
@@ -264,14 +416,11 @@ export function SearchPage() {
               Browse All
             </h2>
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-              {browseTiles.map(({ label, count, icon: Icon, tab }) => (
+              {browseTiles.map(({ key, label, count, icon: Icon, onClick }) => (
                 <button
-                  key={tab}
+                  key={key}
                   type="button"
-                  onClick={() => {
-                    setLibraryTab(tab);
-                    setRoute("library");
-                  }}
+                  onClick={onClick}
                   className="flex min-h-[88px] flex-col justify-between rounded-2xl border border-[#2A1619] bg-gradient-to-br from-[#1A0C0F] to-[#110C0D] p-4 text-left transition hover:border-[#991B1B] hover:from-[#261014]"
                 >
                   <Icon size={22} className="text-[#EF4444]" />
@@ -279,7 +428,9 @@ export function SearchPage() {
                     <div className="text-base font-bold text-white">
                       {label}
                     </div>
-                    <div className="text-xs text-[#A1A1AA]">{count} items</div>
+                    <div className="text-xs tabular-nums text-[#A1A1AA]">
+                      {count} items
+                    </div>
                   </div>
                 </button>
               ))}
@@ -309,13 +460,55 @@ export function SearchPage() {
               No results found for "{query}"
             </div>
             <p className="mt-1 text-xs text-[#A1A1AA]">
-              Try searching by title, artist, album, or narrator.
+              {audiobookOnly
+                ? "Try searching by title, series, author, or narrator."
+                : "Try searching by title, artist, album, or narrator."}
             </p>
           </div>
         )}
 
-        {(results || matchingPlaylists.length > 0) && hasMatches && (
+        {(results || matchingPlaylists.length > 0 || matchingSeries.length > 0) &&
+          hasMatches && (
           <div className="space-y-7">
+            {/* Matching Series */}
+            {matchingSeries.length > 0 && (
+              <section>
+                <h2 className="mb-2.5 text-base font-bold text-white">
+                  Series
+                </h2>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  {matchingSeries.map((s) => (
+                    <button
+                      key={s.name}
+                      type="button"
+                      onClick={() => openSeries(s.name)}
+                      className="flex min-h-[88px] items-center gap-3.5 rounded-2xl border border-[#2A1619] bg-[#110C0D] p-3 text-left transition hover:bg-[#161012]"
+                    >
+                      <StackedSeriesCover
+                        artHashes={s.artHashes}
+                        bookCount={s.books.length}
+                        alt={s.name}
+                        className="h-16 w-16"
+                        iconSize={24}
+                        rounded="xl"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="break-words text-sm font-bold leading-snug text-white">
+                          {s.name}
+                        </div>
+                        <div className="mt-0.5 break-words text-xs text-[#A1A1AA]">
+                          {s.author}
+                        </div>
+                        <div className="mt-1 text-[11px] tabular-nums text-[#F87171]">
+                          {pluralize(s.books.length, "book")} ·{" "}
+                          {formatLongDuration(s.totalDurationMs)}
+                        </div>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </section>
+            )}
             {/* Matching Folder Playlists */}
             {matchingPlaylists.length > 0 && (
               <section>
@@ -367,17 +560,41 @@ export function SearchPage() {
                           iconSize={28}
                           rounded="xl"
                         />
-                        <div className="mt-3 truncate text-xl font-bold text-white">
+                        <div
+                          className={`mt-3 text-xl font-bold text-white ${
+                            results.topResult.kind === "audiobook"
+                              ? "break-words pr-14 leading-snug"
+                              : "truncate pr-14"
+                          }`}
+                        >
                           {results.topResult.track.title}
                         </div>
-                        <div className="mt-1 flex items-center gap-2 text-xs text-[#A1A1AA]">
+                        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 pr-14 text-xs text-[#A1A1AA]">
                           <span className="rounded-full bg-[#991B1B]/30 px-2 py-0.5 font-semibold uppercase text-[#F87171]">
                             {results.topResult.kind}
                           </span>
-                          <span className="truncate">
+                          <span
+                            className={
+                              results.topResult.kind === "audiobook"
+                                ? "break-words"
+                                : "truncate"
+                            }
+                          >
                             {results.topResult.track.artist}
                           </span>
                         </div>
+                        {results.topResult.kind === "audiobook" &&
+                          formatSeriesMeta(
+                            results.topResult.track.series,
+                            results.topResult.track.seriesIndex
+                          ) && (
+                            <div className="mt-1 break-words pr-14 text-xs font-medium tabular-nums text-[#F87171]">
+                              {formatSeriesMeta(
+                                results.topResult.track.series,
+                                results.topResult.track.seriesIndex
+                              )}
+                            </div>
+                          )}
                       </>
                     ) : results.topResult.kind === "album" ? (
                       <>
@@ -582,35 +799,47 @@ export function SearchPage() {
                   Audiobooks
                 </h2>
                 <div className="grid gap-3 sm:grid-cols-2">
-                  {results.audiobooks.map((book) => (
-                    <button
-                      key={book.id}
-                      type="button"
-                      onClick={() => void playAudiobook(book)}
-                      className="flex min-h-[76px] items-center gap-3.5 rounded-2xl border border-[#2A1619] bg-[#110C0D] p-3 text-left transition hover:bg-[#161012]"
-                    >
-                      <TrackArtwork
-                        artHash={book.artHash}
-                        mediaType="audiobook"
-                        className="h-14 w-14"
-                        rounded="xl"
-                        isPlaying={currentUri === book.uri}
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate text-sm font-bold text-white">
-                          {book.title}
+                  {results.audiobooks.map((book) => {
+                    const seriesMeta = formatSeriesMeta(
+                      book.series,
+                      book.seriesIndex
+                    );
+                    return (
+                      <button
+                        key={book.id}
+                        type="button"
+                        onClick={() => void playAudiobook(book)}
+                        className="flex min-h-[76px] items-center gap-3.5 rounded-2xl border border-[#2A1619] bg-[#110C0D] p-3 text-left transition hover:bg-[#161012]"
+                      >
+                        <TrackArtwork
+                          artHash={book.artHash}
+                          mediaType="audiobook"
+                          alt={book.title}
+                          className="h-14 w-14"
+                          rounded="xl"
+                          isPlaying={currentUri === book.uri}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="break-words text-sm font-bold leading-snug text-white">
+                            {book.title}
+                          </div>
+                          {seriesMeta && (
+                            <div className="mt-0.5 break-words text-[11px] font-semibold tabular-nums text-[#F87171]">
+                              {seriesMeta}
+                            </div>
+                          )}
+                          <div className="mt-0.5 break-words text-xs text-[#A1A1AA]">
+                            {book.artist}
+                          </div>
+                          <div className="mt-0.5 text-[11px] tabular-nums text-[#A1A1AA]">
+                            {pluralize(book.chapterCount, "chapter")} ·{" "}
+                            {formatLongDuration(book.durationMs)}
+                          </div>
                         </div>
-                        <div className="truncate text-xs text-[#A1A1AA]">
-                          {book.artist}
-                        </div>
-                        <div className="mt-0.5 text-[11px] text-[#F87171]">
-                          {book.chapterCount} chapters ·{" "}
-                          {formatLongDuration(book.durationMs)}
-                        </div>
-                      </div>
-                      <Play size={18} className="shrink-0 fill-white text-white" />
-                    </button>
-                  ))}
+                        <Play size={18} className="shrink-0 fill-white text-white" />
+                      </button>
+                    );
+                  })}
                 </div>
               </section>
             )}
