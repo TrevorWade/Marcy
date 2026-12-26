@@ -189,8 +189,13 @@ pub fn parse_audio_stream<R: Read + Seek>(
 
                 tag_series = tag
                     .items()
-                    .find(|item| is_lofty_series_key(item.key()))
-                    .and_then(|item| item.value().text())
+                    .find_map(|item| {
+                        is_lofty_series_key(item.key())
+                            .then(|| item.value().text())
+                            .flatten()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
                     .or_else(|| tag.get_string(&ItemKey::Movement))
                     .or_else(|| tag.get_string(&ItemKey::ContentGroup))
                     .map(str::trim)
@@ -199,9 +204,14 @@ pub fn parse_audio_stream<R: Read + Seek>(
 
                 tag_series_index = tag
                     .items()
-                    .find(|item| is_lofty_series_part_key(item.key()))
-                    .and_then(|item| item.value().text())
-                    .and_then(parse_series_index_str)
+                    .find_map(|item| {
+                        is_lofty_series_part_key(item.key())
+                            .then(|| item.value().text())
+                            .flatten()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .and_then(parse_series_index_str)
+                    })
                     .or_else(|| {
                         tag.get_string(&ItemKey::MovementNumber)
                             .and_then(parse_series_index_str)
@@ -361,6 +371,7 @@ fn resolve_track_metadata(
             &parsed.title,
             &parsed.album,
             &parsed.artist,
+            &parsed.album_artist,
             file_name,
             parent_dir,
             &parsed.chapters,

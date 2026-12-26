@@ -1036,8 +1036,11 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
       const nextKind: FolderKind =
         folder.kind === "music" ? "audiobook" : "music";
       set({ error: null });
+      let kindUpdated = false;
       try {
         await setFolderKind(folder.id, nextKind);
+        kindUpdated = true;
+        set({ scanning: true, scanProgress: null });
         await scanFolderById(folder.id);
         await get().refreshLibrary();
         set({
@@ -1047,7 +1050,16 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           noticeAction: null,
         });
       } catch (err) {
+        if (kindUpdated) {
+          try {
+            await get().refreshLibrary();
+          } catch {
+            // Preserve the original scan error.
+          }
+        }
         set({ error: errorMessage(err) });
+      } finally {
+        set({ scanning: false, scanProgress: null });
       }
     },
 

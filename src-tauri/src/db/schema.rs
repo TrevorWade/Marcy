@@ -376,7 +376,7 @@ pub fn initialize_schema(conn: &Connection) -> rusqlite::Result<()> {
 
         // Created after ALTER TABLE so upgrading v3 DBs never hit "no such column: series".
         conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_tracks_series ON tracks(series)",
+            "CREATE INDEX IF NOT EXISTS idx_tracks_series ON tracks(media_type, series COLLATE NOCASE, series_index);",
             [],
         )?;
         conn.pragma_update(None, "user_version", 4i64)?;

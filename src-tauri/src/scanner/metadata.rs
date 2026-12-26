@@ -640,6 +640,7 @@ pub fn clean_audiobook_metadata(
     raw_title: &str,
     album: &str,
     artist: &str,
+    album_artist: &str,
     file_name: &str,
     parent_dir: Option<&str>,
     chapters: &[NewChapterInput],
@@ -706,7 +707,7 @@ pub fn clean_audiobook_metadata(
         album_trimmed.is_empty() || album_trimmed.eq_ignore_ascii_case("Unknown Album");
 
     let pick_album_fallback = |resolved_series: Option<&str>| -> Option<String> {
-        if album_is_unknown {
+        if album_is_unknown || is_junk_title(album_trimmed, chapters) {
             return None;
         }
         let album_norm = normalize_cmp(album_trimmed);
@@ -730,8 +731,8 @@ pub fn clean_audiobook_metadata(
         inline_title
             .clone()
             .filter(|s| !s.is_empty())
-            .or_else(|| (!file_after_leading.is_empty()).then(|| file_after_leading.clone()))
             .or_else(|| pick_album_fallback(series.as_deref()))
+            .or_else(|| (!file_after_leading.is_empty()).then(|| file_after_leading.clone()))
             .unwrap_or_else(|| file_base.clone())
     } else if let Some(ref it) = inline_title {
         if !it.is_empty() {
@@ -756,7 +757,7 @@ pub fn clean_audiobook_metadata(
         series = infer_parent_dir_series(
             parent_dir_clean.as_deref(),
             artist,
-            "",
+            album_artist,
             &provisional_title,
             series_index,
             sibling_audiobook_count,
@@ -775,8 +776,8 @@ pub fn clean_audiobook_metadata(
     let mut final_title = if raw_junk {
         inline_title
             .filter(|s| !s.is_empty())
-            .or_else(|| (!file_after_leading.is_empty()).then_some(file_after_leading))
             .or_else(|| pick_album_fallback(series.as_deref()))
+            .or_else(|| (!file_after_leading.is_empty()).then_some(file_after_leading))
             .unwrap_or(file_base)
     } else {
         provisional_title
@@ -1008,6 +1009,7 @@ mod tests {
             "Opening Credits",
             "Dungeon Crawler Carl",
             "Matt Dinniman",
+            "Matt Dinniman",
             "This Inevitable Ruin: Dungeon Crawler Carl, Book 7 [Unabridged].m4b",
             Some("Dungeon Crawler Carl A LitRPGG..."),
             &chapters,
@@ -1062,6 +1064,7 @@ mod tests {
                     raw_title,
                     "Dungeon Crawler Carl",
                     "Matt Dinniman",
+                    "Matt Dinniman",
                     fname,
                     parent,
                     &[],
@@ -1099,6 +1102,7 @@ mod tests {
             "Project Hail Mary",
             "Project Hail Mary",
             "Andy Weir",
+            "Andy Weir",
             "Project Hail Mary.m4b",
             Some("Project Hail Mary"),
             &[],
@@ -1114,6 +1118,7 @@ mod tests {
             "The Martian",
             "The Martian",
             "Andy Weir",
+            "Andy Weir",
             "The Martian.m4b",
             Some("Andy Weir"),
             &[],
@@ -1126,6 +1131,7 @@ mod tests {
             "Project Hail Mary",
             "Project Hail Mary",
             "Andy Weir",
+            "Andy Weir",
             "Project Hail Mary.m4b",
             Some("Andy Weir"),
             &[],
@@ -1136,6 +1142,55 @@ mod tests {
         );
         assert_eq!(author_martian.series, None);
         assert_eq!(author_phm.series, None);
+
+        let author_with_narrator = clean_audiobook_metadata(
+            "The Martian",
+            "The Martian",
+            "Andy Weir, R.C. Bray",
+            "Andy Weir",
+            "The Martian.m4b",
+            Some("Andy Weir"),
+            &[],
+            None,
+            None,
+            None,
+            2,
+        );
+        assert_eq!(author_with_narrator.series, None);
+    }
+
+    #[test]
+    fn title_rescue_prefers_valid_album_over_numeric_stem_and_skips_junk_album() {
+        let valid_album = clean_audiobook_metadata(
+            "Opening Credits",
+            "Project Hail Mary",
+            "Andy Weir",
+            "Andy Weir",
+            "01.m4b",
+            Some("Audiobooks"),
+            &[],
+            None,
+            None,
+            None,
+            1,
+        );
+        assert_eq!(valid_album.title, "Project Hail Mary");
+
+        let junk_album = clean_audiobook_metadata(
+            "Opening Credits",
+            "Opening Credits",
+            "Andy Weir",
+            "Andy Weir",
+            "01_book_one.m4b",
+            Some("Audiobooks"),
+            &[],
+            None,
+            None,
+            None,
+            1,
+        );
+        assert_ne!(junk_album.title, "Opening Credits");
+        assert!(!junk_album.title.eq_ignore_ascii_case("opening credits"));
     }
 
     #[test]
@@ -1143,6 +1198,7 @@ mod tests {
         let book_1984 = clean_audiobook_metadata(
             "1984",
             "1984",
+            "George Orwell",
             "George Orwell",
             "1984.m4b",
             Some("Audiobooks"),
@@ -1159,6 +1215,7 @@ mod tests {
         let star_wars = clean_audiobook_metadata(
             "Star Wars: Heir to the Empire",
             "Thrawn Trilogy",
+            "Timothy Zahn",
             "Timothy Zahn",
             "Star Wars: Heir to the Empire.m4b",
             Some("Audiobooks"),
@@ -1181,6 +1238,7 @@ mod tests {
             "Dungeon Crawler Carl",
             "Unknown Album",
             "Matt Dinniman",
+            "Matt Dinniman",
             "Dungeon Crawler Carl.m4a",
             parent,
             &[],
@@ -1192,6 +1250,7 @@ mod tests {
         let m2 = clean_audiobook_metadata(
             "Carl's Doomsday Scenario",
             "Unknown Album",
+            "Matt Dinniman",
             "Matt Dinniman",
             "Carl's Doomsday Scenario.m4a",
             parent,
@@ -1210,6 +1269,7 @@ mod tests {
             "Project Hail Mary",
             "Project Hail Mary",
             "Andy Weir",
+            "Andy Weir",
             "Project Hail Mary.m4a",
             Some("Project Hail Mary"),
             &[],
@@ -1222,6 +1282,7 @@ mod tests {
             "The Martian",
             "The Martian",
             "Andy Weir",
+            "Andy Weir",
             "The Martian.m4a",
             Some("Andy Weir"),
             &[],
@@ -1233,6 +1294,7 @@ mod tests {
         let author_b = clean_audiobook_metadata(
             "Project Hail Mary",
             "Project Hail Mary",
+            "Andy Weir",
             "Andy Weir",
             "Project Hail Mary.m4a",
             Some("Andy Weir"),
