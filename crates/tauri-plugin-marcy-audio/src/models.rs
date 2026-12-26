@@ -41,6 +41,12 @@ pub struct AudioFileEntry {
     /// Last modification timestamp in milliseconds since Unix epoch (defaults to `0`).
     #[serde(default)]
     pub last_modified_ms: i64,
+    /// `true` when Android MediaStore marks this row as `IS_AUDIOBOOK != 0` (API 29+).
+    #[serde(default)]
+    pub is_audiobook: bool,
+    /// Optional immediate parent folder display name (e.g. last segment of MediaStore `RELATIVE_PATH`).
+    #[serde(default)]
+    pub parent_dir: Option<String>,
 }
 
 /// Lightweight SAF audio file record returned by `listFolderEntries` (no tag decoding).
@@ -55,6 +61,9 @@ pub struct RawFileEntry {
     pub last_modified_ms: i64,
     /// Optional sibling `.lrc` lyrics document URI matched by lowercased filename stem.
     pub lrc_uri: Option<String>,
+    /// Optional immediate parent folder display name within the scanned SAF tree.
+    #[serde(default)]
+    pub parent_dir: Option<String>,
 }
 
 /// Envelope response for `listFolderEntries`.
@@ -190,4 +199,68 @@ pub struct NativeAudioEvent {
 pub struct BatteryOptimizationStatus {
     /// `true` when the app is exempt from Doze battery optimizations (or on API < 23).
     pub ignoring: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AudioFileEntry, RawFileEntry};
+
+    #[test]
+    fn raw_file_entry_deserializes_with_and_without_parent_dir() {
+        let with_parent = r#"{
+            "uri": "content://example/tree/1/document/2",
+            "fileName": "ch01.m4b",
+            "sizeBytes": 12345,
+            "lastModifiedMs": 1700000000000,
+            "lrcUri": null,
+            "parentDir": "Dungeon Crawler Carl"
+        }"#;
+        let parsed: RawFileEntry = serde_json::from_str(with_parent).unwrap();
+        assert_eq!(parsed.parent_dir.as_deref(), Some("Dungeon Crawler Carl"));
+
+        let without_parent = r#"{
+            "uri": "content://example/tree/1/document/2",
+            "fileName": "ch01.m4b",
+            "sizeBytes": 12345,
+            "lastModifiedMs": 1700000000000,
+            "lrcUri": null
+        }"#;
+        let parsed_default: RawFileEntry = serde_json::from_str(without_parent).unwrap();
+        assert_eq!(parsed_default.parent_dir, None);
+    }
+
+    #[test]
+    fn audio_file_entry_deserializes_with_and_without_audiobook_and_parent_dir() {
+        let with_fields = r#"{
+            "uri": "content://media/external/audio/media/42",
+            "fileName": "book.m4b",
+            "title": "Book",
+            "artist": "Author",
+            "album": "Series",
+            "durationMs": 60000,
+            "mediaType": "audiobook",
+            "sizeBytes": 99999,
+            "lastModifiedMs": 1700000000000,
+            "isAudiobook": true,
+            "parentDir": "DCC"
+        }"#;
+        let parsed: AudioFileEntry = serde_json::from_str(with_fields).unwrap();
+        assert!(parsed.is_audiobook);
+        assert_eq!(parsed.parent_dir.as_deref(), Some("DCC"));
+
+        let without_fields = r#"{
+            "uri": "content://media/external/audio/media/42",
+            "fileName": "book.m4b",
+            "title": "Book",
+            "artist": "Author",
+            "album": "Series",
+            "durationMs": 60000,
+            "mediaType": "music",
+            "sizeBytes": 99999
+        }"#;
+        let parsed_default: AudioFileEntry = serde_json::from_str(without_fields).unwrap();
+        assert!(!parsed_default.is_audiobook);
+        assert_eq!(parsed_default.parent_dir, None);
+        assert_eq!(parsed_default.last_modified_ms, 0);
+    }
 }

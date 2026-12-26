@@ -130,7 +130,7 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
     private val scanExecutor = Executors.newSingleThreadExecutor()
     private val fdExecutor = Executors.newSingleThreadExecutor()
 
-    private val audioExtensions = setOf("mp3", "flac", "ogg", "wav", "m4a", "m4b", "mp4")
+    private val audioExtensions = setOf("mp3", "flac", "ogg", "opus", "wav", "m4a", "m4b", "mp4", "aac")
 
     private fun isAudiobookFile(fileName: String, ext: String): Boolean {
         return ext == "m4b" || fileName.lowercase(Locale.ROOT).endsWith(".m4b.mp4")
@@ -319,15 +319,20 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
                 } catch (_: Exception) {
                     null
                 }
+                val rootDoc = try {
+                    DocumentFile.fromTreeUri(activity, treeUri)
+                } catch (_: Exception) {
+                    null
+                }
+                val rootDirName = rootDoc?.name?.takeIf { it.isNotBlank() }
                 if (treeDocId != null) {
-                    collectRawEntriesFast(treeUri, treeDocId, items, depth = 0)
+                    collectRawEntriesFast(treeUri, treeDocId, rootDirName, items, depth = 0)
                 } else {
-                    val root = DocumentFile.fromTreeUri(activity, treeUri)
-                    if (root == null || !root.exists()) {
+                    if (rootDoc == null || !rootDoc.exists()) {
                         invoke.reject("Folder URI is inaccessible or revoked")
                         return@execute
                     }
-                    collectRawEntries(root, items, depth = 0)
+                    collectRawEntries(rootDoc, rootDirName, items, depth = 0)
                 }
                 val res = JSObject().apply {
                     put("files", items)
@@ -404,16 +409,31 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
         scanExecutor.execute {
             try {
                 val items = JSArray()
-                val projection = arrayOf(
-                    MediaStore.Audio.Media._ID,
-                    MediaStore.Audio.Media.DISPLAY_NAME,
-                    MediaStore.Audio.Media.TITLE,
-                    MediaStore.Audio.Media.ARTIST,
-                    MediaStore.Audio.Media.ALBUM,
-                    MediaStore.Audio.Media.DURATION,
-                    MediaStore.Audio.Media.SIZE,
-                    MediaStore.Audio.Media.DATE_MODIFIED
-                )
+                val projection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    arrayOf(
+                        MediaStore.Audio.Media._ID,
+                        MediaStore.Audio.Media.DISPLAY_NAME,
+                        MediaStore.Audio.Media.TITLE,
+                        MediaStore.Audio.Media.ARTIST,
+                        MediaStore.Audio.Media.ALBUM,
+                        MediaStore.Audio.Media.DURATION,
+                        MediaStore.Audio.Media.SIZE,
+                        MediaStore.Audio.Media.DATE_MODIFIED,
+                        MediaStore.Audio.Media.IS_AUDIOBOOK,
+                        MediaStore.Audio.Media.RELATIVE_PATH
+                    )
+                } else {
+                    arrayOf(
+                        MediaStore.Audio.Media._ID,
+                        MediaStore.Audio.Media.DISPLAY_NAME,
+                        MediaStore.Audio.Media.TITLE,
+                        MediaStore.Audio.Media.ARTIST,
+                        MediaStore.Audio.Media.ALBUM,
+                        MediaStore.Audio.Media.DURATION,
+                        MediaStore.Audio.Media.SIZE,
+                        MediaStore.Audio.Media.DATE_MODIFIED
+                    )
+                }
                 val selection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     "(${MediaStore.Audio.Media.IS_MUSIC} != 0 OR ${MediaStore.Audio.Media.IS_AUDIOBOOK} != 0)" +
                         " AND COALESCE(${MediaStore.Audio.Media.IS_RINGTONE}, 0) = 0" +
@@ -441,6 +461,16 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
                     val durCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
                     val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.SIZE)
                     val modCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATE_MODIFIED)
+                    val isAudiobookCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        cursor.getColumnIndex(MediaStore.Audio.Media.IS_AUDIOBOOK)
+                    } else {
+                        -1
+                    }
+                    val relPathCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        cursor.getColumnIndex(MediaStore.Audio.Media.RELATIVE_PATH)
+                    } else {
+                        -1
+                    }
 
                     while (cursor.moveToNext()) {
                         val id = cursor.getLong(idCol)
@@ -461,6 +491,18 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
                         val durationMs = cursor.getLong(durCol).coerceAtLeast(0L)
                         val sizeBytes = cursor.getLong(sizeCol).coerceAtLeast(0L)
                         val modifiedMs = cursor.getLong(modCol).coerceAtLeast(0L) * 1000L
+                        val isAudiobook = isAudiobookCol >= 0 &&
+                            !cursor.isNull(isAudiobookCol) &&
+                            cursor.getInt(isAudiobookCol) != 0
+                        val parentDir = if (relPathCol >= 0 && !cursor.isNull(relPathCol)) {
+                            cursor.getString(relPathCol)
+                                ?.split('/')
+                                ?.lastOrNull { it.isNotBlank() }
+                                ?.trim()
+                                ?.takeIf { it.isNotEmpty() }
+                        } else {
+                            null
+                        }
 
                         items.put(JSObject().apply {
                             put("uri", contentUri.toString())
@@ -469,9 +511,13 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
                             put("artist", artist)
                             put("album", album)
                             put("durationMs", durationMs)
-                            put("mediaType", if (isAudiobookFile(fileName, ext)) "audiobook" else "music")
+                            put("mediaType", if (isAudiobook || isAudiobookFile(fileName, ext)) "audiobook" else "music")
                             put("sizeBytes", sizeBytes)
                             put("lastModifiedMs", modifiedMs)
+                            put("isAudiobook", isAudiobook)
+                            if (parentDir != null) {
+                                put("parentDir", parentDir)
+                            }
                         })
                     }
                 }
@@ -587,7 +633,13 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
     // Fast SAF directory walk using a single DocumentsContract cursor per folder instead of
     // per-child DocumentFile IPC calls; recursion capped at depth > 8. Pairs sibling .lrc files
     // by lowercased stem within the same directory.
-    private fun collectRawEntriesFast(treeUri: Uri, parentDocId: String, out: JSArray, depth: Int) {
+    private fun collectRawEntriesFast(
+        treeUri: Uri,
+        parentDocId: String,
+        parentDirName: String?,
+        out: JSArray,
+        depth: Int
+    ) {
         if (depth > 8) return
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
         val projection = arrayOf(
@@ -599,7 +651,7 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
         )
         val lrcMap = HashMap<String, String>()
         val candidates = ArrayList<RawCandidate>()
-        val subDirs = ArrayList<String>()
+        val subDirs = ArrayList<Pair<String, String>>()
 
         val cursor = activity.contentResolver.query(childrenUri, projection, null, null, null)
         if (cursor == null) {
@@ -621,7 +673,7 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
                 val fileName = if (nameIdx >= 0 && !c.isNull(nameIdx)) c.getString(nameIdx) else continue
                 val mime = if (mimeIdx >= 0 && !c.isNull(mimeIdx)) c.getString(mimeIdx) else ""
                 if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
-                    subDirs.add(docId)
+                    subDirs.add(docId to fileName)
                     continue
                 }
                 val lower = fileName.lowercase(Locale.ROOT)
@@ -658,16 +710,25 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
                 if (lrcUri != null) {
                     put("lrcUri", lrcUri)
                 }
+                if (!parentDirName.isNullOrBlank()) {
+                    put("parentDir", parentDirName)
+                }
             })
         }
 
-        for (subId in subDirs) {
-            collectRawEntriesFast(treeUri, subId, out, depth + 1)
+        for ((subId, subName) in subDirs) {
+            collectRawEntriesFast(
+                treeUri,
+                subId,
+                subName.takeIf { it.isNotBlank() } ?: parentDirName,
+                out,
+                depth + 1
+            )
         }
     }
 
     // Fallback traversal when getTreeDocumentId fails; depth capped at 8, pairs sibling .lrc files.
-    private fun collectRawEntries(dir: DocumentFile, out: JSArray, depth: Int) {
+    private fun collectRawEntries(dir: DocumentFile, parentDirName: String?, out: JSArray, depth: Int) {
         if (depth > 8) return
         val children = dir.listFiles()
         val lrcMap = HashMap<String, String>()
@@ -683,7 +744,12 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
 
         for (child in children) {
             if (child.isDirectory) {
-                collectRawEntries(child, out, depth + 1)
+                collectRawEntries(
+                    child,
+                    child.name?.takeIf { it.isNotBlank() } ?: parentDirName,
+                    out,
+                    depth + 1
+                )
             } else if (child.isFile) {
                 val fileName = child.name ?: continue
                 val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
@@ -697,6 +763,9 @@ class MarcyAudioPlugin(private val activity: Activity) : Plugin(activity) {
                     put("lastModifiedMs", child.lastModified().coerceAtLeast(0L))
                     if (lrcUri != null) {
                         put("lrcUri", lrcUri)
+                    }
+                    if (!parentDirName.isNullOrBlank()) {
+                        put("parentDir", parentDirName)
                     }
                 })
             }
