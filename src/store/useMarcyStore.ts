@@ -482,7 +482,9 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
   let autoRescanAttempted = false;
 
   /** Shared rescan implementation supporting a custom initial notice string. */
-  const runRescanAll = async (initialNotice = "Rescanning folders...") => {
+  const runRescanAll = async (
+    initialNotice = "Rescanning folders...",
+  ): Promise<boolean> => {
     set({
       error: null,
       scanning: true,
@@ -499,8 +501,10 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
         notice: `Rescan complete across ${summaries.length} folder(s) (${updated} updated).`,
         noticeAction: null,
       });
+      return true;
     } catch (err) {
       set({ scanning: false, scanProgress: null, error: errorMessage(err) });
+      return false;
     }
   };
 
@@ -961,7 +965,8 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           tracks.some((t) => t.metadataVersion < EXPECTED_METADATA_VERSION)
         ) {
           autoRescanAttempted = true;
-          void runRescanAll("Updating library metadata…").then(() => {
+          void runRescanAll("Updating library metadata…").then((succeeded) => {
+            if (!succeeded) return;
             try {
               if (typeof localStorage !== "undefined") {
                 localStorage.setItem(
