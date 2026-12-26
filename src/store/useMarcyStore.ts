@@ -37,6 +37,7 @@ import {
   type AudioTrackItem,
   type EqConfig,
   type EqPreset,
+  type MediaType,
   type PermissionStatus,
   type PlaybackSnapshot,
   type RepeatMode,
@@ -93,8 +94,10 @@ import {
   renameUserPlaylist as apiRenameUserPlaylist,
   reorderPlaylistTrack,
   scanAllFolders,
+  scanFolderById,
   setFolderCustomArt,
   setFolderKind,
+  setTrackMediaType as apiSetTrackMediaType,
   setUserPlaylistCustomArt,
   toAudioTrackItem,
   toggleFavorite as apiToggleFavorite,
@@ -114,6 +117,7 @@ import {
   resyncSpotifyFolder,
 } from "../api/importer";
 import { findActiveChapter } from "../utils/chapters";
+import type { AudiobookSubTab, LibraryModePref } from "../utils/audiobooks";
 import { usePlaybackClockStore } from "./usePlaybackClockStore";
 import { useSleepTimerStore } from "./useSleepTimerStore";
 import {
@@ -148,22 +152,28 @@ export type LibraryTab =
 export interface NavSnapshot {
   activeRoute: AppRoute;
   libraryTab: LibraryTab;
+  audiobookSubTab: AudiobookSubTab;
   selectedAlbum: AlbumSummary | null;
   selectedArtist: string | null;
   selectedPlaylistFolderId: number | null;
   selectedUserPlaylistId: number | null;
   selectedLikedSongs: boolean;
+  selectedSeries: string | null;
+  selectedAudiobookAuthor: string | null;
 }
 
 interface MarcyState {
   // Navigation & overlays
   activeRoute: AppRoute;
   libraryTab: LibraryTab;
+  audiobookSubTab: AudiobookSubTab;
   selectedAlbum: AlbumSummary | null;
   selectedArtist: string | null;
   selectedPlaylistFolderId: number | null;
   selectedUserPlaylistId: number | null;
   selectedLikedSongs: boolean;
+  selectedSeries: string | null;
+  selectedAudiobookAuthor: string | null;
   navHistory: NavSnapshot[];
   /** Monotonic counter bumped on `focusSearch()` so `SearchPage` focuses its input element. */
   searchFocusSeq: number;
@@ -220,6 +230,8 @@ interface MarcyState {
   playback: PlaybackSnapshot | null;
   currentChapters: ChapterRecord[];
   musicCount: number;
+  audiobookCount: number;
+  libraryModePref: LibraryModePref;
   lastNonZeroVolume: number;
   queue: QueueSnapshot | null;
   eqPresets: EqPreset[];
@@ -244,6 +256,7 @@ interface MarcyState {
   openBatterySettings: () => Promise<void>;
   addFolder: (kind: FolderKind) => Promise<void>;
   toggleFolderKind: (folder: FolderRecord) => Promise<void>;
+  setTrackMediaType: (trackId: number, mediaType: MediaType) => Promise<void>;
   setPlaylistCustomCover: (
     folderId: number,
     imageBytes: number[] | null
@@ -331,9 +344,14 @@ interface MarcyState {
   setRoute: (route: AppRoute) => void;
   focusSearch: () => void;
   setLibraryTab: (tab: LibraryTab) => void;
+  setLibraryModePref: (pref: LibraryModePref) => void;
+  setAudiobookSubTab: (tab: AudiobookSubTab) => void;
   openAlbum: (album: AlbumSummary) => void;
   openArtist: (artistName: string) => void;
   openPlaylist: (folderId: number) => void;
+  openSeries: (seriesName: string) => void;
+  openAudiobookAuthor: (authorName: string) => void;
+  openBooksHome: () => void;
   clearDrilldown: () => void;
   /**
    * Handles Android back-button presses (`window.__marcyHandleBack`) in strict overlay priority:
@@ -382,9 +400,48 @@ function errorMessage(err: unknown): string {
   return String(err);
 }
 
-/** localStorage keys persisting queue row swipe-gesture toggles across sessions. */
+/** localStorage keys persisting queue row swipe-gesture toggles and library mode across sessions. */
 const PREF_SWIPE_RIGHT = "marcy:pref:queueSwipeRight";
 const PREF_SWIPE_LEFT = "marcy:pref:queueSwipeLeft";
+const PREF_LIBRARY_MODE = "marcy:pref:libraryMode";
+
+/** Reads the adaptive library mode preference from `localStorage`, defaulting to `"auto"`. */
+function readLibraryModePref(): LibraryModePref {
+  try {
+    const raw = window.localStorage.getItem(PREF_LIBRARY_MODE);
+    if (raw === "auto" || raw === "hybrid" || raw === "audiobooks-only") {
+      return raw;
+    }
+    return "auto";
+  } catch {
+    return "auto";
+  }
+}
+
+/** Persists the adaptive library mode preference to `localStorage`; ignores storage errors. */
+function writeLibraryModePref(pref: LibraryModePref) {
+  try {
+    window.localStorage.setItem(PREF_LIBRARY_MODE, pref);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+/** Captures a serializable navigation frame for `navHistory`. */
+function captureNavSnapshot(s: MarcyState): NavSnapshot {
+  return {
+    activeRoute: s.activeRoute,
+    libraryTab: s.libraryTab,
+    audiobookSubTab: s.audiobookSubTab,
+    selectedAlbum: s.selectedAlbum,
+    selectedArtist: s.selectedArtist,
+    selectedPlaylistFolderId: s.selectedPlaylistFolderId,
+    selectedUserPlaylistId: s.selectedUserPlaylistId,
+    selectedLikedSongs: s.selectedLikedSongs,
+    selectedSeries: s.selectedSeries,
+    selectedAudiobookAuthor: s.selectedAudiobookAuthor,
+  };
+}
 
 /** Reads a boolean preference from `localStorage`, returning `fallback` when unset or inaccessible. */
 function readBoolPref(key: string, fallback: boolean): boolean {
@@ -421,6 +478,31 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
   let refreshLibrarySeq = 0;
   /** Async sequence guard discarding stale `playerSeek()` responses and track-switch races. */
   let seekSeq = 0;
+  /** Session guard ensuring stale-metadata auto-rescan fires at most once per app session. */
+  let autoRescanAttempted = false;
+
+  /** Shared rescan implementation supporting a custom initial notice string. */
+  const runRescanAll = async (initialNotice = "Rescanning folders...") => {
+    set({
+      error: null,
+      scanning: true,
+      notice: initialNotice,
+      noticeAction: null,
+    });
+    try {
+      const summaries = await scanAllFolders();
+      await get().refreshLibrary();
+      const updated = summaries.reduce((acc, s) => acc + s.scannedFiles, 0);
+      set({
+        scanning: false,
+        scanProgress: null,
+        notice: `Rescan complete across ${summaries.length} folder(s) (${updated} updated).`,
+        noticeAction: null,
+      });
+    } catch (err) {
+      set({ scanning: false, scanProgress: null, error: errorMessage(err) });
+    }
+  };
 
   /**
    * Synchronizes `currentChapters` for `uri` when the active track is an audiobook.
@@ -565,11 +647,14 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
   return {
     activeRoute: "home",
     libraryTab: "songs",
+    audiobookSubTab: "all",
     selectedAlbum: null,
     selectedArtist: null,
     selectedPlaylistFolderId: null,
     selectedUserPlaylistId: null,
     selectedLikedSongs: false,
+    selectedSeries: null,
+    selectedAudiobookAuthor: null,
     navHistory: [],
     searchFocusSeq: 0,
 
@@ -615,6 +700,8 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
     playback: null,
     currentChapters: [],
     musicCount: 0,
+    audiobookCount: 0,
+    libraryModePref: readLibraryModePref(),
     lastNonZeroVolume: 1,
     queue: null,
     eqPresets: [],
@@ -815,7 +902,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           getLibraryTracks(null),
           getLibraryArtists(),
           getLibraryAlbums(),
-          listRecentAudiobooks(12),
+          listRecentAudiobooks(200),
           listRecentlyPlayed(16),
           listSpotifyImports().catch(() => []),
           listFavoriteTrackIds().catch(() => null),
@@ -824,9 +911,11 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
         if (seq !== refreshLibrarySeq) return;
         const tracksByUri: Record<string, TrackRecord> = {};
         let musicCount = 0;
+        let audiobookCount = 0;
         for (const t of tracks) {
           tracksByUri[t.uri] = t;
           if (t.mediaType === "music") musicCount += 1;
+          else if (t.mediaType === "audiobook") audiobookCount += 1;
         }
         // Preserve existing favorites/playlists if those optional queries failed transiently (null).
         const nextFavorites =
@@ -841,6 +930,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           tracks,
           tracksByUri,
           musicCount,
+          audiobookCount,
           artists,
           albums,
           recentBooks,
@@ -853,6 +943,14 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
         if (curUri) {
           void syncChaptersForUri(curUri);
         }
+        if (
+          !autoRescanAttempted &&
+          !get().scanning &&
+          tracks.some((t) => t.metadataVersion < 1)
+        ) {
+          autoRescanAttempted = true;
+          void runRescanAll("Updating audiobook library metadata…");
+        }
       } catch (err) {
         if (seq === refreshLibrarySeq) {
           set({ error: errorMessage(err) });
@@ -863,7 +961,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
     refreshHomeRecents: async () => {
       try {
         const [recentBooks, recentlyPlayed] = await Promise.all([
-          listRecentAudiobooks(12),
+          listRecentAudiobooks(200),
           listRecentlyPlayed(16),
         ]);
         set({ recentBooks, recentlyPlayed });
@@ -940,10 +1038,27 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
       set({ error: null });
       try {
         await setFolderKind(folder.id, nextKind);
+        await scanFolderById(folder.id);
         await get().refreshLibrary();
         set({
           notice: `Moved "${folder.name}" to ${
             nextKind === "audiobook" ? "Audiobooks" : "Music"
+          }.`,
+          noticeAction: null,
+        });
+      } catch (err) {
+        set({ error: errorMessage(err) });
+      }
+    },
+
+    setTrackMediaType: async (trackId, mediaType) => {
+      set({ error: null });
+      try {
+        const updated = await apiSetTrackMediaType(trackId, mediaType);
+        await get().refreshLibrary();
+        set({
+          notice: `Moved "${updated.title}" to ${
+            mediaType === "audiobook" ? "Audiobooks" : "Music"
           }.`,
           noticeAction: null,
         });
@@ -1106,25 +1221,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
     },
 
     rescanAll: async () => {
-      set({
-        error: null,
-        scanning: true,
-        notice: "Rescanning folders...",
-        noticeAction: null,
-      });
-      try {
-        const summaries = await scanAllFolders();
-        await get().refreshLibrary();
-        const updated = summaries.reduce((acc, s) => acc + s.scannedFiles, 0);
-        set({
-          scanning: false,
-          scanProgress: null,
-          notice: `Rescan complete across ${summaries.length} folder(s) (${updated} updated).`,
-          noticeAction: null,
-        });
-      } catch (err) {
-        set({ scanning: false, scanProgress: null, error: errorMessage(err) });
-      }
+      await runRescanAll("Rescanning folders...");
     },
 
     importMediaStore: async () => {
@@ -1585,19 +1682,13 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           !s.selectedArtist &&
           s.selectedPlaylistFolderId === null &&
           s.selectedUserPlaylistId === null &&
-          !s.selectedLikedSongs
+          !s.selectedLikedSongs &&
+          s.selectedSeries === null &&
+          s.selectedAudiobookAuthor === null
         ) {
           return s;
         }
-        const prev: NavSnapshot = {
-          activeRoute: s.activeRoute,
-          libraryTab: s.libraryTab,
-          selectedAlbum: s.selectedAlbum,
-          selectedArtist: s.selectedArtist,
-          selectedPlaylistFolderId: s.selectedPlaylistFolderId,
-          selectedUserPlaylistId: s.selectedUserPlaylistId,
-          selectedLikedSongs: s.selectedLikedSongs,
-        };
+        const prev = captureNavSnapshot(s);
         return {
           activeRoute: route,
           navHistory: [...s.navHistory.slice(-29), prev],
@@ -1616,19 +1707,13 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           !s.selectedArtist &&
           s.selectedPlaylistFolderId === null &&
           s.selectedUserPlaylistId === null &&
-          !s.selectedLikedSongs
+          !s.selectedLikedSongs &&
+          s.selectedSeries === null &&
+          s.selectedAudiobookAuthor === null
         ) {
           return s;
         }
-        const prev: NavSnapshot = {
-          activeRoute: s.activeRoute,
-          libraryTab: s.libraryTab,
-          selectedAlbum: s.selectedAlbum,
-          selectedArtist: s.selectedArtist,
-          selectedPlaylistFolderId: s.selectedPlaylistFolderId,
-          selectedUserPlaylistId: s.selectedUserPlaylistId,
-          selectedLikedSongs: s.selectedLikedSongs,
-        };
+        const prev = captureNavSnapshot(s);
         return {
           activeRoute: "library",
           libraryTab: tab,
@@ -1637,20 +1722,33 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           selectedPlaylistFolderId: null,
           selectedUserPlaylistId: null,
           selectedLikedSongs: false,
+          selectedSeries: null,
+          selectedAudiobookAuthor: null,
           navHistory: [...s.navHistory.slice(-29), prev],
+        };
+      }),
+    setLibraryModePref: (pref) => {
+      writeLibraryModePref(pref);
+      set({ libraryModePref: pref });
+    },
+    setAudiobookSubTab: (tab) =>
+      set((s) => {
+        if (
+          s.audiobookSubTab === tab &&
+          s.selectedSeries === null &&
+          s.selectedAudiobookAuthor === null
+        ) {
+          return s;
+        }
+        return {
+          audiobookSubTab: tab,
+          selectedSeries: null,
+          selectedAudiobookAuthor: null,
         };
       }),
     openAlbum: (album) =>
       set((s) => {
-        const prev: NavSnapshot = {
-          activeRoute: s.activeRoute,
-          libraryTab: s.libraryTab,
-          selectedAlbum: s.selectedAlbum,
-          selectedArtist: s.selectedArtist,
-          selectedPlaylistFolderId: s.selectedPlaylistFolderId,
-          selectedUserPlaylistId: s.selectedUserPlaylistId,
-          selectedLikedSongs: s.selectedLikedSongs,
-        };
+        const prev = captureNavSnapshot(s);
         return {
           activeRoute: "library",
           libraryTab: "albums",
@@ -1659,20 +1757,14 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           selectedPlaylistFolderId: null,
           selectedUserPlaylistId: null,
           selectedLikedSongs: false,
+          selectedSeries: null,
+          selectedAudiobookAuthor: null,
           navHistory: [...s.navHistory.slice(-29), prev],
         };
       }),
     openArtist: (artistName) =>
       set((s) => {
-        const prev: NavSnapshot = {
-          activeRoute: s.activeRoute,
-          libraryTab: s.libraryTab,
-          selectedAlbum: s.selectedAlbum,
-          selectedArtist: s.selectedArtist,
-          selectedPlaylistFolderId: s.selectedPlaylistFolderId,
-          selectedUserPlaylistId: s.selectedUserPlaylistId,
-          selectedLikedSongs: s.selectedLikedSongs,
-        };
+        const prev = captureNavSnapshot(s);
         return {
           activeRoute: "library",
           libraryTab: "artists",
@@ -1681,20 +1773,14 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           selectedPlaylistFolderId: null,
           selectedUserPlaylistId: null,
           selectedLikedSongs: false,
+          selectedSeries: null,
+          selectedAudiobookAuthor: null,
           navHistory: [...s.navHistory.slice(-29), prev],
         };
       }),
     openPlaylist: (folderId) =>
       set((s) => {
-        const prev: NavSnapshot = {
-          activeRoute: s.activeRoute,
-          libraryTab: s.libraryTab,
-          selectedAlbum: s.selectedAlbum,
-          selectedArtist: s.selectedArtist,
-          selectedPlaylistFolderId: s.selectedPlaylistFolderId,
-          selectedUserPlaylistId: s.selectedUserPlaylistId,
-          selectedLikedSongs: s.selectedLikedSongs,
-        };
+        const prev = captureNavSnapshot(s);
         return {
           activeRoute: "library",
           libraryTab: "playlists",
@@ -1703,20 +1789,75 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           selectedLikedSongs: false,
           selectedAlbum: null,
           selectedArtist: null,
+          selectedSeries: null,
+          selectedAudiobookAuthor: null,
+          navHistory: [...s.navHistory.slice(-29), prev],
+        };
+      }),
+    openSeries: (seriesName) =>
+      set((s) => {
+        const prev = captureNavSnapshot(s);
+        return {
+          activeRoute: "library",
+          libraryTab: "audiobooks",
+          selectedSeries: seriesName,
+          selectedAudiobookAuthor: null,
+          selectedAlbum: null,
+          selectedArtist: null,
+          selectedPlaylistFolderId: null,
+          selectedUserPlaylistId: null,
+          selectedLikedSongs: false,
+          navHistory: [...s.navHistory.slice(-29), prev],
+        };
+      }),
+    openAudiobookAuthor: (authorName) =>
+      set((s) => {
+        const prev = captureNavSnapshot(s);
+        return {
+          activeRoute: "library",
+          libraryTab: "audiobooks",
+          selectedAudiobookAuthor: authorName,
+          selectedSeries: null,
+          selectedAlbum: null,
+          selectedArtist: null,
+          selectedPlaylistFolderId: null,
+          selectedUserPlaylistId: null,
+          selectedLikedSongs: false,
+          navHistory: [...s.navHistory.slice(-29), prev],
+        };
+      }),
+    openBooksHome: () =>
+      set((s) => {
+        if (
+          s.activeRoute === "library" &&
+          s.libraryTab === "audiobooks" &&
+          !s.selectedAlbum &&
+          !s.selectedArtist &&
+          s.selectedPlaylistFolderId === null &&
+          s.selectedUserPlaylistId === null &&
+          !s.selectedLikedSongs &&
+          s.selectedSeries === null &&
+          s.selectedAudiobookAuthor === null
+        ) {
+          return s;
+        }
+        const prev = captureNavSnapshot(s);
+        return {
+          activeRoute: "library",
+          libraryTab: "audiobooks",
+          selectedAlbum: null,
+          selectedArtist: null,
+          selectedPlaylistFolderId: null,
+          selectedUserPlaylistId: null,
+          selectedLikedSongs: false,
+          selectedSeries: null,
+          selectedAudiobookAuthor: null,
           navHistory: [...s.navHistory.slice(-29), prev],
         };
       }),
     openLikedSongs: () =>
       set((s) => {
-        const prev: NavSnapshot = {
-          activeRoute: s.activeRoute,
-          libraryTab: s.libraryTab,
-          selectedAlbum: s.selectedAlbum,
-          selectedArtist: s.selectedArtist,
-          selectedPlaylistFolderId: s.selectedPlaylistFolderId,
-          selectedUserPlaylistId: s.selectedUserPlaylistId,
-          selectedLikedSongs: s.selectedLikedSongs,
-        };
+        const prev = captureNavSnapshot(s);
         return {
           activeRoute: "library",
           libraryTab: "playlists",
@@ -1725,20 +1866,14 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           selectedPlaylistFolderId: null,
           selectedAlbum: null,
           selectedArtist: null,
+          selectedSeries: null,
+          selectedAudiobookAuthor: null,
           navHistory: [...s.navHistory.slice(-29), prev],
         };
       }),
     openUserPlaylist: (playlistId) =>
       set((s) => {
-        const prev: NavSnapshot = {
-          activeRoute: s.activeRoute,
-          libraryTab: s.libraryTab,
-          selectedAlbum: s.selectedAlbum,
-          selectedArtist: s.selectedArtist,
-          selectedPlaylistFolderId: s.selectedPlaylistFolderId,
-          selectedUserPlaylistId: s.selectedUserPlaylistId,
-          selectedLikedSongs: s.selectedLikedSongs,
-        };
+        const prev = captureNavSnapshot(s);
         return {
           activeRoute: "library",
           libraryTab: "playlists",
@@ -1747,6 +1882,8 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           selectedPlaylistFolderId: null,
           selectedAlbum: null,
           selectedArtist: null,
+          selectedSeries: null,
+          selectedAudiobookAuthor: null,
           navHistory: [...s.navHistory.slice(-29), prev],
         };
       }),
@@ -1765,6 +1902,8 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           selectedPlaylistFolderId: null,
           selectedUserPlaylistId: null,
           selectedLikedSongs: false,
+          selectedSeries: null,
+          selectedAudiobookAuthor: null,
         };
       }),
     handleBack: () => {
@@ -1816,7 +1955,9 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
         s.selectedArtist !== null ||
         s.selectedPlaylistFolderId !== null ||
         s.selectedUserPlaylistId !== null ||
-        s.selectedLikedSongs
+        s.selectedLikedSongs ||
+        s.selectedSeries !== null ||
+        s.selectedAudiobookAuthor !== null
       ) {
         s.clearDrilldown();
         return true;
