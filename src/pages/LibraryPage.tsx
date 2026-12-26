@@ -1,10 +1,10 @@
 /**
  * @file LibraryPage.tsx
  * @description Primary library browser and drill-down router for Marcy.
- * Renders the top-level tab views (`playlists`, `songs`, `albums`, `artists`,
- * `audiobooks`, `folders`) and replaces the header/chip chrome with full-screen
- * drill-downs when a user playlist (`UserPlaylistView`), Liked Songs, folder
- * playlist, album, or artist is selected in `useMarcyStore`.
+ * Renders the top-level tab views (`playlists`, `audiobooks`, `songs`,
+ * `albums`, `artists`, `folders`) and replaces the header/chip chrome with
+ * full-screen drill-downs when a user playlist (`UserPlaylistView`), Liked
+ * Songs, folder playlist, album, or artist is selected in `useMarcyStore`.
  *
  * Cross-layer connections:
  * - Reads library data, navigation state, playback `currentUri`, permissions,
@@ -20,9 +20,6 @@
  *   subtracted from each row's `translateY`.
  * - Filter text (`filterQuery`) and sort mode (`sortBy`) are shared across
  *   tabs and clamped per tab (`albumSort`, `artistSort`, `audiobookSort`).
- *   Note: the Songs tab `<select>` currently binds `value={audiobookSort}`,
- *   so selecting `"album"` sorts `filteredSongs` by album while displaying
- *   `"Title A–Z"` in the control.
  * - Android-only features (MediaStore import, runtime storage/notification
  *   permission banner, battery optimization reliability card) are gated by
  *   `isAndroid`; Spotify playlist resync is gated by `!isAndroid`.
@@ -57,6 +54,10 @@ import { PlaylistCoverGrid } from "../components/common/PlaylistCoverGrid";
 import { TrackArtwork } from "../components/common/TrackArtwork";
 import { UserPlaylistView } from "../components/library/UserPlaylistView";
 import { type LibraryTab, useMarcyStore } from "../store/useMarcyStore";
+import {
+  type LibraryModePref,
+  getEffectiveAudiobookOnly,
+} from "../utils/audiobooks";
 import { formatChapterNum, pluralize } from "../utils/chapters";
 import {
   formatLongDuration,
@@ -70,10 +71,10 @@ import { prepareSquareCoverJpeg } from "../utils/image";
 /** Tab chip metadata in display order; IDs match `LibraryTab` in `useMarcyStore`. */
 const CHIPS: { id: LibraryTab; label: string }[] = [
   { id: "playlists", label: "Playlists" },
+  { id: "audiobooks", label: "Audiobooks" },
   { id: "songs", label: "Songs" },
   { id: "albums", label: "Albums" },
   { id: "artists", label: "Artists" },
-  { id: "audiobooks", label: "Audiobooks" },
   { id: "folders", label: "Folders" },
 ];
 
@@ -109,6 +110,9 @@ export function LibraryPage() {
   );
 
   const setLibraryTab = useMarcyStore((s) => s.setLibraryTab);
+  const libraryModePref = useMarcyStore((s) => s.libraryModePref);
+  const setLibraryModePref = useMarcyStore((s) => s.setLibraryModePref);
+  const openBooksHome = useMarcyStore((s) => s.openBooksHome);
   const openAlbum = useMarcyStore((s) => s.openAlbum);
   const openArtist = useMarcyStore((s) => s.openArtist);
   const openPlaylist = useMarcyStore((s) => s.openPlaylist);
@@ -169,6 +173,12 @@ export function LibraryPage() {
   const audiobooks = useMemo(
     () => tracks.filter((t) => t.mediaType === "audiobook"),
     [tracks]
+  );
+
+  const audiobookOnly = getEffectiveAudiobookOnly(
+    libraryModePref,
+    musicSongs.length,
+    audiobooks.length
   );
 
   const filteredSongs = useMemo(() => {
@@ -404,8 +414,8 @@ export function LibraryPage() {
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden">
-      {/* Header & Filter Chips (hidden inside drill-down views like Spotify) */}
-      {!isDrilldown && (
+      {/* Header & Filter Chips (hidden inside drill-down views and audiobook-only Folders) */}
+      {!isDrilldown && !(audiobookOnly && libraryTab === "folders") && (
         <header className="shrink-0 border-b border-[#2A1619] bg-black px-4 pt-4 pb-3 md:px-8 md:pt-6">
           <div className="flex items-center justify-between gap-3">
             <h1 className="text-2xl font-bold tracking-tight text-white">
@@ -1320,10 +1330,8 @@ export function LibraryPage() {
                   className="min-h-[38px] w-full rounded-full border border-[#2A1619] bg-[#110C0D] pl-8 pr-3 text-xs text-white placeholder-[#A1A1AA] outline-none focus:border-[#EF4444]"
                 />
               </div>
-              {/* Quirk: binds `audiobookSort` instead of `sortBy`, so choosing "album"
-                  sorts `filteredSongs` by album while displaying "Title A–Z" here. */}
               <select
-                value={audiobookSort}
+                value={sortBy}
                 onChange={(e) =>
                   setSortBy(
                     e.target.value as
@@ -1794,72 +1802,145 @@ export function LibraryPage() {
         </div>
       ) : (
         /* Folders & Storage Management */
-        <div className="flex-1 overflow-y-auto px-4 pt-4 pb-8 md:px-8 marcy-scroll space-y-5">
-          {/* Android-only runtime storage/notification permission prompt */}
-          {permissionsMissing && (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#EF4444]/50 bg-[#220E11] p-4">
-              <div className="flex items-start gap-3">
-                <ShieldAlert
-                  size={20}
-                  className="mt-0.5 shrink-0 text-[#F87171]"
-                />
-                <div>
-                  <div className="text-sm font-bold text-white">
-                    Android Permissions Needed
-                  </div>
-                  <p className="text-xs text-[#A1A1AA]">
-                    Grant audio storage & foreground notification access for car
-                    playback.
-                  </p>
-                </div>
-              </div>
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          {audiobookOnly && (
+            <div className="sticky top-0 z-10 flex shrink-0 items-center justify-between gap-2 border-b border-[#2A1619] bg-black/95 px-4 py-2.5 backdrop-blur-md md:px-8">
               <button
                 type="button"
-                onClick={() => void requestPermissions()}
-                className="min-h-[44px] rounded-xl bg-[#B91C1C] px-4 text-xs font-bold text-white hover:bg-[#991B1B]"
+                onClick={() => openBooksHome()}
+                className="flex min-h-[44px] items-center gap-2 rounded-xl px-2 text-sm font-semibold text-white transition hover:bg-[#110C0D]"
               >
-                Grant Permissions
+                <ArrowLeft size={18} />
+                <span>Back to Books</span>
+              </button>
+              <button
+                type="button"
+                disabled={scanning}
+                onClick={() => void rescanAll()}
+                className="flex min-h-[44px] items-center gap-1.5 rounded-full border border-[#2A1619] bg-[#110C0D] px-3.5 text-xs font-semibold text-white transition hover:bg-[#161012] disabled:opacity-50"
+              >
+                <RefreshCw
+                  size={14}
+                  className={scanning ? "animate-spin text-[#EF4444]" : ""}
+                />
+                <span>{scanning ? "Scanning..." : "Rescan"}</span>
               </button>
             </div>
           )}
+          <div className="flex-1 overflow-y-auto px-4 pt-4 pb-24 md:px-8 md:pb-8 marcy-scroll space-y-5">
+            {/* Android-only runtime storage/notification permission prompt */}
+            {permissionsMissing && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#EF4444]/50 bg-[#220E11] p-4">
+                <div className="flex items-start gap-3">
+                  <ShieldAlert
+                    size={20}
+                    className="mt-0.5 shrink-0 text-[#F87171]"
+                  />
+                  <div>
+                    <div className="text-sm font-bold text-white">
+                      Android Permissions Needed
+                    </div>
+                    <p className="text-xs text-[#A1A1AA]">
+                      Grant audio storage & foreground notification access for car
+                      playback.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void requestPermissions()}
+                  className="min-h-[44px] rounded-xl bg-[#B91C1C] px-4 text-xs font-bold text-white hover:bg-[#991B1B]"
+                >
+                  Grant Permissions
+                </button>
+              </div>
+            )}
 
-          <div className="flex flex-wrap gap-2.5">
-            <button
-              type="button"
-              onClick={() => void addFolder("music")}
-              className="flex min-h-[48px] items-center gap-2 rounded-xl bg-[#B91C1C] px-4 text-sm font-bold text-white transition hover:bg-[#991B1B]"
-            >
-              <FolderPlus size={17} />
-              <span>Add Music Folder</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => void addFolder("audiobook")}
-              className="flex min-h-[48px] items-center gap-2 rounded-xl border border-[#2A1619] bg-[#110C0D] px-4 text-sm font-semibold text-white transition hover:bg-[#161012]"
-            >
-              <BookOpen size={17} className="text-[#F87171]" />
-              <span>Add Audiobook Folder</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setSpotifyImportOpen(true)}
-              className="flex min-h-[48px] items-center gap-2 rounded-xl border border-[#2A1619] bg-[#110C0D] px-4 text-sm font-semibold text-white transition hover:bg-[#161012]"
-            >
-              <Download size={17} className="text-[#EF4444]" />
-              <span>Import from Spotify</span>
-            </button>
-            {/* Android-only MediaStore scanner import (alternative to SAF folder picking) */}
-            {isAndroid && (
+            <div className="flex flex-wrap gap-2.5">
               <button
                 type="button"
-                onClick={() => void importMediaStore()}
+                onClick={() => void addFolder("music")}
+                className="flex min-h-[48px] items-center gap-2 rounded-xl bg-[#B91C1C] px-4 text-sm font-bold text-white transition hover:bg-[#991B1B]"
+              >
+                <FolderPlus size={17} />
+                <span>Add Music Folder</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void addFolder("audiobook")}
                 className="flex min-h-[48px] items-center gap-2 rounded-xl border border-[#2A1619] bg-[#110C0D] px-4 text-sm font-semibold text-white transition hover:bg-[#161012]"
               >
-                <Smartphone size={17} className="text-[#F87171]" />
-                <span>Import MediaStore</span>
+                <BookOpen size={17} className="text-[#F87171]" />
+                <span>Add Audiobook Folder</span>
               </button>
-            )}
-          </div>
+              {!audiobookOnly && (
+                <button
+                  type="button"
+                  onClick={() => setSpotifyImportOpen(true)}
+                  className="flex min-h-[48px] items-center gap-2 rounded-xl border border-[#2A1619] bg-[#110C0D] px-4 text-sm font-semibold text-white transition hover:bg-[#161012]"
+                >
+                  <Download size={17} className="text-[#EF4444]" />
+                  <span>Import from Spotify</span>
+                </button>
+              )}
+              {/* Android-only MediaStore scanner import (alternative to SAF folder picking) */}
+              {isAndroid && (
+                <button
+                  type="button"
+                  onClick={() => void importMediaStore()}
+                  className="flex min-h-[48px] items-center gap-2 rounded-xl border border-[#2A1619] bg-[#110C0D] px-4 text-sm font-semibold text-white transition hover:bg-[#161012]"
+                >
+                  <Smartphone size={17} className="text-[#F87171]" />
+                  <span>Import MediaStore</span>
+                </button>
+              )}
+            </div>
+
+            <section className="rounded-2xl border border-[#2A1619] bg-[#110C0D] p-4 space-y-3">
+              <div>
+                <h2 className="text-sm font-bold text-white">Library Layout</h2>
+                <p className="mt-0.5 text-xs text-[#A1A1AA]">
+                  {libraryModePref === "auto"
+                    ? `Auto: currently showing ${
+                        audiobookOnly ? "Books Only" : "Music & Books"
+                      }.`
+                    : libraryModePref === "audiobooks-only"
+                      ? "Currently showing Books Only (music tabs and Spotify import hidden)."
+                      : "Currently showing Music & Books (all music tabs and playlists visible)."}
+                </p>
+              </div>
+              <div
+                role="radiogroup"
+                aria-label="Library Layout"
+                className="grid grid-cols-3 gap-1.5 rounded-xl border border-[#2A1619] bg-[#0B0708] p-1"
+              >
+                {(
+                  [
+                    { value: "auto", label: "Auto" },
+                    { value: "hybrid", label: "Music & Books" },
+                    { value: "audiobooks-only", label: "Books Only" },
+                  ] as { value: LibraryModePref; label: string }[]
+                ).map((opt) => {
+                  const active = libraryModePref === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      onClick={() => setLibraryModePref(opt.value)}
+                      className={`min-h-[44px] rounded-lg px-2 text-xs font-bold transition ${
+                        active
+                          ? "bg-[#B91C1C] text-white shadow-[0_2px_10px_rgba(185,28,28,0.35)]"
+                          : "text-[#A1A1AA] hover:bg-[#161012] hover:text-white"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
 
           <section className="space-y-2.5">
             <h2 className="text-sm font-semibold uppercase tracking-wider text-[#A1A1AA]">
@@ -2033,6 +2114,7 @@ export function LibraryPage() {
               <Activity size={15} className="text-[#EF4444]" />
               <span>View Audio & Car Control Event Log</span>
             </button>
+          </div>
           </div>
         </div>
       )}

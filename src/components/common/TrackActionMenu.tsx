@@ -34,6 +34,7 @@
 
 import { useRef, useState } from "react";
 import {
+  ArrowLeftRight,
   BookOpen,
   ChevronRight,
   Disc3,
@@ -110,6 +111,7 @@ function TrackActionMenuContent({
   const openArtist = useMarcyStore((s) => s.openArtist);
   const openAlbum = useMarcyStore((s) => s.openAlbum);
   const openChaptersForTrack = useMarcyStore((s) => s.openChaptersForTrack);
+  const setTrackMediaType = useMarcyStore((s) => s.setTrackMediaType);
   const setLyricsOpen = useMarcyStore((s) => s.setLyricsOpen);
   const setNowPlayingOpen = useMarcyStore((s) => s.setNowPlayingOpen);
 
@@ -391,6 +393,18 @@ function TrackActionMenuContent({
 
           <button
             type="button"
+            onClick={() => {
+              void setTrackMediaType(track.id, isBook ? "music" : "audiobook");
+              closeTrackActionMenu();
+            }}
+            className="flex min-h-[48px] w-full items-center gap-3 rounded-xl px-3 text-left text-sm font-medium text-white transition hover:bg-[#161012]"
+          >
+            <ArrowLeftRight size={18} className="text-[#A1A1AA]" />
+            <span>{isBook ? "Move to Music" : "Move to Audiobooks"}</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setShowDetails((v) => !v)}
             className="flex min-h-[48px] w-full items-center justify-between gap-3 rounded-xl px-3 text-left text-sm font-medium text-white transition hover:bg-[#161012]"
             aria-expanded={showDetails}
@@ -425,6 +439,18 @@ function TrackActionMenuContent({
                 <span className="font-semibold text-white">Type: </span>
                 <span className="capitalize">{track.mediaType}</span>
               </div>
+              {track.series !== null && track.series.trim() !== "" && (
+                <div>
+                  <span className="font-semibold text-white">Series: </span>
+                  <span>{track.series}</span>
+                </div>
+              )}
+              {track.seriesIndex !== null && (
+                <div>
+                  <span className="font-semibold text-white">Book: </span>
+                  <span className="tabular-nums">#{track.seriesIndex}</span>
+                </div>
+              )}
               <div className="break-all">
                 <span className="font-semibold text-white">Location: </span>
                 <span>{track.uri}</span>
