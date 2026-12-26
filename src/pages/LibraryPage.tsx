@@ -19,7 +19,8 @@
  *   kept in sync with `playlistListRef.offsetTop` via `ResizeObserver` and
  *   subtracted from each row's `translateY`.
  * - Filter text (`filterQuery`) and sort mode (`sortBy`) are shared across
- *   tabs and clamped per tab (`albumSort`, `artistSort`, `audiobookSort`).
+ *   music tabs and clamped per tab (`albumSort`, `artistSort`). Audiobook
+ *   filtering, sorting, and sub-tabs live in `AudiobookLibraryView`.
  * - Android-only features (MediaStore import, runtime storage/notification
  *   permission banner, battery optimization reliability card) are gated by
  *   `isAndroid`; Spotify playlist resync is gated by `!isAndroid`.
@@ -35,6 +36,7 @@ import {
   Camera,
   CheckCircle2,
   Download,
+  Folder,
   FolderPlus,
   Heart,
   ListEnd,
@@ -52,17 +54,19 @@ import {
 } from "lucide-react";
 import { PlaylistCoverGrid } from "../components/common/PlaylistCoverGrid";
 import { TrackArtwork } from "../components/common/TrackArtwork";
+import { AudiobookAuthorView } from "../components/library/AudiobookAuthorView";
+import { AudiobookLibraryView } from "../components/library/AudiobookLibraryView";
+import { SeriesDetailView } from "../components/library/SeriesDetailView";
 import { UserPlaylistView } from "../components/library/UserPlaylistView";
 import { type LibraryTab, useMarcyStore } from "../store/useMarcyStore";
 import {
   type LibraryModePref,
   getEffectiveAudiobookOnly,
 } from "../utils/audiobooks";
-import { formatChapterNum, pluralize } from "../utils/chapters";
+import { pluralize } from "../utils/chapters";
 import {
   formatLongDuration,
   formatRelativeDate,
-  formatSpeed,
   formatTime,
 } from "../utils/format";
 import { deriveFolderPlaylists } from "../utils/playlists";
@@ -93,6 +97,10 @@ export function LibraryPage() {
   );
   const selectedUserPlaylistId = useMarcyStore((s) => s.selectedUserPlaylistId);
   const selectedLikedSongs = useMarcyStore((s) => s.selectedLikedSongs);
+  const selectedSeries = useMarcyStore((s) => s.selectedSeries);
+  const selectedAudiobookAuthor = useMarcyStore(
+    (s) => s.selectedAudiobookAuthor
+  );
 
   const tracks = useMarcyStore((s) => s.tracks);
   const albums = useMarcyStore((s) => s.albums);
@@ -101,7 +109,6 @@ export function LibraryPage() {
   const spotifyImports = useMarcyStore((s) => s.spotifyImports);
   const userPlaylists = useMarcyStore((s) => s.userPlaylists);
   const favoriteTrackIds = useMarcyStore((s) => s.favoriteTrackIds);
-  const recentBooks = useMarcyStore((s) => s.recentBooks);
   const permissions = useMarcyStore((s) => s.permissions);
   const isAndroid = useMarcyStore((s) => s.isAndroid);
   const scanning = useMarcyStore((s) => s.scanning);
@@ -123,11 +130,9 @@ export function LibraryPage() {
   const clearDrilldown = useMarcyStore((s) => s.clearDrilldown);
   const playContext = useMarcyStore((s) => s.playContext);
   const shuffleContext = useMarcyStore((s) => s.shuffleContext);
-  const playAudiobook = useMarcyStore((s) => s.playAudiobook);
   const enqueueNext = useMarcyStore((s) => s.enqueueNext);
   const enqueueEnd = useMarcyStore((s) => s.enqueueEnd);
   const openTrackActionMenu = useMarcyStore((s) => s.openTrackActionMenu);
-  const openChaptersForTrack = useMarcyStore((s) => s.openChaptersForTrack);
 
   const addFolder = useMarcyStore((s) => s.addFolder);
   const toggleFolderKind = useMarcyStore((s) => s.toggleFolderKind);
@@ -214,7 +219,6 @@ export function LibraryPage() {
   const albumSort =
     sortBy === "artist" || sortBy === "duration" ? sortBy : "title";
   const artistSort = sortBy === "duration" ? "duration" : "title";
-  const audiobookSort = sortBy === "album" ? "title" : sortBy;
 
   const filteredAlbums = useMemo(() => {
     const q = filterQuery.trim().toLowerCase();
@@ -247,27 +251,6 @@ export function LibraryPage() {
     );
     return list;
   }, [artists, filterQuery, artistSort]);
-
-  const filteredAudiobooks = useMemo(() => {
-    const q = filterQuery.trim().toLowerCase();
-    const list = q
-      ? audiobooks.filter(
-          (b) =>
-            b.title.toLowerCase().includes(q) ||
-            b.artist.toLowerCase().includes(q)
-        )
-      : [...audiobooks];
-    list.sort((a, b) =>
-      audiobookSort === "artist"
-        ? a.artist.localeCompare(b.artist) || a.title.localeCompare(b.title)
-        : audiobookSort === "duration"
-          ? b.durationMs - a.durationMs || a.title.localeCompare(b.title)
-          : audiobookSort === "recent"
-            ? b.mtime - a.mtime || b.id - a.id
-            : a.title.localeCompare(b.title)
-    );
-    return list;
-  }, [audiobooks, filterQuery, audiobookSort]);
 
   const folderPlaylists = useMemo(
     () => deriveFolderPlaylists(folders, tracks),
@@ -310,14 +293,6 @@ export function LibraryPage() {
   const selectedPlaylistSpotify = selectedPlaylist
     ? spotifyImportByFolderId.get(selectedPlaylist.folder.id) ?? null
     : null;
-
-  const progressByBookId = useMemo(() => {
-    const map = new Map<number, (typeof recentBooks)[number]["progress"]>();
-    for (const item of recentBooks) {
-      map.set(item.track.id, item.progress);
-    }
-    return map;
-  }, [recentBooks]);
 
   const albumTracks = useMemo(() => {
     if (!selectedAlbum) return [];
@@ -403,62 +378,100 @@ export function LibraryPage() {
     permissions &&
     (!permissions.audioGranted || !permissions.notificationsGranted);
 
-  // Any active detail view suppresses the top "Your Library" header & chips.
+  // Any active detail view suppresses the top Library/Books header & chips.
   const isDrilldown = Boolean(
     selectedPlaylist ||
       selectedUserPlaylist ||
       selectedLikedSongs ||
       selectedAlbum ||
-      selectedArtist
+      selectedArtist ||
+      selectedSeries ||
+      selectedAudiobookAuthor
   );
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden">
       {/* Header & Filter Chips (hidden inside drill-down views and audiobook-only Folders) */}
       {!isDrilldown && !(audiobookOnly && libraryTab === "folders") && (
-        <header className="shrink-0 border-b border-[#2A1619] bg-black px-4 pt-4 pb-3 md:px-8 md:pt-6">
-          <div className="flex items-center justify-between gap-3">
-            <h1 className="text-2xl font-bold tracking-tight text-white">
-              Your Library
-            </h1>
-            <button
-              type="button"
-              disabled={scanning}
-              onClick={() => void rescanAll()}
-              className="flex min-h-[42px] items-center gap-1.5 rounded-full border border-[#2A1619] bg-[#110C0D] px-3.5 text-xs font-semibold text-white transition hover:bg-[#161012] disabled:opacity-50"
-            >
-              <RefreshCw
-                size={14}
-                className={scanning ? "animate-spin text-[#EF4444]" : ""}
-              />
-              <span>{scanning ? "Scanning..." : "Rescan"}</span>
-            </button>
-          </div>
-
-          <div className="mt-3 flex gap-2 overflow-x-auto pb-0.5 no-scrollbar">
-            {CHIPS.map((chip) => {
-              const active = libraryTab === chip.id;
-              return (
+        audiobookOnly ? (
+          <header className="shrink-0 bg-black px-4 pt-4 pb-2 md:px-8 md:pt-6">
+            <div className="flex items-center justify-between gap-3">
+              <h1 className="text-2xl font-bold tracking-tight text-white">
+                Your Books
+              </h1>
+              <div className="flex shrink-0 items-center gap-2">
                 <button
-                  key={chip.id}
                   type="button"
-                  onClick={() => setLibraryTab(chip.id)}
-                  className={`min-h-[42px] shrink-0 rounded-full px-4 text-xs font-bold transition ${
-                    active
-                      ? "bg-[#B91C1C] text-white shadow-[0_4px_16px_rgba(185,28,28,0.4)]"
-                      : "border border-[#2A1619] bg-[#110C0D] text-[#A1A1AA] hover:bg-[#161012] hover:text-white"
-                  }`}
+                  onClick={() => setLibraryTab("folders")}
+                  className="flex min-h-[44px] items-center gap-1.5 rounded-full border border-[#2A1619] bg-[#110C0D] px-3.5 text-xs font-semibold text-white transition hover:bg-[#161012]"
                 >
-                  {chip.label}
+                  <Folder size={14} className="text-[#F87171]" />
+                  <span>Folders</span>
                 </button>
-              );
-            })}
-          </div>
-        </header>
+                <button
+                  type="button"
+                  disabled={scanning}
+                  onClick={() => void rescanAll()}
+                  className="flex min-h-[44px] items-center gap-1.5 rounded-full border border-[#2A1619] bg-[#110C0D] px-3.5 text-xs font-semibold text-white transition hover:bg-[#161012] disabled:opacity-50"
+                >
+                  <RefreshCw
+                    size={14}
+                    className={scanning ? "animate-spin text-[#EF4444]" : ""}
+                  />
+                  <span>{scanning ? "Scanning..." : "Rescan"}</span>
+                </button>
+              </div>
+            </div>
+          </header>
+        ) : (
+          <header className="shrink-0 border-b border-[#2A1619] bg-black px-4 pt-4 pb-3 md:px-8 md:pt-6">
+            <div className="flex items-center justify-between gap-3">
+              <h1 className="text-2xl font-bold tracking-tight text-white">
+                Your Library
+              </h1>
+              <button
+                type="button"
+                disabled={scanning}
+                onClick={() => void rescanAll()}
+                className="flex min-h-[44px] items-center gap-1.5 rounded-full border border-[#2A1619] bg-[#110C0D] px-3.5 text-xs font-semibold text-white transition hover:bg-[#161012] disabled:opacity-50"
+              >
+                <RefreshCw
+                  size={14}
+                  className={scanning ? "animate-spin text-[#EF4444]" : ""}
+                />
+                <span>{scanning ? "Scanning..." : "Rescan"}</span>
+              </button>
+            </div>
+
+            <div className="mt-3 flex gap-2 overflow-x-auto pb-0.5 no-scrollbar">
+              {CHIPS.map((chip) => {
+                const active = libraryTab === chip.id;
+                return (
+                  <button
+                    key={chip.id}
+                    type="button"
+                    onClick={() => setLibraryTab(chip.id)}
+                    className={`min-h-[44px] shrink-0 rounded-full px-4 text-xs font-bold transition ${
+                      active
+                        ? "bg-[#B91C1C] text-white shadow-[0_4px_16px_rgba(185,28,28,0.4)]"
+                        : "border border-[#2A1619] bg-[#110C0D] text-[#A1A1AA] hover:bg-[#161012] hover:text-white"
+                    }`}
+                  >
+                    {chip.label}
+                  </button>
+                );
+              })}
+            </div>
+          </header>
+        )
       )}
 
-      {/* Folder Playlist Detail Drill-down (Spotify-Faithful Full-Screen + Virtualized) */}
-      {selectedUserPlaylist ? (
+      {/* Drill-down views */}
+      {selectedSeries ? (
+        <SeriesDetailView seriesName={selectedSeries} />
+      ) : selectedAudiobookAuthor ? (
+        <AudiobookAuthorView authorName={selectedAudiobookAuthor} />
+      ) : selectedUserPlaylist ? (
         <UserPlaylistView playlist={selectedUserPlaylist} />
       ) : selectedLikedSongs ? (
         <div className="relative min-h-0 flex-1 overflow-y-auto bg-black marcy-scroll">
@@ -1122,6 +1135,10 @@ export function LibraryPage() {
             </div>
           </section>
         </div>
+      ) : (audiobookOnly && libraryTab !== "folders") ||
+        libraryTab === "audiobooks" ? (
+        /* Upgraded Audiobook Library (Screens 2, 3, and 5) */
+        <AudiobookLibraryView />
       ) : libraryTab === "playlists" ? (
         /* Playlists Grid: Liked Songs + Custom Playlists + Folder Playlists */
         <div className="flex-1 overflow-y-auto px-4 pt-4 pb-24 md:px-8 md:pb-8 marcy-scroll space-y-5">
@@ -1642,161 +1659,6 @@ export function LibraryPage() {
                   </div>
                 </button>
               ))}
-            </div>
-          )}
-        </div>
-      ) : libraryTab === "audiobooks" ? (
-        /* Audiobooks List */
-        <div className="flex-1 overflow-y-auto px-4 pt-4 pb-24 md:px-8 md:pb-8 marcy-scroll space-y-4">
-          {audiobooks.length > 0 && (
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative min-w-[160px] max-w-xs flex-1">
-                <FilterIcon
-                  size={14}
-                  className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[#A1A1AA]"
-                />
-                <input
-                  type="text"
-                  value={filterQuery}
-                  onChange={(e) => setFilterQuery(e.target.value)}
-                  placeholder="Filter audiobooks..."
-                  aria-label="Filter audiobooks"
-                  className="min-h-[38px] w-full rounded-full border border-[#2A1619] bg-[#110C0D] pl-8 pr-3 text-xs text-white placeholder-[#A1A1AA] outline-none focus:border-[#EF4444]"
-                />
-              </div>
-              <select
-                value={audiobookSort}
-                onChange={(e) =>
-                  setSortBy(
-                    e.target.value as
-                      | "title"
-                      | "artist"
-                      | "album"
-                      | "duration"
-                      | "recent"
-                  )
-                }
-                aria-label="Sort audiobooks"
-                className="min-h-[38px] rounded-full border border-[#2A1619] bg-[#110C0D] px-3 text-xs font-semibold text-white outline-none focus:border-[#EF4444]"
-              >
-                <option value="title">Title A–Z</option>
-                <option value="artist">Author</option>
-                <option value="duration">Duration</option>
-                <option value="recent">Recently Added</option>
-              </select>
-            </div>
-          )}
-          {filteredAudiobooks.length === 0 ? (
-            <div className="rounded-2xl border border-[#2A1619] bg-[#110C0D] p-6 text-center">
-              <div className="text-sm font-semibold text-white">
-                {filterQuery.trim()
-                  ? `No audiobooks match "${filterQuery}".`
-                  : "No audiobooks yet"}
-              </div>
-              {!filterQuery.trim() && (
-                <p className="mt-1 text-xs text-[#A1A1AA]">
-                  Add an Audiobook folder in the Folders tab to scan `.m4b` /
-                  `.m4a` books and chapters.
-                </p>
-              )}
-            </div>
-          ) : (
-            <div className="grid gap-3.5 md:grid-cols-2">
-              {filteredAudiobooks.map((book) => {
-                const prog = progressByBookId.get(book.id);
-                const pct =
-                  prog && book.durationMs > 0
-                    ? Math.min(
-                        100,
-                        Math.round((prog.positionMs / book.durationMs) * 100)
-                      )
-                    : 0;
-                const isCurrent = currentUri === book.uri;
-                return (
-                  <div
-                    key={book.id}
-                    className="rounded-2xl border border-[#2A1619] bg-[#110C0D] p-4 transition hover:bg-[#161012]"
-                  >
-                    <div className="flex items-start gap-3.5">
-                      <TrackArtwork
-                        artHash={book.artHash}
-                        mediaType="audiobook"
-                        className="h-20 w-20"
-                        iconSize={28}
-                        rounded="xl"
-                        isPlaying={isCurrent}
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="line-clamp-2 text-base font-bold text-white leading-snug">
-                          {book.title}
-                        </div>
-                        <div className="mt-0.5 truncate text-xs text-[#A1A1AA]">
-                          {book.artist}
-                        </div>
-                        <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-[#A1A1AA]">
-                          <span>{pluralize(book.chapterCount, "chapter")}</span>
-                          <span>·</span>
-                          <span>{formatLongDuration(book.durationMs)}</span>
-                          {prog && (
-                            <span className="rounded bg-[#991B1B]/30 px-1.5 py-0.5 font-semibold text-[#F87171]">
-                              {formatSpeed(prog.playbackSpeed)}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-
-                    {prog && (
-                      <div className="mt-3">
-                        <div className="mb-1 flex justify-between text-[11px] text-[#A1A1AA]">
-                          <span>Ch. {formatChapterNum(prog.chapterIndex)}</span>
-                          <span>{pct}%</span>
-                        </div>
-                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
-                          <div
-                            className="h-full rounded-full bg-gradient-to-r from-[#991B1B] to-[#EF4444]"
-                            style={{ width: `${pct}%` }}
-                          />
-                        </div>
-                      </div>
-                    )}
-
-                    <div className="mt-3.5 flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void playAudiobook(book, prog?.positionMs)
-                        }
-                        className="flex min-h-[46px] flex-1 items-center justify-center gap-2 rounded-xl bg-[#B91C1C] px-4 text-xs font-bold text-white transition hover:bg-[#991B1B]"
-                      >
-                        <Play size={15} className="fill-white" />
-                        <span>
-                          {prog
-                            ? `Resume (${formatTime(prog.positionMs)})`
-                            : "Listen"}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => openChaptersForTrack(book)}
-                        className="flex min-h-[46px] items-center gap-1.5 rounded-xl border border-[#2A1619] bg-[#161012] px-3.5 text-xs font-semibold text-white transition hover:bg-[#24181B]"
-                      >
-                        <BookOpen size={15} className="text-[#F87171]" />
-                        <span>Chapters</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => openTrackActionMenu(book)}
-                        className="flex h-[46px] w-[46px] shrink-0 items-center justify-center rounded-xl border border-[#2A1619] bg-[#161012] text-[#A1A1AA] transition hover:bg-[#24181B] hover:text-white"
-                        aria-label={`More options for ${book.title}`}
-                        title="More options"
-                      >
-                        <MoreHorizontal size={18} />
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
             </div>
           )}
         </div>
