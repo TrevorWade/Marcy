@@ -1,6 +1,6 @@
 [package]
 name = "marcy"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local-first music and audiobook player"
 authors = ["Marcy"]
 edition = "2021"
