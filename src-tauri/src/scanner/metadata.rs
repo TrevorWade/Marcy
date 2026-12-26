@@ -130,11 +130,36 @@ fn is_generic_parent_dir(cleaned_dir: &str) -> bool {
     norm.is_empty() || GENERIC_PARENT_DIRS.contains(&norm.as_str())
 }
 
+/// Recognizes ASCII colon and common filesystem-safe Unicode colon lookalikes
+/// (`꞉` U+A789 modifier letter colon, `：` U+FF1A fullwidth colon, `∶` U+2236 ratio, `˸` U+02F8).
+fn is_colon_char(c: char) -> bool {
+    matches!(c, ':' | '\u{A789}' | '\u{FF1A}' | '\u{2236}' | '\u{02F8}')
+}
+
+/// Strips a trailing hyphen-wrapped Audible ASIN tag such as `"-B0DK282SYV-"` or `"[B0DK282SYV]"`.
+fn strip_trailing_asin_tag(s: &str) -> &str {
+    let t = s.trim();
+    for (open, close) in [('-', '-'), ('[', ']'), ('(', ')')] {
+        if let Some(without_close) = t.strip_suffix(close) {
+            if let Some(open_pos) = without_close.rfind(open) {
+                let candidate = &without_close[open_pos + open.len_utf8()..];
+                if candidate.len() == 10
+                    && candidate.starts_with("B0")
+                    && candidate.bytes().all(|b| b.is_ascii_alphanumeric())
+                {
+                    return without_close[..open_pos].trim();
+                }
+            }
+        }
+    }
+    t
+}
+
 /// Collapses internal whitespace runs and trims surrounding delimiter punctuation.
 fn clean_segment(s: &str) -> String {
     let trimmed = s
         .trim()
-        .trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '-' | '–' | '—' | '|'))
+        .trim_matches(|c: char| is_colon_char(c) || matches!(c, ',' | ';' | '-' | '–' | '—' | '|'))
         .trim();
     let mut out = String::with_capacity(trimmed.len());
     let mut prev_space = false;
@@ -204,7 +229,8 @@ fn strip_release_tags(input: &str) -> (String, Option<String>) {
         }
     }
     out.push_str(rest);
-    (clean_segment(&out), subtitle)
+    let cleaned = strip_trailing_asin_tag(&out);
+    (clean_segment(cleaned), subtitle)
 }
 
 /// Splits trailing marketing taglines (`A LitRPG...`, `A Novel`, `Unabridged`, etc.).
@@ -231,7 +257,7 @@ fn split_tagline(input: &str) -> (String, Option<String>) {
                 let idx = search_from + rel;
                 let before_ok = idx > 0
                     && trimmed[..idx].chars().last().is_some_and(|c| {
-                        c.is_whitespace() || matches!(c, ':' | '-' | '–' | '—' | ',' | '|')
+                        c.is_whitespace() || is_colon_char(c) || matches!(c, '-' | '–' | '—' | ',' | '|')
                     });
                 let after_idx = idx + phrase.len();
                 let is_prefix_genre =
@@ -239,7 +265,7 @@ fn split_tagline(input: &str) -> (String, Option<String>) {
                 let after_ok = is_prefix_genre
                     || after_idx == lower.len()
                     || lower[after_idx..].chars().next().is_some_and(|c| {
-                        c.is_whitespace() || matches!(c, ',' | ':' | '-' | '–' | '—' | '.')
+                        c.is_whitespace() || is_colon_char(c) || matches!(c, ',' | '-' | '–' | '—' | '.')
                     });
                 if before_ok && after_ok {
                     // For "a novel" / "unabridged" / "abridged", only split when at the end or separated.
@@ -269,7 +295,7 @@ fn split_tagline(input: &str) -> (String, Option<String>) {
             continue;
         }
         let prev = chars[ci - 1].1;
-        if !(prev.is_whitespace() || matches!(prev, ':' | '-' | '–' | '—' | ',' | '|')) {
+        if !(prev.is_whitespace() || is_colon_char(prev) || matches!(prev, '-' | '–' | '—' | ',' | '|')) {
             continue;
         }
         if !ch.is_ascii() {
@@ -288,7 +314,7 @@ fn split_tagline(input: &str) -> (String, Option<String>) {
                 let after_ok = is_prefix_genre
                     || tail.len() == phrase.len()
                     || tail[phrase.len()..].chars().next().is_some_and(|c| {
-                        c.is_whitespace() || matches!(c, ',' | ':' | '-' | '–' | '—' | '.')
+                        c.is_whitespace() || is_colon_char(c) || matches!(c, ',' | '-' | '–' | '—' | '.')
                     });
                 if after_ok {
                     let base = clean_segment(&trimmed[..byte_idx]);
@@ -455,8 +481,8 @@ fn find_inline_marker(text: &str) -> Option<(usize, usize, f64)> {
 fn split_last_major_delimiter(s: &str) -> Option<(String, String)> {
     let mut best: Option<(usize, usize)> = None;
     for (idx, ch) in s.char_indices() {
-        if ch == ':' {
-            best = Some((idx, 1));
+        if is_colon_char(ch) {
+            best = Some((idx, ch.len_utf8()));
         } else if matches!(ch, '-' | '–' | '—') {
             let prev_ws = idx > 0 && s[..idx].chars().last().is_some_and(|c| c.is_whitespace());
             let next_idx = idx + ch.len_utf8();
@@ -915,7 +941,7 @@ pub fn reconcile_folder_series(tracks: &mut [NewTrackInput]) {
                     let has_boundary = rest
                         .chars()
                         .next()
-                        .is_some_and(|c| c.is_whitespace() || matches!(c, ':' | '-' | '–' | '—' | ','));
+                        .is_some_and(|c| c.is_whitespace() || is_colon_char(c) || matches!(c, '-' | '–' | '—' | ','));
                     let is_folder_derived =
                         curr_lower == dir_lower || curr_lower == dir_base_lower;
                     let (_, rest_tagline) = split_tagline(curr_trimmed);
@@ -1451,5 +1477,63 @@ mod tests {
         reconcile_folder_series(&mut tracks);
         assert_eq!(tracks[0].series.as_deref(), Some("Dungeon Crawler Carl"));
         assert_eq!(tracks[1].series.as_deref(), Some("Dungeon Crawler Carl"));
+    }
+
+    #[test]
+    fn real_device_dcc_folder_with_unicode_colon_and_trailing_asin() {
+        let parent = Some("Dungeon Crawler Carl A LitRPGGamelit Adventure");
+        let files = [
+            "1 Dungeon Crawler Carl.m4b.mp4",
+            "2 Carl's Doomsday Scenario.m4b.mp4",
+            "3 The Dungeon Anarchist's Cookbook.m4b.mp4",
+            "4 The Gate of the Feral Gods.m4b.mp4",
+            "5 The Butcher's Masquerade.m4a",
+            "6 The Eye of the Bedlam Bride.m4b.mp4",
+            "This Inevitable Ruin\u{A789} Dungeon Crawler Carl, Book 7 -B0DK282SYV-.m4b.mp4",
+        ];
+        let chapters = vec![NewChapterInput {
+            index: 0,
+            title: "Opening Credits".to_string(),
+            start_ms: 0,
+            end_ms: 15_000,
+        }];
+
+        let mut tracks: Vec<NewTrackInput> = files
+            .iter()
+            .map(|file_name| {
+                let meta = clean_audiobook_metadata(
+                    "Opening Credits",
+                    "Dungeon Crawler Carl",
+                    "Matt Dinniman",
+                    "Matt Dinniman",
+                    file_name,
+                    parent,
+                    &chapters,
+                    None,
+                    None,
+                    None,
+                    6,
+                );
+                make_track_input(file_name, parent, &meta)
+            })
+            .collect();
+
+        reconcile_folder_series(&mut tracks);
+
+        for (i, t) in tracks.iter().enumerate() {
+            assert_eq!(
+                t.series.as_deref(),
+                Some("Dungeon Crawler Carl"),
+                "file {} had wrong series",
+                files[i]
+            );
+            assert_eq!(
+                t.series_index,
+                Some((i + 1) as f64),
+                "file {} had wrong index",
+                files[i]
+            );
+        }
+        assert_eq!(tracks[6].title, "This Inevitable Ruin");
     }
 }
