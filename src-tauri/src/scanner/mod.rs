@@ -10,14 +10,17 @@
 //!   `marcy://library-updated` (every 20 updated tracks and once at completion).
 //!
 //! ## Incremental scan invariants
-//! - A file is skipped unchanged **only** when all four fingerprint fields match the
-//!   DB row: `(mtime_ms, size_bytes, expected_media_type, lrc_uri)` (MediaStore skips
-//!   the `lrc_uri` check). Changing a folder's [`FolderKind`] therefore forces
-//!   reclassification instead of silently skipping unchanged files.
+//! - A file is skipped unchanged **only** when all five fingerprint fields match the
+//!   DB row: `(mtime_ms, size_bytes, lrc_uri, scanned_folder_kind, metadata_version)`
+//!   (MediaStore skips the `lrc_uri` check). Changing a folder's [`FolderKind`] or
+//!   bumping `CURRENT_METADATA_VERSION` therefore forces reclassification and re-parsing
+//!   instead of silently skipping unchanged files.
 //! - After scanning, `delete_missing_folder_tracks` prunes DB rows absent from
-//!   `active_uris` and `rebuild_search_index` refreshes FTS5.
+//!   `active_uris`, sibling audiobook series names are reconciled per `parent_dir`, and
+//!   `rebuild_search_index` refreshes FTS5.
 
 pub mod art;
+pub mod metadata;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -36,29 +39,50 @@ use walkdir::WalkDir;
 use crate::audio::MediaType;
 use crate::db::{
     classify_media_type, Database, FolderKind, NewChapterInput, NewTrackInput, ScanProgressEvent,
-    ScanSummary,
+    ScanSummary, CURRENT_METADATA_VERSION,
 };
 
 pub use art::ArtCache;
+use metadata::{
+    clean_audiobook_metadata, is_m4b_file, reconcile_folder_series, resolve_audiobook_media_type,
+    strip_audio_extensions, AudioSignals,
+};
 
 /// Audio file extensions indexed during desktop directory walks (lowercased).
-const SUPPORTED_EXTS: &[&str] = &["mp3", "flac", "ogg", "wav", "m4a", "m4b", "mp4"];
+/// `.opus` is intentionally excluded on desktop because `symphonia` 0.5 has no Opus decoder enabled.
+const SUPPORTED_EXTS: &[&str] = &["mp3", "flac", "ogg", "wav", "m4a", "m4b", "mp4", "aac"];
 
 /// Derives a fallback display title from a filename, collapsing double `.m4b.mp4`
 /// audiobook extensions (e.g. `"Dune.m4b.mp4"` -> `"Dune"`).
 fn clean_fallback_title(file_name: &str) -> String {
-    let stem = Path::new(file_name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(file_name);
-    if file_name.to_ascii_lowercase().ends_with(".m4b.mp4") {
-        stem.strip_suffix(".m4b")
-            .or_else(|| stem.strip_suffix(".M4B"))
-            .unwrap_or(stem)
-            .to_string()
-    } else {
-        stem.to_string()
+    strip_audio_extensions(file_name).to_string()
+}
+
+fn parse_series_index_str(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
     }
+    // Handle fraction-like tags such as "3/7" by taking the leading part.
+    let head = trimmed.split('/').next().unwrap_or(trimmed).trim();
+    head.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn is_lofty_series_key(key: &ItemKey) -> bool {
+    matches!(key, ItemKey::Unknown(name) if {
+        let upper = name.to_ascii_uppercase();
+        upper == "SERIES" || upper == "TXXX:SERIES" || upper == "ALBUM_SORT_SERIES"
+    })
+}
+
+fn is_lofty_series_part_key(key: &ItemKey) -> bool {
+    matches!(key, ItemKey::Unknown(name) if {
+        let upper = name.to_ascii_uppercase();
+        upper == "SERIES-PART"
+            || upper == "SERIES_PART"
+            || upper == "TXXX:SERIES-PART"
+            || upper == "TXXX:SERIES_PART"
+    })
 }
 
 /// Metadata and chapter markers extracted from a single audio file stream.
@@ -75,6 +99,10 @@ pub struct ParsedAudioMeta {
     /// Content-addressed key stored in [`ArtCache`] (see [`crate::scanner::art`]).
     pub art_hash: Option<String>,
     pub chapters: Vec<NewChapterInput>,
+    pub genre: Option<String>,
+    pub mp4_media_type_is_audiobook: bool,
+    pub tag_series: Option<String>,
+    pub tag_series_index: Option<f64>,
 }
 
 /// Probes tags, cover art, duration, and MP4 chapters from any seekable reader.
@@ -111,6 +139,10 @@ pub fn parse_audio_stream<R: Read + Seek>(
     let mut disc_no: Option<u32> = None;
     let mut duration_ms: u64 = 0;
     let mut art_hash: Option<String> = None;
+    let mut genre: Option<String> = None;
+    let mut mp4_media_type_is_audiobook = false;
+    let mut tag_series: Option<String> = None;
+    let mut tag_series_index: Option<f64> = None;
 
     let _ = reader.seek(SeekFrom::Start(0));
     let probed = match Probe::new(&mut reader).guess_file_type() {
@@ -142,6 +174,32 @@ pub fn parse_audio_stream<R: Read + Seek>(
                 }
                 track_no = tag.track();
                 disc_no = tag.disk();
+                genre = tag
+                    .genre()
+                    .map(|g| g.into_owned())
+                    .or_else(|| tag.get_string(&ItemKey::Genre).map(str::to_string))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+
+                tag_series = tag
+                    .items()
+                    .find(|item| is_lofty_series_key(item.key()))
+                    .and_then(|item| item.value().text())
+                    .or_else(|| tag.get_string(&ItemKey::Movement))
+                    .or_else(|| tag.get_string(&ItemKey::ContentGroup))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+
+                tag_series_index = tag
+                    .items()
+                    .find(|item| is_lofty_series_part_key(item.key()))
+                    .and_then(|item| item.value().text())
+                    .and_then(parse_series_index_str)
+                    .or_else(|| {
+                        tag.get_string(&ItemKey::MovementNumber)
+                            .and_then(parse_series_index_str)
+                    });
 
                 let pic = tag
                     .pictures()
@@ -180,6 +238,47 @@ pub fn parse_audio_stream<R: Read + Seek>(
                     album = al.trim().to_string();
                 }
             }
+            if matches!(mp4_tag.media_type(), Some(mp4ameta::MediaType::AudioBook)) {
+                mp4_media_type_is_audiobook = true;
+            }
+            if genre.is_none() {
+                genre = mp4_tag
+                    .genre()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+            }
+            if tag_series.is_none() {
+                let series_id =
+                    mp4ameta::FreeformIdent::new_static(mp4ameta::ident::APPLE_ITUNES_MEAN, "SERIES");
+                let series_id_lower =
+                    mp4ameta::FreeformIdent::new_static(mp4ameta::ident::APPLE_ITUNES_MEAN, "series");
+                tag_series = mp4_tag
+                    .strings_of(&series_id)
+                    .next()
+                    .or_else(|| mp4_tag.strings_of(&series_id_lower).next())
+                    .or_else(|| mp4_tag.movement())
+                    .or_else(|| mp4_tag.grouping())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+            }
+            if tag_series_index.is_none() {
+                let part_id = mp4ameta::FreeformIdent::new_static(
+                    mp4ameta::ident::APPLE_ITUNES_MEAN,
+                    "SERIES-PART",
+                );
+                let part_id_lower = mp4ameta::FreeformIdent::new_static(
+                    mp4ameta::ident::APPLE_ITUNES_MEAN,
+                    "series-part",
+                );
+                tag_series_index = mp4_tag
+                    .strings_of(&part_id)
+                    .next()
+                    .or_else(|| mp4_tag.strings_of(&part_id_lower).next())
+                    .and_then(parse_series_index_str)
+                    .or_else(|| mp4_tag.movement_index().filter(|&n| n > 0).map(f64::from));
+            }
 
             let mut raw_chapters: Vec<(u64, String)> = mp4_tag
                 .chapter_track()
@@ -214,7 +313,142 @@ pub fn parse_audio_stream<R: Read + Seek>(
         duration_ms,
         art_hash,
         chapters,
+        genre,
+        mp4_media_type_is_audiobook,
+        tag_series,
+        tag_series_index,
     }
+}
+
+/// Applies multi-signal audiobook detection and (for audiobooks) title rescue, series
+/// extraction, and tagline splitting.
+struct ResolvedTrackMeta {
+    media_type: MediaType,
+    title: String,
+    subtitle: Option<String>,
+    series: Option<String>,
+    series_index: Option<f64>,
+}
+
+fn resolve_track_metadata(
+    parsed: &ParsedAudioMeta,
+    folder_kind: FolderKind,
+    file_name: &str,
+    parent_dir: Option<&str>,
+    is_mediastore_audiobook: bool,
+    sibling_audiobook_count: usize,
+) -> ResolvedTrackMeta {
+    let media_type = resolve_audiobook_media_type(&AudioSignals {
+        folder_kind,
+        file_name: file_name.to_string(),
+        parent_dir: parent_dir.map(|s| s.to_string()),
+        sibling_has_audiobook: sibling_audiobook_count > 0,
+        is_mediastore_audiobook,
+        mp4_media_type_is_audiobook: parsed.mp4_media_type_is_audiobook,
+        genre: parsed.genre.clone(),
+        chapter_count: parsed.chapters.len(),
+        duration_ms: parsed.duration_ms,
+    });
+
+    if media_type == MediaType::Audiobook {
+        let cleaned = clean_audiobook_metadata(
+            &parsed.title,
+            &parsed.album,
+            &parsed.artist,
+            file_name,
+            parent_dir,
+            &parsed.chapters,
+            parsed.tag_series.as_deref(),
+            parsed.tag_series_index,
+            parsed.track_no,
+            sibling_audiobook_count,
+        );
+        ResolvedTrackMeta {
+            media_type,
+            title: cleaned.title,
+            subtitle: cleaned.subtitle,
+            series: cleaned.series,
+            series_index: cleaned.series_index,
+        }
+    } else {
+        ResolvedTrackMeta {
+            media_type,
+            title: parsed.title.clone(),
+            subtitle: None,
+            series: None,
+            series_index: None,
+        }
+    }
+}
+
+/// Reconciles sibling audiobook series names across all audiobooks persisted in `folder_id`,
+/// updating only rows whose `series` value actually changes while preserving `tracks.id` and
+/// existing chapters.
+fn reconcile_persisted_folder_series(
+    db: &Database,
+    folder_id: i64,
+    folder_kind: FolderKind,
+) -> Result<(), String> {
+    let tracks: Vec<_> = db
+        .list_tracks(Some(MediaType::Audiobook))?
+        .into_iter()
+        .filter(|t| t.folder_id == folder_id)
+        .collect();
+    if tracks.len() < 2 {
+        return Ok(());
+    }
+
+    let original_series: Vec<Option<String>> = tracks.iter().map(|t| t.series.clone()).collect();
+    let mut inputs: Vec<NewTrackInput> = tracks
+        .iter()
+        .map(|t| NewTrackInput {
+            folder_id: t.folder_id,
+            uri: t.uri.clone(),
+            file_name: t.file_name.clone(),
+            media_type: t.media_type,
+            title: t.title.clone(),
+            artist: t.artist.clone(),
+            album_artist: t.album_artist.clone(),
+            album: t.album.clone(),
+            track_no: t.track_no,
+            disc_no: t.disc_no,
+            duration_ms: t.duration_ms,
+            art_hash: t.art_hash.clone(),
+            mtime: t.mtime,
+            size_bytes: t.size_bytes,
+            lrc_uri: t.lrc_uri.clone(),
+            series: t.series.clone(),
+            series_index: t.series_index,
+            subtitle: t.subtitle.clone(),
+            parent_dir: t.parent_dir.clone(),
+            scanned_folder_kind: folder_kind,
+            metadata_version: t.metadata_version,
+        })
+        .collect();
+
+    reconcile_folder_series(&mut inputs);
+
+    for ((track, prev_series), updated) in tracks
+        .iter()
+        .zip(original_series.iter())
+        .zip(inputs.iter())
+    {
+        if updated.series != *prev_series {
+            let chapters: Vec<NewChapterInput> = db
+                .get_chapters(track.id)?
+                .into_iter()
+                .map(|c| NewChapterInput {
+                    index: c.index,
+                    title: c.title,
+                    start_ms: c.start_ms,
+                    end_ms: c.end_ms,
+                })
+                .collect();
+            db.upsert_track_with_chapters(updated, &chapters)?;
+        }
+    }
+
+    Ok(())
 }
 
 /// Sorts raw `(start_ms, title)` pairs chronologically and fills contiguous
@@ -378,6 +612,24 @@ where
         }
     }
 
+    let mut sibling_audiobook_count_by_dir: HashMap<String, usize> = HashMap::new();
+    for (entry, dir_key, _stem) in &audio_entries {
+        let path = entry.path();
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown");
+        let uri = path.to_string_lossy();
+        let override_audiobook = existing
+            .get(uri.as_ref())
+            .is_some_and(|(_, _, _, _, ovr, _)| *ovr == Some(MediaType::Audiobook));
+        if folder_kind == FolderKind::Audiobook || is_m4b_file(file_name) || override_audiobook {
+            *sibling_audiobook_count_by_dir
+                .entry(dir_key.clone())
+                .or_insert(0) += 1;
+        }
+    }
+
     let total = audio_entries.len();
     on_progress(ScanProgressEvent {
         folder_id,
@@ -399,6 +651,15 @@ where
             .and_then(|s| s.to_str())
             .unwrap_or("unknown")
             .to_string();
+        let parent_dir = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.trim().is_empty());
+        let sibling_audiobook_count = sibling_audiobook_count_by_dir
+            .get(&dir_key)
+            .copied()
+            .unwrap_or(0);
 
         let meta = match entry.metadata() {
             Ok(m) => m,
@@ -425,7 +686,7 @@ where
                 && *prev_size == size_bytes
                 && *prev_lrc_uri == lrc_uri
                 && prev_kind.as_deref() == Some(folder_kind.as_str())
-                && *prev_ver == crate::db::CURRENT_METADATA_VERSION
+                && *prev_ver == CURRENT_METADATA_VERSION
             {
                 summary.skipped_unchanged += 1;
                 if idx == 0 || processed == total || last_emit.elapsed() >= Duration::from_millis(200) {
@@ -451,6 +712,14 @@ where
             }
         };
         let parsed = parse_audio_stream(BufReader::new(file), &file_name, folder_kind, art_cache);
+        let resolved = resolve_track_metadata(
+            &parsed,
+            folder_kind,
+            &file_name,
+            parent_dir.as_deref(),
+            false,
+            sibling_audiobook_count,
+        );
 
         summary.chapters_extracted += parsed.chapters.len();
         summary.scanned_files += 1;
@@ -460,8 +729,8 @@ where
                 folder_id,
                 uri,
                 file_name,
-                media_type: parsed.media_type,
-                title: parsed.title,
+                media_type: resolved.media_type,
+                title: resolved.title,
                 artist: parsed.artist,
                 album_artist: parsed.album_artist,
                 album: parsed.album,
@@ -472,12 +741,12 @@ where
                 mtime,
                 size_bytes,
                 lrc_uri,
-                series: None,
-                series_index: None,
-                subtitle: None,
-                parent_dir: None,
+                series: resolved.series,
+                series_index: resolved.series_index,
+                subtitle: resolved.subtitle,
+                parent_dir,
                 scanned_folder_kind: folder_kind,
-                metadata_version: crate::db::CURRENT_METADATA_VERSION,
+                metadata_version: CURRENT_METADATA_VERSION,
             },
             &parsed.chapters,
         )?;
@@ -507,6 +776,9 @@ where
         total,
     });
     summary.removed_files = db.delete_missing_folder_tracks(folder_id, &active_uris)?;
+    if summary.scanned_files > 0 {
+        reconcile_persisted_folder_series(db, folder_id, folder_kind)?;
+    }
     db.touch_folder_scanned(folder_id)?;
     db.rebuild_search_index()?;
     on_batch_updated();
@@ -600,6 +872,20 @@ fn scan_android_saf_folder<R: Runtime>(
     emit_scan_progress(app, folder_id, folder_name, folder_kind, "scanning", 0, total);
 
     let existing = db.get_folder_file_fingerprints(folder_id)?;
+    let mut sibling_audiobook_count_by_dir: HashMap<String, usize> = HashMap::new();
+    for entry in &entries {
+        let dir_key = entry.parent_dir.as_deref().unwrap_or("").to_string();
+        let override_audiobook = existing
+            .get(&entry.uri)
+            .is_some_and(|(_, _, _, _, ovr, _)| *ovr == Some(MediaType::Audiobook));
+        if folder_kind == FolderKind::Audiobook
+            || is_m4b_file(&entry.file_name)
+            || override_audiobook
+        {
+            *sibling_audiobook_count_by_dir.entry(dir_key).or_insert(0) += 1;
+        }
+    }
+
     let mut active_uris = HashSet::new();
     let mut summary = ScanSummary {
         folder_id,
@@ -610,6 +896,11 @@ fn scan_android_saf_folder<R: Runtime>(
     for (idx, entry) in entries.into_iter().enumerate() {
         active_uris.insert(entry.uri.clone());
         let processed = idx + 1;
+        let dir_key = entry.parent_dir.as_deref().unwrap_or("");
+        let sibling_audiobook_count = sibling_audiobook_count_by_dir
+            .get(dir_key)
+            .copied()
+            .unwrap_or(0);
 
         if let Some((prev_mtime, prev_size, prev_lrc_uri, prev_kind, _prev_override, prev_ver)) =
             existing.get(&entry.uri)
@@ -618,7 +909,7 @@ fn scan_android_saf_folder<R: Runtime>(
                 && *prev_size == entry.size_bytes
                 && *prev_lrc_uri == entry.lrc_uri
                 && prev_kind.as_deref() == Some(folder_kind.as_str())
-                && *prev_ver == crate::db::CURRENT_METADATA_VERSION
+                && *prev_ver == CURRENT_METADATA_VERSION
             {
                 summary.skipped_unchanged += 1;
                 if idx == 0 || processed == total || last_emit.elapsed() >= Duration::from_millis(200) {
@@ -644,6 +935,14 @@ fn scan_android_saf_folder<R: Runtime>(
             }
             _ => fallback_meta(&entry.file_name, folder_kind),
         };
+        let resolved = resolve_track_metadata(
+            &parsed,
+            folder_kind,
+            &entry.file_name,
+            entry.parent_dir.as_deref(),
+            false,
+            sibling_audiobook_count,
+        );
 
         summary.chapters_extracted += parsed.chapters.len();
         summary.scanned_files += 1;
@@ -653,8 +952,8 @@ fn scan_android_saf_folder<R: Runtime>(
                 folder_id,
                 uri: entry.uri,
                 file_name: entry.file_name,
-                media_type: parsed.media_type,
-                title: parsed.title,
+                media_type: resolved.media_type,
+                title: resolved.title,
                 artist: parsed.artist,
                 album_artist: parsed.album_artist,
                 album: parsed.album,
@@ -665,12 +964,12 @@ fn scan_android_saf_folder<R: Runtime>(
                 mtime: entry.last_modified_ms,
                 size_bytes: entry.size_bytes,
                 lrc_uri: entry.lrc_uri,
-                series: None,
-                series_index: None,
-                subtitle: None,
-                parent_dir: None,
+                series: resolved.series,
+                series_index: resolved.series_index,
+                subtitle: resolved.subtitle,
+                parent_dir: entry.parent_dir,
                 scanned_folder_kind: folder_kind,
-                metadata_version: crate::db::CURRENT_METADATA_VERSION,
+                metadata_version: CURRENT_METADATA_VERSION,
             },
             &parsed.chapters,
         )?;
@@ -694,6 +993,9 @@ fn scan_android_saf_folder<R: Runtime>(
 
     emit_scan_progress(app, folder_id, folder_name, folder_kind, "indexing", total, total);
     summary.removed_files = db.delete_missing_folder_tracks(folder_id, &active_uris)?;
+    if summary.scanned_files > 0 {
+        reconcile_persisted_folder_series(db, folder_id, folder_kind)?;
+    }
     db.touch_folder_scanned(folder_id)?;
     db.rebuild_search_index()?;
     let _ = app.emit("marcy://library-updated", ());
@@ -730,6 +1032,17 @@ pub fn import_mediastore_music<R: Runtime>(
     emit_scan_progress(app, folder.id, &folder.name, FolderKind::Music, "scanning", 0, total);
 
     let existing = db.get_folder_file_fingerprints(folder.id)?;
+    let mut sibling_audiobook_count_by_dir: HashMap<String, usize> = HashMap::new();
+    for entry in &entries {
+        let dir_key = entry.parent_dir.as_deref().unwrap_or("").to_string();
+        let override_audiobook = existing
+            .get(&entry.uri)
+            .is_some_and(|(_, _, _, _, ovr, _)| *ovr == Some(MediaType::Audiobook));
+        if entry.is_audiobook || is_m4b_file(&entry.file_name) || override_audiobook {
+            *sibling_audiobook_count_by_dir.entry(dir_key).or_insert(0) += 1;
+        }
+    }
+
     let mut active_uris = HashSet::new();
     let mut summary = ScanSummary {
         folder_id: folder.id,
@@ -741,6 +1054,11 @@ pub fn import_mediastore_music<R: Runtime>(
         active_uris.insert(entry.uri.clone());
         let expected_media_type = classify_media_type(&entry.file_name, FolderKind::Music);
         let processed = idx + 1;
+        let dir_key = entry.parent_dir.as_deref().unwrap_or("");
+        let sibling_audiobook_count = sibling_audiobook_count_by_dir
+            .get(dir_key)
+            .copied()
+            .unwrap_or(0);
 
         if let Some((prev_mtime, prev_size, _prev_lrc_uri, prev_kind, _prev_override, prev_ver)) =
             existing.get(&entry.uri)
@@ -748,7 +1066,7 @@ pub fn import_mediastore_music<R: Runtime>(
             if *prev_mtime == entry.last_modified_ms
                 && *prev_size == entry.size_bytes
                 && prev_kind.as_deref() == Some(FolderKind::Music.as_str())
-                && *prev_ver == crate::db::CURRENT_METADATA_VERSION
+                && *prev_ver == CURRENT_METADATA_VERSION
             {
                 summary.skipped_unchanged += 1;
                 if idx == 0 || processed == total || last_emit.elapsed() >= Duration::from_millis(200) {
@@ -783,12 +1101,24 @@ pub fn import_mediastore_music<R: Runtime>(
                 duration_ms: entry.duration_ms,
                 art_hash: None,
                 chapters: Vec::new(),
+                genre: None,
+                mp4_media_type_is_audiobook: false,
+                tag_series: None,
+                tag_series_index: None,
             },
         };
 
         if parsed.duration_ms == 0 {
             parsed.duration_ms = entry.duration_ms;
         }
+        let resolved = resolve_track_metadata(
+            &parsed,
+            FolderKind::Music,
+            &entry.file_name,
+            entry.parent_dir.as_deref(),
+            entry.is_audiobook,
+            sibling_audiobook_count,
+        );
 
         summary.chapters_extracted += parsed.chapters.len();
         summary.scanned_files += 1;
@@ -798,8 +1128,8 @@ pub fn import_mediastore_music<R: Runtime>(
                 folder_id: folder.id,
                 uri: entry.uri,
                 file_name: entry.file_name,
-                media_type: parsed.media_type,
-                title: parsed.title,
+                media_type: resolved.media_type,
+                title: resolved.title,
                 artist: parsed.artist,
                 album_artist: parsed.album_artist,
                 album: parsed.album,
@@ -810,12 +1140,12 @@ pub fn import_mediastore_music<R: Runtime>(
                 mtime: entry.last_modified_ms,
                 size_bytes: entry.size_bytes,
                 lrc_uri: None,
-                series: None,
-                series_index: None,
-                subtitle: None,
-                parent_dir: None,
+                series: resolved.series,
+                series_index: resolved.series_index,
+                subtitle: resolved.subtitle,
+                parent_dir: entry.parent_dir,
                 scanned_folder_kind: FolderKind::Music,
-                metadata_version: crate::db::CURRENT_METADATA_VERSION,
+                metadata_version: CURRENT_METADATA_VERSION,
             },
             &parsed.chapters,
         )?;
@@ -839,6 +1169,9 @@ pub fn import_mediastore_music<R: Runtime>(
 
     emit_scan_progress(app, folder.id, &folder.name, FolderKind::Music, "indexing", total, total);
     summary.removed_files = db.delete_missing_folder_tracks(folder.id, &active_uris)?;
+    if summary.scanned_files > 0 {
+        reconcile_persisted_folder_series(db, folder.id, FolderKind::Music)?;
+    }
     db.touch_folder_scanned(folder.id)?;
     db.rebuild_search_index()?;
     let _ = app.emit("marcy://library-updated", ());
@@ -863,6 +1196,10 @@ fn fallback_meta(file_name: &str, folder_kind: FolderKind) -> ParsedAudioMeta {
         duration_ms: 0,
         art_hash: None,
         chapters: Vec::new(),
+        genre: None,
+        mp4_media_type_is_audiobook: false,
+        tag_series: None,
+        tag_series_index: None,
     }
 }
 
@@ -1040,5 +1377,68 @@ mod tests {
         scan_desktop_directory(&db, &art_cache, folder.id, &folder_dir, FolderKind::Music)
             .unwrap();
         assert_eq!(db.list_tracks(Some(MediaType::Music)).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn incremental_scan_skips_multi_signal_audiobook_in_music_folder_without_reparse_loop() {
+        let dir = tempdir().unwrap();
+        let music_dir = dir.path().join("MixedMusic");
+        let art_dir = dir.path().join("art");
+        std::fs::create_dir_all(&music_dir).unwrap();
+
+        let book1 = music_dir.join("1 Book One.m4b");
+        // Write a valid WAV with header claiming >= 45 minutes? Instead keep file small:
+        // write a 1-second wav and a sibling .m4b; better yet, verify header duration
+        // with a sparse/small FLAC or verify via 45-min sample rate? No, WAV at 100 Hz sample rate!
+        // 100 Hz * 2 bytes/sample * 2700 s = 540 KB, or 10 Hz * 2700 s = 54 KB!
+        std::fs::write(&book1, b"not-a-valid-mp4-container").unwrap();
+        let long_wav = music_dir.join("2 Book Two.wav");
+        {
+            let mut f = File::create(&long_wav).unwrap();
+            let sample_rate: u32 = 10;
+            let duration_secs: u32 = 2701; // 45m 01s >= 2_700_000 ms
+            let samples = sample_rate * duration_secs;
+            let data_size = samples * 2;
+            let riff_size = 36 + data_size;
+            f.write_all(b"RIFF").unwrap();
+            f.write_all(&riff_size.to_le_bytes()).unwrap();
+            f.write_all(b"WAVE").unwrap();
+            f.write_all(b"fmt ").unwrap();
+            f.write_all(&16u32.to_le_bytes()).unwrap();
+            f.write_all(&1u16.to_le_bytes()).unwrap(); // PCM
+            f.write_all(&1u16.to_le_bytes()).unwrap(); // mono
+            f.write_all(&sample_rate.to_le_bytes()).unwrap();
+            f.write_all(&(sample_rate * 2).to_le_bytes()).unwrap();
+            f.write_all(&2u16.to_le_bytes()).unwrap();
+            f.write_all(&16u16.to_le_bytes()).unwrap();
+            f.write_all(b"data").unwrap();
+            f.write_all(&data_size.to_le_bytes()).unwrap();
+            f.write_all(&vec![0u8; data_size as usize]).unwrap();
+        }
+
+        let db = Database::open_in_memory().unwrap();
+        let art_cache = ArtCache::new(art_dir).unwrap();
+        let folder = db
+            .upsert_folder(&music_dir.to_string_lossy(), "MixedMusic", FolderKind::Music)
+            .unwrap();
+
+        let first =
+            scan_desktop_directory(&db, &art_cache, folder.id, &music_dir, FolderKind::Music)
+                .unwrap();
+        assert_eq!(first.scanned_files, 2);
+        assert_eq!(first.skipped_unchanged, 0);
+
+        let books = db.list_tracks(Some(MediaType::Audiobook)).unwrap();
+        assert_eq!(
+            books.len(),
+            2,
+            "expected both .m4b and long sibling .wav to classify as Audiobook"
+        );
+
+        let second =
+            scan_desktop_directory(&db, &art_cache, folder.id, &music_dir, FolderKind::Music)
+                .unwrap();
+        assert_eq!(second.scanned_files, 0);
+        assert_eq!(second.skipped_unchanged, 2);
     }
 }
