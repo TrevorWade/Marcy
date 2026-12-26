@@ -868,8 +868,8 @@ export function HomePage() {
             <button
               type="button"
               onClick={() => {
-                setAudiobookSubTab("series");
                 setLibraryTab("audiobooks");
+                setAudiobookSubTab("series");
                 setRoute("library");
               }}
               className="inline-flex min-h-[44px] items-center px-1 text-xs font-semibold text-[#A1A1AA] transition hover:text-white"

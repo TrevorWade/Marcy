@@ -385,7 +385,7 @@ const TRACK_SELECT_SQL: &str = "
 
 /// Extracts `(authority, document_id)` from an Android SAF document URI of the form
 /// `content://<authority>/tree/<tree_id>/document/<doc_id>`.
-fn extract_saf_authority_and_doc_id(uri: &str) -> Option<(&str, &str)> {
+pub(crate) fn extract_saf_authority_and_doc_id(uri: &str) -> Option<(&str, &str)> {
     let without_query = uri.split(['?', '#']).next()?;
     let rest = without_query.strip_prefix("content://")?;
     let (authority, after_authority) = rest.split_once("/tree/")?;
@@ -399,19 +399,70 @@ fn extract_saf_authority_and_doc_id(uri: &str) -> Option<(&str, &str)> {
     Some((authority, doc_id))
 }
 
+/// Maps `(authority, doc_id)` to `(owner_folder_id, owner_folder_uri_len)` for SAF overlap checks.
+pub type SafDocOwnersMap = HashMap<(String, String), (i64, usize)>;
+
+/// Normalized identity key for a non-MediaStore track used to detect MediaStore duplicates.
+#[derive(Debug, Clone)]
+pub struct NonMediaStoreFileKey {
+    pub lower_file_name: String,
+    pub size_bytes: u64,
+    pub lower_parent_dir: Option<String>,
+    pub duration_ms: u64,
+    pub lower_title: String,
+    pub lower_artist: String,
+}
+
 fn normalized_opt_dir(dir: Option<&str>) -> Option<&str> {
     dir.map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn compatible_parent_dir(a: Option<&str>, b: Option<&str>) -> bool {
-    match (normalized_opt_dir(a), normalized_opt_dir(b)) {
-        (Some(da), Some(db)) => da.eq_ignore_ascii_case(db),
-        _ => true,
-    }
-}
-
 fn compatible_duration(a: u64, b: u64) -> bool {
     a == 0 || b == 0 || a.abs_diff(b) <= 2_000
+}
+
+fn is_known_artist(lower_artist: &str) -> bool {
+    !lower_artist.is_empty() && lower_artist != "unknown artist"
+}
+
+/// Returns `true` when a MediaStore entry matches a candidate non-MediaStore track
+/// (callers must have already matched `file_name` case-insensitively and positive `size_bytes`).
+///
+/// When both sides know `parent_dir`, requires directory equality and compatible duration.
+/// When either side lacks `parent_dir` (e.g. Android API < 29 or pre-v4 rows), requires positive
+/// matching duration, non-empty matching title, and compatible artist to prevent false merges of
+/// generic filenames like `01.mp3`.
+#[allow(clippy::too_many_arguments)]
+pub fn is_mediastore_duplicate_match(
+    ms_dir: Option<&str>,
+    ms_dur: u64,
+    ms_title: &str,
+    ms_artist: &str,
+    candidate_dir: Option<&str>,
+    candidate_dur: u64,
+    candidate_title: &str,
+    candidate_artist: &str,
+) -> bool {
+    match (normalized_opt_dir(ms_dir), normalized_opt_dir(candidate_dir)) {
+        (Some(da), Some(db)) => da.eq_ignore_ascii_case(db) && compatible_duration(ms_dur, candidate_dur),
+        _ => {
+            if ms_dur == 0 || candidate_dur == 0 || ms_dur.abs_diff(candidate_dur) > 2_000 {
+                return false;
+            }
+            let t_a = ms_title.trim();
+            let t_b = candidate_title.trim();
+            if t_a.is_empty() || t_b.is_empty() || !t_a.eq_ignore_ascii_case(t_b) {
+                return false;
+            }
+            let a_a = ms_artist.trim().to_ascii_lowercase();
+            let a_b = candidate_artist.trim().to_ascii_lowercase();
+            if is_known_artist(&a_a) && is_known_artist(&a_b) {
+                a_a == a_b
+            } else {
+                true
+            }
+        }
+    }
 }
 
 impl Database {
@@ -428,20 +479,19 @@ impl Database {
         let db = Self {
             conn: Mutex::new(conn),
         };
-        let _ = db.deduplicate_overlapping_tracks();
+        if let Err(err) = db.deduplicate_overlapping_tracks() {
+            eprintln!("[marcy] startup dedup warning: {err}");
+        }
         Ok(db)
     }
 
-    /// Returns `(lower_file_name, size_bytes, lower_parent_dir, duration_ms)` for every track
-    /// outside the virtual `mediastore://audio` folder so MediaStore scans can skip duplicates
-    /// already indexed via SAF or local folders.
-    pub fn list_non_mediastore_file_keys(
-        &self,
-    ) -> Result<Vec<(String, u64, Option<String>, u64)>, String> {
+    /// Returns identity keys for every track outside the virtual `mediastore://audio` folder
+    /// so MediaStore scans can skip duplicates already indexed via SAF or local folders.
+    pub fn list_non_mediastore_file_keys(&self) -> Result<Vec<NonMediaStoreFileKey>, String> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT t.file_name, t.size_bytes, t.parent_dir, t.duration_ms
+                "SELECT t.file_name, t.size_bytes, t.parent_dir, t.duration_ms, t.title, t.artist
                  FROM tracks t
                  JOIN folders f ON f.id = t.folder_id
                  WHERE f.uri_or_path != 'mediastore://audio'",
@@ -453,24 +503,70 @@ impl Database {
                 let size_bytes = row.get::<_, i64>(1)?.max(0) as u64;
                 let parent_dir: Option<String> = row.get(2)?;
                 let duration_ms = row.get::<_, i64>(3)?.max(0) as u64;
-                Ok((
-                    file_name.to_ascii_lowercase(),
+                let title: String = row.get(4)?;
+                let artist: String = row.get(5)?;
+                Ok(NonMediaStoreFileKey {
+                    lower_file_name: file_name.to_ascii_lowercase(),
                     size_bytes,
-                    normalized_opt_dir(parent_dir.as_deref()).map(|s| s.to_ascii_lowercase()),
+                    lower_parent_dir: normalized_opt_dir(parent_dir.as_deref())
+                        .map(|s| s.to_ascii_lowercase()),
                     duration_ms,
-                ))
+                    lower_title: title.trim().to_ascii_lowercase(),
+                    lower_artist: artist.trim().to_ascii_lowercase(),
+                })
             })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())
     }
 
+    /// Returns `(authority, doc_id) -> (folder_id, folder_uri_len)` keeping the most specific
+    /// (longest `folder_uri`) non-MediaStore SAF folder owning each document.
+    pub fn list_saf_doc_owners(&self) -> Result<SafDocOwnersMap, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT t.folder_id, t.uri, f.uri_or_path
+                 FROM tracks t
+                 JOIN folders f ON f.id = t.folder_id
+                 WHERE f.uri_or_path != 'mediastore://audio'
+                   AND t.uri LIKE 'content://%'",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut owners: HashMap<(String, String), (i64, usize)> = HashMap::new();
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (folder_id, uri, folder_uri) = row.map_err(|e| e.to_string())?;
+            if let Some((auth, doc_id)) = extract_saf_authority_and_doc_id(&uri) {
+                let len = folder_uri.len();
+                let key = (auth.to_string(), doc_id.to_string());
+                let replace = match owners.get(&key) {
+                    None => true,
+                    Some(&(_, existing_len)) => len > existing_len,
+                };
+                if replace {
+                    owners.insert(key, (folder_id, len));
+                }
+            }
+        }
+        Ok(owners)
+    }
+
     /// Losslessly removes duplicate tracks produced by overlapping Android SAF parent/child tree
     /// grants or by having both `mediastore://audio` and SAF/local folders index the same file.
     ///
-    /// Migrates favorites, playlist memberships, audiobook progress (keeping the newest
-    /// `updated_at`), and bookmarks from each deleted duplicate onto the surviving row before
-    /// deleting the duplicate. Rebuilds FTS5 if any rows were removed.
+    /// Migrates favorites, playlist memberships (re-compacting affected playlist positions),
+    /// audiobook progress (keeping newest `updated_at`), bookmarks, `media_type_override`, and
+    /// newest `last_played_at` from each deleted duplicate onto the surviving row before deleting
+    /// the duplicate. Rebuilds FTS5 if any rows were removed.
     pub fn deduplicate_overlapping_tracks(&self) -> Result<usize, String> {
         struct DedupRow {
             id: i64,
@@ -479,6 +575,8 @@ impl Database {
             size_bytes: u64,
             duration_ms: u64,
             parent_dir: Option<String>,
+            title: String,
+            artist: String,
             folder_uri: String,
         }
 
@@ -487,7 +585,8 @@ impl Database {
             let rows: Vec<DedupRow> = {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT t.id, t.uri, t.file_name, t.size_bytes, t.duration_ms, t.parent_dir, f.uri_or_path
+                        "SELECT t.id, t.uri, t.file_name, t.size_bytes, t.duration_ms,
+                                t.parent_dir, t.title, t.artist, f.uri_or_path
                          FROM tracks t
                          JOIN folders f ON f.id = t.folder_id
                          ORDER BY t.id ASC",
@@ -502,7 +601,9 @@ impl Database {
                             size_bytes: row.get::<_, i64>(3)?.max(0) as u64,
                             duration_ms: row.get::<_, i64>(4)?.max(0) as u64,
                             parent_dir: row.get(5)?,
-                            folder_uri: row.get(6)?,
+                            title: row.get(6)?,
+                            artist: row.get(7)?,
+                            folder_uri: row.get(8)?,
                         })
                     })
                     .map_err(|e| e.to_string())?;
@@ -548,32 +649,85 @@ impl Database {
             }
 
             // Pass 2: `mediastore://audio` entries duplicating a surviving non-MediaStore track.
-            let kept_non_ms: Vec<&DedupRow> = rows
-                .iter()
-                .filter(|r| r.folder_uri != "mediastore://audio" && !removed_ids.contains(&r.id))
-                .collect();
+            let mut non_ms_index: HashMap<(String, u64), Vec<&DedupRow>> = HashMap::new();
+            for r in &rows {
+                if r.folder_uri != "mediastore://audio"
+                    && r.size_bytes > 0
+                    && !removed_ids.contains(&r.id)
+                {
+                    non_ms_index
+                        .entry((r.file_name.to_ascii_lowercase(), r.size_bytes))
+                        .or_default()
+                        .push(r);
+                }
+            }
             for row in &rows {
                 if row.folder_uri != "mediastore://audio" || row.size_bytes == 0 {
                     continue;
                 }
-                if let Some(target) = kept_non_ms.iter().find(|saf| {
-                    saf.file_name.eq_ignore_ascii_case(&row.file_name)
-                        && saf.size_bytes == row.size_bytes
-                        && compatible_parent_dir(
+                let key = (row.file_name.to_ascii_lowercase(), row.size_bytes);
+                if let Some(candidates) = non_ms_index.get(&key) {
+                    if let Some(target) = candidates.iter().find(|saf| {
+                        is_mediastore_duplicate_match(
                             row.parent_dir.as_deref(),
+                            row.duration_ms,
+                            &row.title,
+                            &row.artist,
                             saf.parent_dir.as_deref(),
+                            saf.duration_ms,
+                            &saf.title,
+                            &saf.artist,
                         )
-                        && compatible_duration(row.duration_ms, saf.duration_ms)
-                }) {
-                    if removed_ids.insert(row.id) {
-                        dup_to_keep.push((row.id, target.id));
+                    }) {
+                        if removed_ids.insert(row.id) {
+                            dup_to_keep.push((row.id, target.id));
+                        }
                     }
                 }
             }
 
             if !dup_to_keep.is_empty() {
                 let tx = conn.transaction().map_err(|e| e.to_string())?;
+                let mut touched_playlists: HashSet<i64> = HashSet::new();
                 for &(dup_id, keep_id) in &dup_to_keep {
+                    {
+                        let mut pl_stmt = tx
+                            .prepare(
+                                "SELECT DISTINCT playlist_id FROM user_playlist_tracks WHERE track_id = ?1",
+                            )
+                            .map_err(|e| e.to_string())?;
+                        let pl_rows = pl_stmt
+                            .query_map(params![dup_id], |row| row.get::<_, i64>(0))
+                            .map_err(|e| e.to_string())?;
+                        for pl_id in pl_rows {
+                            touched_playlists.insert(pl_id.map_err(|e| e.to_string())?);
+                        }
+                    }
+
+                    tx.execute(
+                        "UPDATE tracks
+                         SET media_type_override = (SELECT media_type_override FROM tracks WHERE id = ?2),
+                             media_type = (SELECT media_type_override FROM tracks WHERE id = ?2)
+                         WHERE id = ?1
+                           AND media_type_override IS NULL
+                           AND (SELECT media_type_override FROM tracks WHERE id = ?2) IS NOT NULL",
+                        params![keep_id, dup_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+
+                    tx.execute(
+                        "UPDATE tracks
+                         SET last_played_at = CASE
+                             WHEN last_played_at IS NULL THEN (SELECT last_played_at FROM tracks WHERE id = ?2)
+                             WHEN (SELECT last_played_at FROM tracks WHERE id = ?2) IS NULL THEN last_played_at
+                             WHEN (SELECT last_played_at FROM tracks WHERE id = ?2) > last_played_at THEN (SELECT last_played_at FROM tracks WHERE id = ?2)
+                             ELSE last_played_at
+                         END
+                         WHERE id = ?1",
+                        params![keep_id, dup_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+
                     tx.execute(
                         "INSERT OR IGNORE INTO favorites (track_id, created_at)
                          SELECT ?1, created_at FROM favorites WHERE track_id = ?2",
@@ -610,6 +764,38 @@ impl Database {
                     tx.execute("DELETE FROM tracks WHERE id = ?1", params![dup_id])
                         .map_err(|e| e.to_string())?;
                 }
+
+                let now = unix_now_secs();
+                for playlist_id in touched_playlists {
+                    let row_ids: Vec<i64> = {
+                        let mut stmt = tx
+                            .prepare(
+                                "SELECT id FROM user_playlist_tracks
+                                 WHERE playlist_id = ?1
+                                 ORDER BY position ASC, id ASC",
+                            )
+                            .map_err(|e| e.to_string())?;
+                        let mapped = stmt
+                            .query_map(params![playlist_id], |row| row.get::<_, i64>(0))
+                            .map_err(|e| e.to_string())?;
+                        mapped
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|e| e.to_string())?
+                    };
+                    for (pos, entry_id) in row_ids.into_iter().enumerate() {
+                        tx.execute(
+                            "UPDATE user_playlist_tracks SET position = ?1 WHERE id = ?2",
+                            params![pos as i64, entry_id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                    tx.execute(
+                        "UPDATE user_playlists SET updated_at = ?1 WHERE id = ?2",
+                        params![now, playlist_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+
                 tx.commit().map_err(|e| e.to_string())?;
             }
 
@@ -3946,5 +4132,249 @@ mod tests {
         assert!(db.get_track(parent_id).unwrap().is_none());
         assert!(db.get_track(child_id).unwrap().is_some());
         assert!(db.get_track(distinct_copy_id).unwrap().is_some());
+    }
+
+    #[test]
+    fn deduplicate_migrates_override_last_played_and_compacts_playlist_positions() {
+        let db = Database::open_in_memory().unwrap();
+        let saf_folder = db
+            .upsert_folder(
+                "content://com.android.externalstorage.documents/tree/primary%3AMusic",
+                "Music",
+                FolderKind::Music,
+            )
+            .unwrap();
+        let ms_folder = db
+            .upsert_folder("mediastore://audio", "Android MediaStore", FolderKind::Music)
+            .unwrap();
+
+        let make_track = |folder_id: i64, uri: &str, file_name: &str, title: &str| NewTrackInput {
+            folder_id,
+            uri: uri.to_string(),
+            file_name: file_name.to_string(),
+            media_type: MediaType::Music,
+            title: title.to_string(),
+            artist: "Test Artist".to_string(),
+            album_artist: "Test Artist".to_string(),
+            album: "Test Album".to_string(),
+            track_no: None,
+            disc_no: None,
+            duration_ms: 200_000,
+            art_hash: None,
+            mtime: 100,
+            size_bytes: 4_000_000,
+            lrc_uri: None,
+            series: None,
+            series_index: None,
+            subtitle: None,
+            parent_dir: Some("Music".to_string()),
+            scanned_folder_kind: FolderKind::Music,
+            metadata_version: CURRENT_METADATA_VERSION,
+        };
+
+        let saf_id = db
+            .upsert_track_with_chapters(
+                &make_track(saf_folder.id, "saf://song-a.mp3", "song-a.mp3", "Song A"),
+                &[],
+            )
+            .unwrap();
+        let other_id = db
+            .upsert_track_with_chapters(
+                &make_track(saf_folder.id, "saf://song-b.mp3", "song-b.mp3", "Song B"),
+                &[],
+            )
+            .unwrap();
+        let ms_id = db
+            .upsert_track_with_chapters(
+                &make_track(ms_folder.id, "content://media/1", "song-a.mp3", "Song A"),
+                &[],
+            )
+            .unwrap();
+
+        // Override media type and set a newer last_played_at only on the duplicate MediaStore row.
+        db.set_track_media_type(ms_id, MediaType::Audiobook).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE tracks SET last_played_at = 1000 WHERE id = ?1",
+                params![saf_id],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE tracks SET last_played_at = 5000 WHERE id = ?1",
+                params![ms_id],
+            )
+            .unwrap();
+        }
+
+        // Put both ms_id (pos 0), saf_id (pos 1), and other_id (pos 2) into a playlist.
+        let pl = db.create_user_playlist("Mix", "").unwrap();
+        db.add_track_to_playlist(pl.id, ms_id).unwrap();
+        db.add_track_to_playlist(pl.id, saf_id).unwrap();
+        db.add_track_to_playlist(pl.id, other_id).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE user_playlists SET updated_at = 1 WHERE id = ?1",
+                params![pl.id],
+            )
+            .unwrap();
+        }
+
+        let removed = db.deduplicate_overlapping_tracks().unwrap();
+        assert_eq!(removed, 1);
+
+        let kept = db.get_track(saf_id).unwrap().unwrap();
+        assert_eq!(kept.media_type_override, Some(MediaType::Audiobook));
+        assert_eq!(kept.media_type, MediaType::Audiobook);
+        let last_played: Option<i64> = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT last_played_at FROM tracks WHERE id = ?1",
+                params![saf_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(last_played, Some(5000));
+
+        // Playlist positions must be dense 0..N-1 after cascade deletion of ms_id.
+        let positions: Vec<(i64, i64)> = {
+            let conn = db.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT track_id, position FROM user_playlist_tracks
+                     WHERE playlist_id = ?1 ORDER BY position ASC",
+                )
+                .unwrap();
+            stmt.query_map(params![pl.id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(positions, vec![(saf_id, 0), (other_id, 1)]);
+
+        let pl_updated_at: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT updated_at FROM user_playlists WHERE id = ?1",
+                params![pl.id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert!(pl_updated_at > 1);
+    }
+
+    #[test]
+    fn deduplicate_missing_parent_dir_avoids_false_positive_and_matches_exact_track() {
+        let db = Database::open_in_memory().unwrap();
+        let saf_folder = db
+            .upsert_folder(
+                "content://com.android.externalstorage.documents/tree/primary%3AMusic",
+                "Music",
+                FolderKind::Music,
+            )
+            .unwrap();
+        let ms_folder = db
+            .upsert_folder("mediastore://audio", "Android MediaStore", FolderKind::Music)
+            .unwrap();
+
+        let make_track = |folder_id: i64,
+                          uri: &str,
+                          file_name: &str,
+                          title: &str,
+                          artist: &str,
+                          duration_ms: u64,
+                          parent_dir: Option<&str>| NewTrackInput {
+            folder_id,
+            uri: uri.to_string(),
+            file_name: file_name.to_string(),
+            media_type: MediaType::Music,
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album_artist: artist.to_string(),
+            album: "Album".to_string(),
+            track_no: None,
+            disc_no: None,
+            duration_ms,
+            art_hash: None,
+            mtime: 100,
+            size_bytes: 3_000_000,
+            lrc_uri: None,
+            series: None,
+            series_index: None,
+            subtitle: None,
+            parent_dir: parent_dir.map(|s| s.to_string()),
+            scanned_folder_kind: FolderKind::Music,
+            metadata_version: CURRENT_METADATA_VERSION,
+        };
+
+        // Different titles/durations with generic filename `01.mp3` and missing parent_dir -> MUST NOT merge.
+        let saf_distinct = db
+            .upsert_track_with_chapters(
+                &make_track(
+                    saf_folder.id,
+                    "saf://album1/01.mp3",
+                    "01.mp3",
+                    "Opening Song",
+                    "Artist A",
+                    180_000,
+                    None,
+                ),
+                &[],
+            )
+            .unwrap();
+        let ms_distinct = db
+            .upsert_track_with_chapters(
+                &make_track(
+                    ms_folder.id,
+                    "content://media/10",
+                    "01.mp3",
+                    "Different Song",
+                    "Artist B",
+                    240_000,
+                    None,
+                ),
+                &[],
+            )
+            .unwrap();
+
+        // Same title, artist, positive matching duration, missing parent_dir -> SHOULD merge.
+        let saf_same = db
+            .upsert_track_with_chapters(
+                &make_track(
+                    saf_folder.id,
+                    "saf://album2/02.mp3",
+                    "02.mp3",
+                    "Shared Track",
+                    "Shared Artist",
+                    210_000,
+                    None,
+                ),
+                &[],
+            )
+            .unwrap();
+        let ms_same = db
+            .upsert_track_with_chapters(
+                &make_track(
+                    ms_folder.id,
+                    "content://media/20",
+                    "02.mp3",
+                    "Shared Track",
+                    "Shared Artist",
+                    210_500,
+                    None,
+                ),
+                &[],
+            )
+            .unwrap();
+
+        let removed = db.deduplicate_overlapping_tracks().unwrap();
+        assert_eq!(removed, 1);
+        assert!(db.get_track(saf_distinct).unwrap().is_some());
+        assert!(db.get_track(ms_distinct).unwrap().is_some());
+        assert!(db.get_track(saf_same).unwrap().is_some());
+        assert!(db.get_track(ms_same).unwrap().is_none());
     }
 }

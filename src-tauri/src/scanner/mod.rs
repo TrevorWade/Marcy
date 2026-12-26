@@ -87,7 +87,6 @@ fn is_lofty_series_part_key(key: &ItemKey) -> bool {
         upper == "SERIES-PART"
             || upper == "SERIES_PART"
             || upper == "TXXX:SERIES-PART"
-            || upper == "TXXX:SERIES_PART"
     })
 }
 
@@ -187,21 +186,6 @@ pub fn parse_audio_stream<R: Read + Seek>(
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
 
-                tag_series = tag
-                    .items()
-                    .find_map(|item| {
-                        is_lofty_series_key(item.key())
-                            .then(|| item.value().text())
-                            .flatten()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                    })
-                    .or_else(|| tag.get_string(&ItemKey::Movement))
-                    .or_else(|| tag.get_string(&ItemKey::ContentGroup))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string());
-
                 tag_series_index = tag
                     .items()
                     .find_map(|item| {
@@ -216,6 +200,26 @@ pub fn parse_audio_stream<R: Read + Seek>(
                         tag.get_string(&ItemKey::MovementNumber)
                             .and_then(parse_series_index_str)
                     });
+
+                tag_series = tag
+                    .items()
+                    .find_map(|item| {
+                        is_lofty_series_key(item.key())
+                            .then(|| item.value().text())
+                            .flatten()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .or_else(|| tag.get_string(&ItemKey::Movement))
+                    .or_else(|| {
+                        tag_series_index
+                            .is_some()
+                            .then(|| tag.get_string(&ItemKey::ContentGroup))
+                            .flatten()
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
 
                 let pic = tag
                     .pictures()
@@ -264,21 +268,6 @@ pub fn parse_audio_stream<R: Read + Seek>(
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_string());
             }
-            if tag_series.is_none() {
-                let series_id =
-                    mp4ameta::FreeformIdent::new_static(mp4ameta::ident::APPLE_ITUNES_MEAN, "SERIES");
-                let series_id_lower =
-                    mp4ameta::FreeformIdent::new_static(mp4ameta::ident::APPLE_ITUNES_MEAN, "series");
-                tag_series = mp4_tag
-                    .strings_of(&series_id)
-                    .next()
-                    .or_else(|| mp4_tag.strings_of(&series_id_lower).next())
-                    .or_else(|| mp4_tag.movement())
-                    .or_else(|| mp4_tag.grouping())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string());
-            }
             if tag_series_index.is_none() {
                 let part_id = mp4ameta::FreeformIdent::new_static(
                     mp4ameta::ident::APPLE_ITUNES_MEAN,
@@ -294,6 +283,21 @@ pub fn parse_audio_stream<R: Read + Seek>(
                     .or_else(|| mp4_tag.strings_of(&part_id_lower).next())
                     .and_then(parse_series_index_str)
                     .or_else(|| mp4_tag.movement_index().filter(|&n| n > 0).map(f64::from));
+            }
+            if tag_series.is_none() {
+                let series_id =
+                    mp4ameta::FreeformIdent::new_static(mp4ameta::ident::APPLE_ITUNES_MEAN, "SERIES");
+                let series_id_lower =
+                    mp4ameta::FreeformIdent::new_static(mp4ameta::ident::APPLE_ITUNES_MEAN, "series");
+                tag_series = mp4_tag
+                    .strings_of(&series_id)
+                    .next()
+                    .or_else(|| mp4_tag.strings_of(&series_id_lower).next())
+                    .or_else(|| mp4_tag.movement())
+                    .or_else(|| tag_series_index.is_some().then(|| mp4_tag.grouping()).flatten())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
             }
 
             let mut raw_chapters: Vec<(u64, String)> = mp4_tag
@@ -676,9 +680,8 @@ where
             .and_then(|p| p.file_name())
             .map(|s| s.to_string_lossy().to_string())
             .filter(|s| !s.trim().is_empty());
-        let sibling_audiobook_count = sibling_audiobook_count_by_dir
-            .get(&dir_key)
-            .copied()
+        let sibling_audiobook_count = normalized_parent_dir_key(Some(dir_key.as_str()))
+            .and_then(|k| sibling_audiobook_count_by_dir.get(k).copied())
             .unwrap_or(0);
 
         let meta = match entry.metadata() {
@@ -892,7 +895,9 @@ fn scan_android_saf_folder<R: Runtime>(
     let total = entries.len();
     emit_scan_progress(app, folder_id, folder_name, folder_kind, "scanning", 0, total);
 
+    db.deduplicate_overlapping_tracks()?;
     let existing = db.get_folder_file_fingerprints(folder_id)?;
+    let saf_owners = db.list_saf_doc_owners()?;
     let mut sibling_audiobook_count_by_dir: HashMap<String, usize> = HashMap::new();
     for entry in &entries {
         let Some(dir_key) = normalized_parent_dir_key(entry.parent_dir.as_deref()) else {
@@ -919,8 +924,32 @@ fn scan_android_saf_folder<R: Runtime>(
     let mut last_emit = Instant::now();
 
     for (idx, entry) in entries.into_iter().enumerate() {
-        active_uris.insert(entry.uri.clone());
         let processed = idx + 1;
+        let owned_by_more_specific = crate::db::extract_saf_authority_and_doc_id(&entry.uri)
+            .and_then(|(auth, doc_id)| saf_owners.get(&(auth.to_string(), doc_id.to_string())))
+            .is_some_and(|&(owner_folder_id, owner_uri_len)| {
+                owner_folder_id != folder_id && owner_uri_len > tree_uri.len()
+            });
+        if owned_by_more_specific {
+            if existing.contains_key(&entry.uri) {
+                active_uris.insert(entry.uri.clone());
+            }
+            summary.skipped_unchanged += 1;
+            if idx == 0 || processed == total || last_emit.elapsed() >= Duration::from_millis(200) {
+                emit_scan_progress(
+                    app,
+                    folder_id,
+                    folder_name,
+                    folder_kind,
+                    "scanning",
+                    processed,
+                    total,
+                );
+                last_emit = Instant::now();
+            }
+            continue;
+        }
+        active_uris.insert(entry.uri.clone());
         let sibling_audiobook_count = normalized_parent_dir_key(entry.parent_dir.as_deref())
             .and_then(|dir_key| sibling_audiobook_count_by_dir.get(dir_key).copied())
             .unwrap_or(0);
@@ -1015,11 +1044,11 @@ fn scan_android_saf_folder<R: Runtime>(
     }
 
     emit_scan_progress(app, folder_id, folder_name, folder_kind, "indexing", total, total);
+    db.deduplicate_overlapping_tracks()?;
     summary.removed_files = db.delete_missing_folder_tracks(folder_id, &active_uris)?;
     if summary.scanned_files > 0 {
         reconcile_persisted_folder_series(db, folder_id, folder_kind)?;
     }
-    db.deduplicate_overlapping_tracks()?;
     db.touch_folder_scanned(folder_id)?;
     db.rebuild_search_index()?;
     let _ = app.emit("marcy://library-updated", ());
@@ -1055,8 +1084,18 @@ pub fn import_mediastore_music<R: Runtime>(
     let total = entries.len();
     emit_scan_progress(app, folder.id, &folder.name, FolderKind::Music, "scanning", 0, total);
 
+    db.deduplicate_overlapping_tracks()?;
     let existing = db.get_folder_file_fingerprints(folder.id)?;
-    let non_ms_keys = db.list_non_mediastore_file_keys()?;
+    let mut non_ms_index: HashMap<(String, u64), Vec<crate::db::NonMediaStoreFileKey>> =
+        HashMap::new();
+    for key in db.list_non_mediastore_file_keys()? {
+        if key.size_bytes > 0 {
+            non_ms_index
+                .entry((key.lower_file_name.clone(), key.size_bytes))
+                .or_default()
+                .push(key);
+        }
+    }
     let mut sibling_audiobook_count_by_dir: HashMap<String, usize> = HashMap::new();
     for entry in &entries {
         let Some(dir_key) = normalized_parent_dir_key(entry.parent_dir.as_deref()) else {
@@ -1083,18 +1122,26 @@ pub fn import_mediastore_music<R: Runtime>(
         let processed = idx + 1;
         if entry.size_bytes > 0 {
             let ms_name = entry.file_name.to_ascii_lowercase();
-            let ms_dir = normalized_parent_dir_key(entry.parent_dir.as_deref())
-                .map(|s| s.to_ascii_lowercase());
-            let dup_of_non_ms = non_ms_keys.iter().any(|(name, size, dir, dur)| {
-                *size == entry.size_bytes
-                    && *name == ms_name
-                    && match (ms_dir.as_deref(), dir.as_deref()) {
-                        (Some(a), Some(b)) => a == b,
-                        _ => true,
-                    }
-                    && (*dur == 0 || entry.duration_ms == 0 || dur.abs_diff(entry.duration_ms) <= 2_000)
-            });
+            let dup_of_non_ms = non_ms_index
+                .get(&(ms_name, entry.size_bytes))
+                .is_some_and(|candidates| {
+                    candidates.iter().any(|c| {
+                        crate::db::is_mediastore_duplicate_match(
+                            entry.parent_dir.as_deref(),
+                            entry.duration_ms,
+                            &entry.title,
+                            &entry.artist,
+                            c.lower_parent_dir.as_deref(),
+                            c.duration_ms,
+                            &c.lower_title,
+                            &c.lower_artist,
+                        )
+                    })
+                });
             if dup_of_non_ms {
+                if existing.contains_key(&entry.uri) {
+                    active_uris.insert(entry.uri.clone());
+                }
                 summary.skipped_unchanged += 1;
                 if idx == 0 || processed == total || last_emit.elapsed() >= Duration::from_millis(200) {
                     emit_scan_progress(
@@ -1225,11 +1272,11 @@ pub fn import_mediastore_music<R: Runtime>(
     }
 
     emit_scan_progress(app, folder.id, &folder.name, FolderKind::Music, "indexing", total, total);
+    db.deduplicate_overlapping_tracks()?;
     summary.removed_files = db.delete_missing_folder_tracks(folder.id, &active_uris)?;
     if summary.scanned_files > 0 {
         reconcile_persisted_folder_series(db, folder.id, FolderKind::Music)?;
     }
-    db.deduplicate_overlapping_tracks()?;
     db.touch_folder_scanned(folder.id)?;
     db.rebuild_search_index()?;
     let _ = app.emit("marcy://library-updated", ());
@@ -1585,5 +1632,72 @@ mod tests {
         assert_eq!(b2.series.as_deref(), Some("Dungeon Crawler Carl"));
         assert_eq!(b1.metadata_version, CURRENT_METADATA_VERSION);
         assert_eq!(b2.metadata_version, CURRENT_METADATA_VERSION);
+    }
+
+    #[test]
+    fn content_group_requires_series_index_in_id3_tag() {
+        use lofty::config::WriteOptions;
+        use lofty::id3::v2::{Frame, FrameId, Id3v2Tag, TextInformationFrame};
+        use lofty::tag::TagExt;
+        use lofty::TextEncoding;
+        use std::borrow::Cow;
+
+        let dir = tempdir().unwrap();
+        let art_cache = ArtCache::new(dir.path().join("art")).unwrap();
+
+        // Two valid MPEG-1 Layer III frames (128 kbps, 44.1 kHz, 417 bytes each).
+        let mut frame = vec![0u8; 417];
+        frame[0] = 0xFF;
+        frame[1] = 0xFB;
+        frame[2] = 0x90;
+        frame[3] = 0x00;
+        let mut minimal_mp3 = Vec::with_capacity(frame.len() * 2);
+        minimal_mp3.extend_from_slice(&frame);
+        minimal_mp3.extend_from_slice(&frame);
+
+        let mp3_no_idx = dir.path().join("standalone.mp3");
+        std::fs::write(&mp3_no_idx, &minimal_mp3).unwrap();
+        let mut id3_only_group = Id3v2Tag::default();
+        id3_only_group.set_title("Standalone Book".to_string());
+        id3_only_group.insert(Frame::Text(TextInformationFrame::new(
+            FrameId::Valid(Cow::Borrowed("TIT1")),
+            TextEncoding::UTF8,
+            "Publisher Edition".to_string(),
+        )));
+        id3_only_group
+            .save_to_path(&mp3_no_idx, WriteOptions::default())
+            .unwrap();
+        let meta_no_idx = parse_audio_stream(
+            BufReader::new(File::open(&mp3_no_idx).unwrap()),
+            "standalone.mp3",
+            FolderKind::Audiobook,
+            &art_cache,
+        );
+        assert_eq!(meta_no_idx.title, "Standalone Book");
+        assert_eq!(meta_no_idx.tag_series_index, None);
+        assert_eq!(meta_no_idx.tag_series, None);
+
+        let mp3_with_idx = dir.path().join("book3.mp3");
+        std::fs::write(&mp3_with_idx, &minimal_mp3).unwrap();
+        let mut id3_with_idx = Id3v2Tag::default();
+        id3_with_idx.set_title("Book Three".to_string());
+        id3_with_idx.insert(Frame::Text(TextInformationFrame::new(
+            FrameId::Valid(Cow::Borrowed("TIT1")),
+            TextEncoding::UTF8,
+            "Epic Saga".to_string(),
+        )));
+        id3_with_idx.insert_user_text("SERIES-PART".to_string(), "3".to_string());
+        id3_with_idx
+            .save_to_path(&mp3_with_idx, WriteOptions::default())
+            .unwrap();
+        let meta_with_idx = parse_audio_stream(
+            BufReader::new(File::open(&mp3_with_idx).unwrap()),
+            "book3.mp3",
+            FolderKind::Audiobook,
+            &art_cache,
+        );
+        assert_eq!(meta_with_idx.title, "Book Three");
+        assert_eq!(meta_with_idx.tag_series_index, Some(3.0));
+        assert_eq!(meta_with_idx.tag_series.as_deref(), Some("Epic Saga"));
     }
 }

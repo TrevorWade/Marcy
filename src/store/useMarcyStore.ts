@@ -944,13 +944,35 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
           void syncChaptersForUri(curUri);
         }
         const EXPECTED_METADATA_VERSION = 4;
+        const AUTO_RESCAN_KEY = "marcy:lastAutoRescanMetadataVersion";
+        let alreadyAutoRescanned = false;
+        try {
+          alreadyAutoRescanned =
+            typeof localStorage !== "undefined" &&
+            localStorage.getItem(AUTO_RESCAN_KEY) ===
+              String(EXPECTED_METADATA_VERSION);
+        } catch {
+          alreadyAutoRescanned = false;
+        }
         if (
           !autoRescanAttempted &&
+          !alreadyAutoRescanned &&
           !get().scanning &&
           tracks.some((t) => t.metadataVersion < EXPECTED_METADATA_VERSION)
         ) {
           autoRescanAttempted = true;
-          void runRescanAll("Updating audiobook library metadata…");
+          void runRescanAll("Updating library metadata…").then(() => {
+            try {
+              if (typeof localStorage !== "undefined") {
+                localStorage.setItem(
+                  AUTO_RESCAN_KEY,
+                  String(EXPECTED_METADATA_VERSION),
+                );
+              }
+            } catch {
+              // ignore storage quota/access errors
+            }
+          });
         }
       } catch (err) {
         if (seq === refreshLibrarySeq) {

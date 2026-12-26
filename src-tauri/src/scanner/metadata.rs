@@ -549,6 +549,8 @@ fn extract_inline_series(input: &str) -> Option<InlineSeriesMatch> {
     // Pass 2: unbracketed inline marker.
     let (m_start, m_end, num) = find_inline_marker(input)?;
     let before = clean_segment(&input[..m_start]);
+    let raw_after = input[m_end..].trim_start();
+    let after_starts_with_colon = raw_after.chars().next().is_some_and(is_colon_char);
     let after_raw = clean_segment(&input[m_end..]);
     let after = if is_only_trailing_bracket_tag(&after_raw) {
         String::new()
@@ -557,13 +559,19 @@ fn extract_inline_series(input: &str) -> Option<InlineSeriesMatch> {
     };
 
     if !before.is_empty() {
-        // e.g. "This Inevitable Ruin: Dungeon Crawler Carl, Book 7" (with optional trailing tag)
-        if let Some((left, right)) = split_last_major_delimiter(&before) {
-            return Some(InlineSeriesMatch {
-                series: Some(right),
-                series_index: Some(num),
-                title_remainder: Some(left),
-            });
+        // e.g. "This Inevitable Ruin: Dungeon Crawler Carl, Book 7" (with optional trailing
+        // bracket/ASIN tag or tagline) — NOT "Star Wars: Thrawn, Book 1: Heir to the Empire".
+        let trailing_is_non_title = after.is_empty()
+            || raw_after.starts_with(['-', '–', '—', '[', '('])
+            || split_tagline(&after).1.is_some();
+        if !after_starts_with_colon && trailing_is_non_title {
+            if let Some((left, right)) = split_last_major_delimiter(&before) {
+                return Some(InlineSeriesMatch {
+                    series: Some(right),
+                    series_index: Some(num),
+                    title_remainder: Some(left),
+                });
+            }
         }
         if after.is_empty() {
             return Some(InlineSeriesMatch {
@@ -950,9 +958,11 @@ pub fn reconcile_folder_series(tracks: &mut [NewTrackInput]) {
                         continue;
                     }
                 }
-                if let Some((_left, right)) = split_last_major_delimiter(curr_trimmed) {
-                    if right.eq_ignore_ascii_case(canon) {
-                        tracks[i].series = Some(canon.clone());
+                if canon.len() >= 3 {
+                    if let Some((_left, right)) = split_last_major_delimiter(curr_trimmed) {
+                        if right.eq_ignore_ascii_case(canon) {
+                            tracks[i].series = Some(canon.clone());
+                        }
                     }
                 }
             }
@@ -1535,5 +1545,28 @@ mod tests {
             );
         }
         assert_eq!(tracks[6].title, "This Inevitable Ruin");
+    }
+
+    #[test]
+    fn extract_inline_series_preserves_title_after_book_colon() {
+        let m = extract_inline_series("Star Wars: Thrawn, Book 1: Heir to the Empire")
+            .expect("expected inline series match");
+        assert_eq!(m.series.as_deref(), Some("Star Wars: Thrawn"));
+        assert_eq!(m.series_index, Some(1.0));
+        assert_eq!(m.title_remainder.as_deref(), Some("Heir to the Empire"));
+
+        let m2 = extract_inline_series("The Horus Heresy: Siege of Terra, Book 1: The Solar War")
+            .expect("expected inline series match");
+        assert_eq!(m2.series.as_deref(), Some("The Horus Heresy: Siege of Terra"));
+        assert_eq!(m2.series_index, Some(1.0));
+        assert_eq!(m2.title_remainder.as_deref(), Some("The Solar War"));
+
+        let m3 = extract_inline_series(
+            "This Inevitable Ruin\u{A789} Dungeon Crawler Carl, Book 7 -B0DK282SYV-",
+        )
+        .expect("expected inline series match");
+        assert_eq!(m3.series.as_deref(), Some("Dungeon Crawler Carl"));
+        assert_eq!(m3.series_index, Some(7.0));
+        assert_eq!(m3.title_remainder.as_deref(), Some("This Inevitable Ruin"));
     }
 }

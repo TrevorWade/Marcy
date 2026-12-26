@@ -243,8 +243,8 @@ export function SearchPage() {
           count: bookCount,
           icon: BookOpen,
           onClick: () => {
-            setAudiobookSubTab("all");
             setLibraryTab("audiobooks");
+            setAudiobookSubTab("all");
             setRoute("library");
           },
         },
@@ -254,8 +254,8 @@ export function SearchPage() {
           count: allSeriesGroups.length,
           icon: Layers,
           onClick: () => {
-            setAudiobookSubTab("series");
             setLibraryTab("audiobooks");
+            setAudiobookSubTab("series");
             setRoute("library");
           },
         },
@@ -265,8 +265,8 @@ export function SearchPage() {
           count: allAuthorGroups.length,
           icon: User,
           onClick: () => {
-            setAudiobookSubTab("authors");
             setLibraryTab("audiobooks");
+            setAudiobookSubTab("authors");
             setRoute("library");
           },
         },
