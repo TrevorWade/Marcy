@@ -58,6 +58,12 @@ fn clean_fallback_title(file_name: &str) -> String {
     strip_audio_extensions(file_name).to_string()
 }
 
+/// Returns a trimmed parent-directory key for sibling audiobook grouping, or `None` when
+/// missing or whitespace-only so unrelated unscoped files never collide in a shared `""` bucket.
+fn normalized_parent_dir_key(parent_dir: Option<&str>) -> Option<&str> {
+    parent_dir.map(str::trim).filter(|s| !s.is_empty())
+}
+
 fn parse_series_index_str(raw: &str) -> Option<f64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -614,6 +620,9 @@ where
 
     let mut sibling_audiobook_count_by_dir: HashMap<String, usize> = HashMap::new();
     for (entry, dir_key, _stem) in &audio_entries {
+        let Some(scoped_dir) = normalized_parent_dir_key(Some(dir_key.as_str())) else {
+            continue;
+        };
         let path = entry.path();
         let file_name = path
             .file_name()
@@ -625,7 +634,7 @@ where
             .is_some_and(|(_, _, _, _, ovr, _)| *ovr == Some(MediaType::Audiobook));
         if folder_kind == FolderKind::Audiobook || is_m4b_file(file_name) || override_audiobook {
             *sibling_audiobook_count_by_dir
-                .entry(dir_key.clone())
+                .entry(scoped_dir.to_string())
                 .or_insert(0) += 1;
         }
     }
@@ -874,7 +883,9 @@ fn scan_android_saf_folder<R: Runtime>(
     let existing = db.get_folder_file_fingerprints(folder_id)?;
     let mut sibling_audiobook_count_by_dir: HashMap<String, usize> = HashMap::new();
     for entry in &entries {
-        let dir_key = entry.parent_dir.as_deref().unwrap_or("").to_string();
+        let Some(dir_key) = normalized_parent_dir_key(entry.parent_dir.as_deref()) else {
+            continue;
+        };
         let override_audiobook = existing
             .get(&entry.uri)
             .is_some_and(|(_, _, _, _, ovr, _)| *ovr == Some(MediaType::Audiobook));
@@ -882,7 +893,9 @@ fn scan_android_saf_folder<R: Runtime>(
             || is_m4b_file(&entry.file_name)
             || override_audiobook
         {
-            *sibling_audiobook_count_by_dir.entry(dir_key).or_insert(0) += 1;
+            *sibling_audiobook_count_by_dir
+                .entry(dir_key.to_string())
+                .or_insert(0) += 1;
         }
     }
 
@@ -896,10 +909,8 @@ fn scan_android_saf_folder<R: Runtime>(
     for (idx, entry) in entries.into_iter().enumerate() {
         active_uris.insert(entry.uri.clone());
         let processed = idx + 1;
-        let dir_key = entry.parent_dir.as_deref().unwrap_or("");
-        let sibling_audiobook_count = sibling_audiobook_count_by_dir
-            .get(dir_key)
-            .copied()
+        let sibling_audiobook_count = normalized_parent_dir_key(entry.parent_dir.as_deref())
+            .and_then(|dir_key| sibling_audiobook_count_by_dir.get(dir_key).copied())
             .unwrap_or(0);
 
         if let Some((prev_mtime, prev_size, prev_lrc_uri, prev_kind, _prev_override, prev_ver)) =
@@ -1034,12 +1045,16 @@ pub fn import_mediastore_music<R: Runtime>(
     let existing = db.get_folder_file_fingerprints(folder.id)?;
     let mut sibling_audiobook_count_by_dir: HashMap<String, usize> = HashMap::new();
     for entry in &entries {
-        let dir_key = entry.parent_dir.as_deref().unwrap_or("").to_string();
+        let Some(dir_key) = normalized_parent_dir_key(entry.parent_dir.as_deref()) else {
+            continue;
+        };
         let override_audiobook = existing
             .get(&entry.uri)
             .is_some_and(|(_, _, _, _, ovr, _)| *ovr == Some(MediaType::Audiobook));
         if entry.is_audiobook || is_m4b_file(&entry.file_name) || override_audiobook {
-            *sibling_audiobook_count_by_dir.entry(dir_key).or_insert(0) += 1;
+            *sibling_audiobook_count_by_dir
+                .entry(dir_key.to_string())
+                .or_insert(0) += 1;
         }
     }
 
@@ -1054,10 +1069,8 @@ pub fn import_mediastore_music<R: Runtime>(
         active_uris.insert(entry.uri.clone());
         let expected_media_type = classify_media_type(&entry.file_name, FolderKind::Music);
         let processed = idx + 1;
-        let dir_key = entry.parent_dir.as_deref().unwrap_or("");
-        let sibling_audiobook_count = sibling_audiobook_count_by_dir
-            .get(dir_key)
-            .copied()
+        let sibling_audiobook_count = normalized_parent_dir_key(entry.parent_dir.as_deref())
+            .and_then(|dir_key| sibling_audiobook_count_by_dir.get(dir_key).copied())
             .unwrap_or(0);
 
         if let Some((prev_mtime, prev_size, _prev_lrc_uri, prev_kind, _prev_override, prev_ver)) =
@@ -1440,5 +1453,92 @@ mod tests {
                 .unwrap();
         assert_eq!(second.scanned_files, 0);
         assert_eq!(second.skipped_unchanged, 2);
+    }
+
+    #[test]
+    fn normalized_parent_dir_key_excludes_missing_and_blank_dirs() {
+        assert_eq!(normalized_parent_dir_key(None), None);
+        assert_eq!(normalized_parent_dir_key(Some("")), None);
+        assert_eq!(normalized_parent_dir_key(Some("   \t  ")), None);
+        assert_eq!(
+            normalized_parent_dir_key(Some("  Dungeon Crawler Carl  ")),
+            Some("Dungeon Crawler Carl")
+        );
+    }
+
+    #[test]
+    fn reconcile_persisted_folder_series_backfills_without_changing_row_ids() {
+        let db = Database::open_in_memory().unwrap();
+        let folder = db
+            .upsert_folder("/music", "Music", FolderKind::Music)
+            .unwrap();
+
+        let id1 = db
+            .upsert_track_with_chapters(
+                &NewTrackInput {
+                    folder_id: folder.id,
+                    uri: "/music/DCC/book1.m4a".to_string(),
+                    file_name: "book1.m4a".to_string(),
+                    media_type: MediaType::Audiobook,
+                    title: "Dungeon Crawler Carl".to_string(),
+                    artist: "Matt Dinniman".to_string(),
+                    album_artist: "Matt Dinniman".to_string(),
+                    album: "Unknown Album".to_string(),
+                    track_no: None,
+                    disc_no: None,
+                    duration_ms: 36_000_000,
+                    art_hash: None,
+                    mtime: 100,
+                    size_bytes: 1000,
+                    lrc_uri: None,
+                    series: None,
+                    series_index: None,
+                    subtitle: None,
+                    parent_dir: Some("Dungeon Crawler Carl A LitRPGG...".to_string()),
+                    scanned_folder_kind: FolderKind::Music,
+                    metadata_version: CURRENT_METADATA_VERSION,
+                },
+                &[],
+            )
+            .unwrap();
+        let id2 = db
+            .upsert_track_with_chapters(
+                &NewTrackInput {
+                    folder_id: folder.id,
+                    uri: "/music/DCC/book2.m4a".to_string(),
+                    file_name: "book2.m4a".to_string(),
+                    media_type: MediaType::Audiobook,
+                    title: "Carl's Doomsday Scenario".to_string(),
+                    artist: "Matt Dinniman".to_string(),
+                    album_artist: "Matt Dinniman".to_string(),
+                    album: "Unknown Album".to_string(),
+                    track_no: None,
+                    disc_no: None,
+                    duration_ms: 36_000_000,
+                    art_hash: None,
+                    mtime: 200,
+                    size_bytes: 2000,
+                    lrc_uri: None,
+                    series: None,
+                    series_index: None,
+                    subtitle: None,
+                    parent_dir: Some("Dungeon Crawler Carl A LitRPGG...".to_string()),
+                    scanned_folder_kind: FolderKind::Music,
+                    metadata_version: CURRENT_METADATA_VERSION,
+                },
+                &[],
+            )
+            .unwrap();
+
+        reconcile_persisted_folder_series(&db, folder.id, FolderKind::Music).unwrap();
+
+        let b1 = db.get_track(id1).unwrap().unwrap();
+        let b2 = db.get_track(id2).unwrap().unwrap();
+        assert_eq!(b1.id, id1);
+        assert_eq!(b2.id, id2);
+        assert_eq!(b1.series.as_deref(), Some("Dungeon Crawler Carl"));
+        assert_eq!(b2.series.as_deref(), Some("Dungeon Crawler Carl"));
+        assert_eq!(b1.metadata_version, CURRENT_METADATA_VERSION);
+        assert_eq!(b2.metadata_version, CURRENT_METADATA_VERSION);
     }
 }

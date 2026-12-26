@@ -227,7 +227,10 @@ fn split_tagline(input: &str) -> (String, Option<String>) {
                         c.is_whitespace() || matches!(c, ':' | '-' | '–' | '—' | ',' | '|')
                     });
                 let after_idx = idx + phrase.len();
-                let after_ok = after_idx == lower.len()
+                let is_prefix_genre =
+                    *phrase == "a litrpg" || *phrase == "a gamelit";
+                let after_ok = is_prefix_genre
+                    || after_idx == lower.len()
                     || lower[after_idx..].chars().next().is_some_and(|c| {
                         c.is_whitespace() || matches!(c, ',' | ':' | '-' | '–' | '—' | '.')
                     });
@@ -273,7 +276,10 @@ fn split_tagline(input: &str) -> (String, Option<String>) {
             .collect();
         for phrase in TAGLINE_PHRASES {
             if tail_prefix_ascii.starts_with(phrase) {
-                let after_ok = tail.len() == phrase.len()
+                let is_prefix_genre =
+                    *phrase == "a litrpg" || *phrase == "a gamelit";
+                let after_ok = is_prefix_genre
+                    || tail.len() == phrase.len()
                     || tail[phrase.len()..].chars().next().is_some_and(|c| {
                         c.is_whitespace() || matches!(c, ',' | ':' | '-' | '–' | '—' | '.')
                     });
@@ -576,6 +582,55 @@ fn is_junk_title(raw_title: &str, chapters: &[NewChapterInput]) -> bool {
     false
 }
 
+fn clean_parent_dir_name(parent_dir: Option<&str>) -> Option<String> {
+    parent_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            let (no_tags, _) = strip_release_tags(raw);
+            let (base, _) = split_tagline(&no_tags);
+            clean_segment(&base)
+        })
+        .filter(|s| !s.is_empty())
+}
+
+fn infer_parent_dir_series(
+    parent_dir_clean: Option<&str>,
+    artist: &str,
+    album_artist: &str,
+    title: &str,
+    series_index: Option<f64>,
+    sibling_audiobook_count: usize,
+) -> Option<String> {
+    let pdir = parent_dir_clean?;
+    let not_generic = !is_generic_parent_dir(pdir);
+    let enough_evidence = sibling_audiobook_count >= 2 || series_index.is_some();
+    let pdir_norm = normalize_cmp(pdir);
+    let artist_norm = normalize_cmp(artist);
+    let album_artist_norm = normalize_cmp(album_artist);
+    let title_norm = normalize_cmp(title);
+
+    let matches_artist = !artist_norm.is_empty()
+        && artist_norm != "unknown artist"
+        && pdir_norm == artist_norm;
+    let matches_album_artist = !album_artist_norm.is_empty()
+        && album_artist_norm != "unknown artist"
+        && pdir_norm == album_artist_norm;
+    let not_author_folder = !matches_artist && !matches_album_artist;
+
+    // Standalone book folder where parent_dir == title stays series = None,
+    // while a self-titled Book 1 inside a multi-book series folder (sibling_count >= 2)
+    // keeps the series (e.g. "1 Dungeon Crawler Carl.m4b" in a 7-book DCC folder).
+    let not_standalone_title_folder =
+        pdir_norm != title_norm || sibling_audiobook_count >= 2;
+
+    if not_generic && enough_evidence && not_author_folder && not_standalone_title_folder {
+        Some(pdir.to_string())
+    } else {
+        None
+    }
+}
+
 /// Executes the full audiobook metadata cleanup pipeline:
 /// 1. Series & series index extraction cascade (embedded tags -> inline patterns -> leading filename index + guarded `parent_dir`)
 /// 2. Title rescue (when `raw_title` is junk or matches `chapters[0].title`), skipping `album` when it matches `series`/`parent_dir`
@@ -599,15 +654,7 @@ pub fn clean_audiobook_metadata(
     let mut subtitle: Option<String> = file_tag_subtitle.or(file_tagline);
 
     // Clean parent_dir for guarded inference and album/title comparisons.
-    let parent_dir_clean = parent_dir
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|raw| {
-            let (no_tags, _) = strip_release_tags(raw);
-            let (base, _) = split_tagline(&no_tags);
-            clean_segment(&base)
-        })
-        .filter(|s| !s.is_empty());
+    let parent_dir_clean = clean_parent_dir_name(parent_dir);
 
     // Priority 1: embedded tags
     let mut series: Option<String> = tag_series
@@ -706,26 +753,14 @@ pub fn clean_audiobook_metadata(
     };
 
     if series.is_none() {
-        if let Some(ref pdir) = parent_dir_clean {
-            let not_generic = !is_generic_parent_dir(pdir);
-            let enough_evidence = sibling_audiobook_count >= 2 || series_index.is_some();
-            let artist_norm = normalize_cmp(artist);
-            let pdir_norm = normalize_cmp(pdir);
-            let title_norm = normalize_cmp(&provisional_title);
-
-            let not_author_folder = artist_norm.is_empty()
-                || artist_norm == "unknown artist"
-                || pdir_norm != artist_norm;
-            // Standalone book folder where parent_dir == title stays series = None,
-            // while a self-titled Book 1 inside a multi-book series folder (sibling_count >= 2)
-            // keeps the series (e.g. "1 Dungeon Crawler Carl.m4b" in a 7-book DCC folder).
-            let not_standalone_title_folder =
-                pdir_norm != title_norm || sibling_audiobook_count >= 2;
-
-            if not_generic && enough_evidence && not_author_folder && not_standalone_title_folder {
-                series = Some(pdir.clone());
-            }
-        }
+        series = infer_parent_dir_series(
+            parent_dir_clean.as_deref(),
+            artist,
+            "",
+            &provisional_title,
+            series_index,
+            sibling_audiobook_count,
+        );
     }
 
     // Track number fallback only when a series is already identified among sibling books.
@@ -790,9 +825,35 @@ pub fn reconcile_folder_series(tracks: &mut [NewTrackInput]) {
         if indices.len() < 2 {
             continue;
         }
+        let actual_count = indices.len();
         let dir_lower = dir_name.to_ascii_lowercase();
-        let (dir_base, _) = split_tagline(&dir_name);
-        let dir_base_lower = dir_base.to_ascii_lowercase();
+        let dir_base = clean_parent_dir_name(Some(&dir_name));
+        let dir_base_lower = dir_base
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+
+        // Backfill series from parent_dir for audiobooks that initially had `series: None`
+        // because the pre-pass undercounted tag-/chapter-/duration-detected siblings inside
+        // a `FolderKind::Music` directory. All generic, author-folder, and standalone guards
+        // still apply via `infer_parent_dir_series`.
+        for &i in &indices {
+            let missing_series = tracks[i]
+                .series
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty);
+            if missing_series {
+                tracks[i].series = infer_parent_dir_series(
+                    dir_base.as_deref(),
+                    &tracks[i].artist,
+                    &tracks[i].album_artist,
+                    &tracks[i].title,
+                    tracks[i].series_index,
+                    actual_count,
+                );
+            }
+        }
 
         let candidates: Vec<String> = indices
             .iter()
@@ -1109,5 +1170,108 @@ mod tests {
         );
         assert_eq!(star_wars.title, "Star Wars: Heir to the Empire");
         assert_eq!(star_wars.series_index, None);
+    }
+
+    #[test]
+    fn reconcile_folder_series_backfills_missed_siblings_and_preserves_guards() {
+        // Two tag-/chapter-detected .m4a audiobooks inside a Music folder were initially
+        // parsed with sibling_audiobook_count = 0, leaving series = None.
+        let parent = Some("Dungeon Crawler Carl A LitRPGG...");
+        let m1 = clean_audiobook_metadata(
+            "Dungeon Crawler Carl",
+            "Unknown Album",
+            "Matt Dinniman",
+            "Dungeon Crawler Carl.m4a",
+            parent,
+            &[],
+            None,
+            None,
+            None,
+            0,
+        );
+        let m2 = clean_audiobook_metadata(
+            "Carl's Doomsday Scenario",
+            "Unknown Album",
+            "Matt Dinniman",
+            "Carl's Doomsday Scenario.m4a",
+            parent,
+            &[],
+            None,
+            None,
+            None,
+            0,
+        );
+        assert_eq!(m1.series, None);
+        assert_eq!(m2.series, None);
+
+        // Standalone book folder (1 audiobook) and author folder (2 books by Andy Weir)
+        // must remain series = None even after reconciliation.
+        let standalone = clean_audiobook_metadata(
+            "Project Hail Mary",
+            "Project Hail Mary",
+            "Andy Weir",
+            "Project Hail Mary.m4a",
+            Some("Project Hail Mary"),
+            &[],
+            None,
+            None,
+            None,
+            0,
+        );
+        let author_a = clean_audiobook_metadata(
+            "The Martian",
+            "The Martian",
+            "Andy Weir",
+            "The Martian.m4a",
+            Some("Andy Weir"),
+            &[],
+            None,
+            None,
+            None,
+            0,
+        );
+        let author_b = clean_audiobook_metadata(
+            "Project Hail Mary",
+            "Project Hail Mary",
+            "Andy Weir",
+            "Project Hail Mary.m4a",
+            Some("Andy Weir"),
+            &[],
+            None,
+            None,
+            None,
+            0,
+        );
+
+        let mut tracks = vec![
+            make_track_input("Dungeon Crawler Carl.m4a", parent, &m1),
+            make_track_input("Carl's Doomsday Scenario.m4a", parent, &m2),
+            {
+                let mut t = make_track_input("Project Hail Mary.m4a", Some("Project Hail Mary"), &standalone);
+                t.artist = "Andy Weir".to_string();
+                t.album_artist = "Andy Weir".to_string();
+                t
+            },
+            {
+                let mut t = make_track_input("The Martian.m4a", Some("Andy Weir"), &author_a);
+                t.artist = "Andy Weir, R.C. Bray".to_string();
+                t.album_artist = "Andy Weir".to_string();
+                t
+            },
+            {
+                let mut t = make_track_input("Project Hail Mary.m4a", Some("Andy Weir"), &author_b);
+                t.artist = "Andy Weir".to_string();
+                t.album_artist = "Andy Weir".to_string();
+                t
+            },
+        ];
+
+        reconcile_folder_series(&mut tracks);
+
+        assert_eq!(tracks[0].series.as_deref(), Some("Dungeon Crawler Carl"));
+        assert_eq!(tracks[1].series.as_deref(), Some("Dungeon Crawler Carl"));
+        assert_eq!(tracks[2].series, None);
+        assert_eq!(tracks[3].series, None);
+        assert_eq!(tracks[4].series, None);
     }
 }
