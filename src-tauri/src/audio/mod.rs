@@ -1125,6 +1125,12 @@ mod tests {
                     mtime: 1,
                     size_bytes: 1024,
                     lrc_uri: None,
+                    series: None,
+                    series_index: None,
+                    subtitle: None,
+                    parent_dir: None,
+                    scanned_folder_kind: FolderKind::Music,
+                    metadata_version: crate::db::CURRENT_METADATA_VERSION,
                 },
                 &[],
             )

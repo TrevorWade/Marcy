@@ -14,6 +14,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::audio::{AudioTrackItem, MediaType};
 
+/// Version tag stamped onto tracks indexed by the current scanner metadata extractor.
+/// Bump when metadata extraction or multi-signal classification rules change so
+/// existing rows are automatically re-scanned on the next pass.
+pub const CURRENT_METADATA_VERSION: i32 = 1;
+
 /// Classification assigned to a watched library folder in the `folders` table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -98,6 +103,12 @@ pub struct TrackRecord {
     pub size_bytes: u64,
     pub lrc_uri: Option<String>,
     pub chapter_count: u32,
+    pub series: Option<String>,
+    pub series_index: Option<f64>,
+    pub subtitle: Option<String>,
+    pub parent_dir: Option<String>,
+    pub media_type_override: Option<MediaType>,
+    pub metadata_version: i32,
 }
 
 impl TrackRecord {
@@ -137,6 +148,12 @@ pub struct NewTrackInput {
     pub mtime: i64,
     pub size_bytes: u64,
     pub lrc_uri: Option<String>,
+    pub series: Option<String>,
+    pub series_index: Option<f64>,
+    pub subtitle: Option<String>,
+    pub parent_dir: Option<String>,
+    pub scanned_folder_kind: FolderKind,
+    pub metadata_version: i32,
 }
 
 /// Persisted chapter marker belonging to an audiobook (or chaptered audio file).

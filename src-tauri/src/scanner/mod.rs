@@ -399,7 +399,6 @@ where
             .and_then(|s| s.to_str())
             .unwrap_or("unknown")
             .to_string();
-        let expected_media_type = classify_media_type(&file_name, folder_kind);
 
         let meta = match entry.metadata() {
             Ok(m) => m,
@@ -419,11 +418,14 @@ where
         let lrc_uri = lrc_by_dir_stem.get(&(dir_key, stem)).cloned();
 
         let processed = idx + 1;
-        if let Some((prev_mtime, prev_size, prev_media_type, prev_lrc_uri)) = existing.get(&uri) {
+        if let Some((prev_mtime, prev_size, prev_lrc_uri, prev_kind, _prev_override, prev_ver)) =
+            existing.get(&uri)
+        {
             if *prev_mtime == mtime
                 && *prev_size == size_bytes
-                && *prev_media_type == expected_media_type
                 && *prev_lrc_uri == lrc_uri
+                && prev_kind.as_deref() == Some(folder_kind.as_str())
+                && *prev_ver == crate::db::CURRENT_METADATA_VERSION
             {
                 summary.skipped_unchanged += 1;
                 if idx == 0 || processed == total || last_emit.elapsed() >= Duration::from_millis(200) {
@@ -470,6 +472,12 @@ where
                 mtime,
                 size_bytes,
                 lrc_uri,
+                series: None,
+                series_index: None,
+                subtitle: None,
+                parent_dir: None,
+                scanned_folder_kind: folder_kind,
+                metadata_version: crate::db::CURRENT_METADATA_VERSION,
             },
             &parsed.chapters,
         )?;
@@ -601,14 +609,16 @@ fn scan_android_saf_folder<R: Runtime>(
 
     for (idx, entry) in entries.into_iter().enumerate() {
         active_uris.insert(entry.uri.clone());
-        let expected_media_type = classify_media_type(&entry.file_name, folder_kind);
         let processed = idx + 1;
 
-        if let Some((prev_mtime, prev_size, prev_media_type, prev_lrc_uri)) = existing.get(&entry.uri) {
+        if let Some((prev_mtime, prev_size, prev_lrc_uri, prev_kind, _prev_override, prev_ver)) =
+            existing.get(&entry.uri)
+        {
             if *prev_mtime == entry.last_modified_ms
                 && *prev_size == entry.size_bytes
-                && *prev_media_type == expected_media_type
                 && *prev_lrc_uri == entry.lrc_uri
+                && prev_kind.as_deref() == Some(folder_kind.as_str())
+                && *prev_ver == crate::db::CURRENT_METADATA_VERSION
             {
                 summary.skipped_unchanged += 1;
                 if idx == 0 || processed == total || last_emit.elapsed() >= Duration::from_millis(200) {
@@ -655,6 +665,12 @@ fn scan_android_saf_folder<R: Runtime>(
                 mtime: entry.last_modified_ms,
                 size_bytes: entry.size_bytes,
                 lrc_uri: entry.lrc_uri,
+                series: None,
+                series_index: None,
+                subtitle: None,
+                parent_dir: None,
+                scanned_folder_kind: folder_kind,
+                metadata_version: crate::db::CURRENT_METADATA_VERSION,
             },
             &parsed.chapters,
         )?;
@@ -726,10 +742,13 @@ pub fn import_mediastore_music<R: Runtime>(
         let expected_media_type = classify_media_type(&entry.file_name, FolderKind::Music);
         let processed = idx + 1;
 
-        if let Some((prev_mtime, prev_size, prev_media_type, _prev_lrc_uri)) = existing.get(&entry.uri) {
+        if let Some((prev_mtime, prev_size, _prev_lrc_uri, prev_kind, _prev_override, prev_ver)) =
+            existing.get(&entry.uri)
+        {
             if *prev_mtime == entry.last_modified_ms
                 && *prev_size == entry.size_bytes
-                && *prev_media_type == expected_media_type
+                && prev_kind.as_deref() == Some(FolderKind::Music.as_str())
+                && *prev_ver == crate::db::CURRENT_METADATA_VERSION
             {
                 summary.skipped_unchanged += 1;
                 if idx == 0 || processed == total || last_emit.elapsed() >= Duration::from_millis(200) {
@@ -791,6 +810,12 @@ pub fn import_mediastore_music<R: Runtime>(
                 mtime: entry.last_modified_ms,
                 size_bytes: entry.size_bytes,
                 lrc_uri: None,
+                series: None,
+                series_index: None,
+                subtitle: None,
+                parent_dir: None,
+                scanned_folder_kind: FolderKind::Music,
+                metadata_version: crate::db::CURRENT_METADATA_VERSION,
             },
             &parsed.chapters,
         )?;
@@ -1008,9 +1033,10 @@ mod tests {
         assert_eq!(reverted.kind, FolderKind::Audiobook);
         let fp = db.get_folder_file_fingerprints(folder.id).unwrap();
         assert_eq!(fp.len(), 2);
-        assert!(fp.values().all(|(_, _, mt, _)| *mt == MediaType::Audiobook));
+        assert!(fp.values().all(|(_, _, _, _, ovr, _)| ovr.is_none()));
+        assert_eq!(db.list_tracks(Some(MediaType::Audiobook)).unwrap().len(), 2);
 
-        // Fingerprints also force rescan instead of skipping if expected media_type disagrees
+        // Switching folder kind via scan_desktop_directory also forces rescan when scanned_folder_kind differs
         scan_desktop_directory(&db, &art_cache, folder.id, &folder_dir, FolderKind::Music)
             .unwrap();
         assert_eq!(db.list_tracks(Some(MediaType::Music)).unwrap().len(), 1);

@@ -2,22 +2,24 @@
 //!
 //! Called exclusively by `Database::open` and `Database::open_in_memory` in `db/mod.rs`.
 //! Every table definition in the initial DDL batch is written with `IF NOT EXISTS` and
-//! reflects the latest schema (v3), while the subsequent `user_version` blocks upgrade
+//! reflects the latest schema (v4), while the subsequent `user_version` blocks upgrade
 //! pre-existing databases created under older app versions.
 //!
 //! Critical invariants:
 //! - `foreign_keys = ON` must remain enabled on every connection so deleting a folder or
 //!   track cascades cleanly through `tracks`, `chapters`, `audiobook_progress`, `bookmarks`,
 //!   `spotify_imports`, `favorites`, and `user_playlist_tracks`.
-//! - Migrations are strictly ordered (v0 -> v1 -> v2 -> v3) and idempotent so an
-//!   interrupted or repeated startup safely converges on `user_version = 3`.
+//! - Migrations are strictly ordered (v0 -> v1 -> v2 -> v3 -> v4) and idempotent so an
+//!   interrupted or repeated startup safely converges on `user_version = 4`.
 //! - Singleton settings/state tables (`queue_meta`, `audio_settings`, `importer_settings`)
 //!   enforce `CHECK (id = 1)` so upserts target a single canonical row.
+
+use std::collections::HashSet;
 
 use rusqlite::Connection;
 
 /// Configures connection PRAGMAs, creates missing tables/indexes, and runs pending
-/// `PRAGMA user_version` migrations up to schema version 3.
+/// `PRAGMA user_version` migrations up to schema version 4.
 ///
 /// PRAGMAs applied on every open:
 /// - `journal_mode = WAL`: allows concurrent readers alongside writers and improves crash recovery.
@@ -61,7 +63,14 @@ pub fn initialize_schema(conn: &Connection) -> rusqlite::Result<()> {
             mtime INTEGER NOT NULL DEFAULT 0,
             size_bytes INTEGER NOT NULL DEFAULT 0,
             lrc_uri TEXT,
-            last_played_at INTEGER
+            last_played_at INTEGER,
+            series TEXT,
+            series_index REAL,
+            subtitle TEXT,
+            parent_dir TEXT,
+            media_type_override TEXT CHECK (media_type_override IS NULL OR media_type_override IN ('music', 'audiobook')),
+            metadata_version INTEGER NOT NULL DEFAULT 0,
+            scanned_folder_kind TEXT
         );
 
         CREATE TABLE IF NOT EXISTS chapters (
@@ -210,7 +219,7 @@ pub fn initialize_schema(conn: &Connection) -> rusqlite::Result<()> {
     )?;
 
     // Schema migrations are checked against `PRAGMA user_version` rather than table presence
-    // alone, so each upgrade step runs once and leaves older installs at version 3.
+    // alone, so each upgrade step runs once and leaves older installs at version 4.
     let user_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
 
     // v0 -> v1: Add `folders.custom_art_hash` for user-supplied folder/playlist cover art
@@ -327,6 +336,50 @@ pub fn initialize_schema(conn: &Connection) -> rusqlite::Result<()> {
             ",
         )?;
         conn.pragma_update(None, "user_version", 3i64)?;
+    }
+
+    // v3 -> v4: Add audiobook series/subtitle metadata, folder parent directory, manual
+    // media_type override, metadata_version, scanned_folder_kind, and series index.
+    if user_version < 4 {
+        let existing_cols: HashSet<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(tracks)")?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<rusqlite::Result<HashSet<_>>>()?;
+            cols
+        };
+
+        let migrations = [
+            ("series", "ALTER TABLE tracks ADD COLUMN series TEXT"),
+            ("series_index", "ALTER TABLE tracks ADD COLUMN series_index REAL"),
+            ("subtitle", "ALTER TABLE tracks ADD COLUMN subtitle TEXT"),
+            ("parent_dir", "ALTER TABLE tracks ADD COLUMN parent_dir TEXT"),
+            (
+                "media_type_override",
+                "ALTER TABLE tracks ADD COLUMN media_type_override TEXT CHECK (media_type_override IS NULL OR media_type_override IN ('music', 'audiobook'))",
+            ),
+            (
+                "metadata_version",
+                "ALTER TABLE tracks ADD COLUMN metadata_version INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "scanned_folder_kind",
+                "ALTER TABLE tracks ADD COLUMN scanned_folder_kind TEXT",
+            ),
+        ];
+
+        for (col, sql) in migrations {
+            if !existing_cols.contains(col) {
+                conn.execute(sql, [])?;
+            }
+        }
+
+        // Created after ALTER TABLE so upgrading v3 DBs never hit "no such column: series".
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tracks_series ON tracks(series)",
+            [],
+        )?;
+        conn.pragma_update(None, "user_version", 4i64)?;
     }
 
     Ok(())

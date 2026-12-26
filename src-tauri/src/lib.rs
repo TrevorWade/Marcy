@@ -230,6 +230,20 @@ async fn set_folder_kind(
     Ok(updated)
 }
 
+/// Manually overrides a track's classification (`music` or `audiobook`), pinning
+/// `media_type_override` so rescans and folder reclassifications preserve the choice.
+#[tauri::command]
+async fn set_track_media_type(
+    app: AppHandle<Wry>,
+    db: State<'_, Arc<Database>>,
+    track_id: i64,
+    media_type: MediaType,
+) -> Result<TrackRecord, String> {
+    let updated = db.set_track_media_type(track_id, media_type)?;
+    let _ = app.emit("marcy://library-updated", ());
+    Ok(updated)
+}
+
 /// Stores custom cover art bytes in `ArtCache` (or clears when `None`/empty), updates
 /// `folders.custom_art_hash`, and emits `marcy://library-updated`.
 #[tauri::command]
@@ -993,6 +1007,7 @@ pub fn run() {
             scan_mediastore_audio,
             add_and_scan_folder,
             set_folder_kind,
+            set_track_media_type,
             set_folder_custom_art,
             scan_folder_cmd,
             scan_all_folders,

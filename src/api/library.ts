@@ -9,7 +9,7 @@
  * - Events listened:
  *   - `marcy://scan-progress` -> `ScanProgressEvent`
  *   - `marcy://library-updated` -> `void`
- * - Commands invoked: `add_and_scan_folder`, `set_folder_kind`, `set_folder_custom_art`,
+ * - Commands invoked: `add_and_scan_folder`, `set_folder_kind`, `set_track_media_type`, `set_folder_custom_art`,
  *   `scan_folder_cmd`, `scan_all_folders`, `import_mediastore_to_library`, `list_folders`,
  *   `remove_folder`, `get_library_tracks`, `get_library_artists`, `get_library_albums`,
  *   `list_recently_played`, `get_track_chapters`, `search_library`, `get_audiobook_progress`,
@@ -58,6 +58,12 @@ export interface TrackRecord {
   sizeBytes: number;
   lrcUri: string | null;
   chapterCount: number;
+  series: string | null;
+  seriesIndex: number | null;
+  subtitle: string | null;
+  parentDir: string | null;
+  mediaTypeOverride: MediaType | null;
+  metadataVersion: number;
 }
 
 export interface ChapterRecord {
@@ -193,6 +199,10 @@ export const addAndScanFolder = (
 /** IPC `set_folder_kind`: toggles a folder between `"music"` and `"audiobook"` classification. */
 export const setFolderKind = (folderId: number, kind: FolderKind) =>
   invoke<FolderRecord>("set_folder_kind", { folderId, kind });
+
+/** IPC `set_track_media_type`: overrides a track's classification and pins it across rescans. */
+export const setTrackMediaType = (trackId: number, mediaType: MediaType) =>
+  invoke<TrackRecord>("set_track_media_type", { trackId, mediaType });
 
 /** IPC `set_folder_custom_art`: stores custom JPEG bytes (`number[]`) or clears art when `null`. */
 export const setFolderCustomArt = (

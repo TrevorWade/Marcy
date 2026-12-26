@@ -4,7 +4,7 @@
 //! Architecture & callers:
 //! - Managed as a shared `Arc<Database>` Tauri singleton in `src/lib.rs`, used by Tauri IPC
 //!   commands, `scanner`, `lyrics`, `importer`, and `PlayerController`.
-//! - Schema DDL and ordered `PRAGMA user_version` (v0 -> v3) migrations live in `schema.rs`
+//! - Schema DDL and ordered `PRAGMA user_version` (v0 -> v4) migrations live in `schema.rs`
 //!   (`journal_mode = WAL`, `foreign_keys = ON`, `synchronous = NORMAL`, `busy_timeout = 5000`).
 //! - Serde-serialized IPC records live in `models.rs` and are re-exported here.
 //!
@@ -306,12 +306,14 @@ pub use models::{
     ChapterRecord, FolderKind, FolderRecord, GroupedSearchResults, ImporterSettings,
     NewChapterInput, NewTrackInput, RecentAudiobook, ScanProgressEvent, ScanSummary,
     SpotifyImportRecord, TopSearchResult, TrackRecord, UserPlaylistSummary,
+    CURRENT_METADATA_VERSION,
 };
 
-/// Lightweight file fingerprint `(mtime_ms, size_bytes, media_type, lrc_uri)` (Unix epoch
-/// milliseconds for `mtime_ms`) used by the scanner to skip unchanged files without re-reading
-/// audio tags.
-pub type FileFingerprint = (i64, u64, MediaType, Option<String>);
+/// Lightweight file fingerprint
+/// `(mtime_ms, size_bytes, lrc_uri, scanned_folder_kind, media_type_override, metadata_version)`
+/// (Unix epoch milliseconds for `mtime_ms`) used by the scanner to skip unchanged files
+/// without re-reading audio tags.
+pub type FileFingerprint = (i64, u64, Option<String>, Option<String>, Option<MediaType>, i32);
 
 /// Thread-safe handle to Marcy's SQLite database protected by a `Mutex<Connection>`.
 pub struct Database {
@@ -343,6 +345,7 @@ fn parse_media_type(s: &str) -> MediaType {
 
 fn row_to_track(row: &Row<'_>) -> rusqlite::Result<TrackRecord> {
     let mt_raw: String = row.get("media_type")?;
+    let override_raw: Option<String> = row.get("media_type_override")?;
     Ok(TrackRecord {
         id: row.get("id")?,
         folder_id: row.get("folder_id")?,
@@ -361,6 +364,12 @@ fn row_to_track(row: &Row<'_>) -> rusqlite::Result<TrackRecord> {
         size_bytes: row.get::<_, i64>("size_bytes")?.max(0) as u64,
         lrc_uri: row.get("lrc_uri")?,
         chapter_count: row.get::<_, Option<i64>>("chapter_count")?.unwrap_or(0).max(0) as u32,
+        series: row.get("series")?,
+        series_index: row.get("series_index")?,
+        subtitle: row.get("subtitle")?,
+        parent_dir: row.get("parent_dir")?,
+        media_type_override: override_raw.as_deref().map(parse_media_type),
+        metadata_version: row.get::<_, i64>("metadata_version")? as i32,
     })
 }
 
@@ -368,14 +377,15 @@ fn row_to_track(row: &Row<'_>) -> rusqlite::Result<TrackRecord> {
 const TRACK_SELECT_SQL: &str = "
     SELECT t.id, t.folder_id, t.uri, t.file_name, t.media_type, t.title, t.artist,
            t.album_artist, t.album, t.track_no, t.disc_no, t.duration_ms, t.art_hash,
-           t.mtime, t.size_bytes, t.lrc_uri,
+           t.mtime, t.size_bytes, t.lrc_uri, t.series, t.series_index, t.subtitle,
+           t.parent_dir, t.media_type_override, t.metadata_version,
            (SELECT COUNT(*) FROM chapters c WHERE c.track_id = t.id) AS chapter_count
     FROM tracks t
 ";
 
 impl Database {
     /// Opens (or creates) the SQLite database file at `path`, creates missing parent
-    /// directories, applies PRAGMAs, and runs pending v0 -> v3 schema migrations.
+    /// directories, applies PRAGMAs, and runs pending v0 -> v4 schema migrations.
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -389,7 +399,7 @@ impl Database {
         })
     }
 
-    /// Opens an isolated in-memory SQLite database initialized to schema v3 (used by tests).
+    /// Opens an isolated in-memory SQLite database initialized to schema v4 (used by tests).
     pub fn open_in_memory() -> Result<Self, String> {
         let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
         schema::initialize_schema(&conn).map_err(|e| e.to_string())?;
@@ -442,10 +452,12 @@ impl Database {
         Ok(folder)
     }
 
-    /// Updates `tracks.media_type` for any track in `folder_id` whose current classification
-    /// differs from `classify_media_type(file_name, folder_kind)`.
+    /// Updates `tracks.media_type` for any unpinned track in `folder_id` whose current
+    /// classification differs from `classify_media_type(file_name, folder_kind)`, resetting
+    /// `metadata_version = 0` on affected rows.
     ///
-    /// Rebuilds the FTS5 index if at least one track changed; returns the count of updated rows.
+    /// Tracks with `media_type_override IS NOT NULL` are skipped. Rebuilds the FTS5 index
+    /// if at least one track changed; returns the count of updated rows.
     pub fn reclassify_folder_tracks(
         &self,
         folder_id: i64,
@@ -455,7 +467,10 @@ impl Database {
             let mut conn = self.conn.lock().unwrap();
             let rows: Vec<(i64, String, String)> = {
                 let mut stmt = conn
-                    .prepare("SELECT id, file_name, media_type FROM tracks WHERE folder_id = ?1")
+                    .prepare(
+                        "SELECT id, file_name, media_type FROM tracks
+                         WHERE folder_id = ?1 AND media_type_override IS NULL",
+                    )
                     .map_err(|e| e.to_string())?;
                 let mapped = stmt
                     .query_map(params![folder_id], |row| {
@@ -479,7 +494,9 @@ impl Database {
                 let tx = conn.transaction().map_err(|e| e.to_string())?;
                 {
                     let mut upd = tx
-                        .prepare("UPDATE tracks SET media_type = ?1 WHERE id = ?2")
+                        .prepare(
+                            "UPDATE tracks SET media_type = ?1, metadata_version = 0 WHERE id = ?2",
+                        )
                         .map_err(|e| e.to_string())?;
                     for &(id, mt_str) in &pending {
                         upd.execute(params![mt_str, id]).map_err(|e| e.to_string())?;
@@ -498,8 +515,9 @@ impl Database {
         Ok(updated)
     }
 
-    /// Changes a folder's `FolderKind`, reclassifies its tracks (and FTS5 index), and returns
-    /// the updated `FolderRecord`. Errors if `folder_id` does not exist.
+    /// Changes a folder's `FolderKind`, resets `metadata_version = 0` on all unpinned rows
+    /// so the next scan re-evaluates multi-signal detection, reclassifies its unpinned tracks
+    /// (and FTS5 index), and returns the updated `FolderRecord`. Errors if `folder_id` does not exist.
     pub fn set_folder_kind(
         &self,
         folder_id: i64,
@@ -507,11 +525,21 @@ impl Database {
     ) -> Result<FolderRecord, String> {
         let changed = {
             let conn = self.conn.lock().unwrap();
-            conn.execute(
-                "UPDATE folders SET kind = ?1 WHERE id = ?2",
-                params![kind.as_str(), folder_id],
-            )
-            .map_err(|e| e.to_string())?
+            let updated = conn
+                .execute(
+                    "UPDATE folders SET kind = ?1 WHERE id = ?2",
+                    params![kind.as_str(), folder_id],
+                )
+                .map_err(|e| e.to_string())?;
+            if updated > 0 {
+                conn.execute(
+                    "UPDATE tracks SET metadata_version = 0
+                     WHERE folder_id = ?1 AND media_type_override IS NULL",
+                    params![folder_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            updated
         };
         if changed == 0 {
             return Err(format!("Folder {folder_id} not found"));
@@ -519,6 +547,30 @@ impl Database {
         self.reclassify_folder_tracks(folder_id, kind)?;
         self.get_folder(folder_id)?
             .ok_or_else(|| format!("Folder {folder_id} not found"))
+    }
+
+    /// Manually overrides a track's classification (`music` or `audiobook`), pinning
+    /// `media_type_override` so folder reclassification and rescans preserve the choice.
+    pub fn set_track_media_type(
+        &self,
+        track_id: i64,
+        media_type: MediaType,
+    ) -> Result<TrackRecord, String> {
+        let mt = media_type_str(media_type);
+        let changed = {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE tracks SET media_type = ?1, media_type_override = ?1 WHERE id = ?2",
+                params![mt, track_id],
+            )
+            .map_err(|e| e.to_string())?
+        };
+        if changed == 0 {
+            return Err(format!("Track {track_id} not found"));
+        }
+        self.rebuild_search_index()?;
+        self.get_track(track_id)?
+            .ok_or_else(|| format!("Track {track_id} not found"))
     }
 
     pub fn list_folders(&self) -> Result<Vec<FolderRecord>, String> {
@@ -614,18 +666,24 @@ impl Database {
     ) -> Result<HashMap<String, FileFingerprint>, String> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
-            .prepare("SELECT uri, mtime, size_bytes, media_type, lrc_uri FROM tracks WHERE folder_id = ?1")
+            .prepare(
+                "SELECT uri, mtime, size_bytes, lrc_uri, scanned_folder_kind,
+                        media_type_override, metadata_version
+                 FROM tracks WHERE folder_id = ?1",
+            )
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![folder_id], |row| {
-                let mt_raw: String = row.get(3)?;
+                let override_raw: Option<String> = row.get(5)?;
                 Ok((
                     row.get::<_, String>(0)?,
                     (
                         row.get::<_, i64>(1)?,
                         row.get::<_, i64>(2)?.max(0) as u64,
-                        parse_media_type(&mt_raw),
+                        row.get::<_, Option<String>>(3)?,
                         row.get::<_, Option<String>>(4)?,
+                        override_raw.as_deref().map(parse_media_type),
+                        row.get::<_, i64>(6)? as i32,
                     ),
                 ))
             })
@@ -640,7 +698,8 @@ impl Database {
     }
 
     /// Upserts a track keyed by `uri` and atomically replaces all of its `chapters` rows
-    /// inside a single transaction. Returns the track's row ID.
+    /// inside a single transaction. Preserves `tracks.id` and any manual `media_type_override`.
+    /// Returns the track's row ID.
     pub fn upsert_track_with_chapters(
         &self,
         input: &NewTrackInput,
@@ -652,12 +711,13 @@ impl Database {
         tx.execute(
             "INSERT INTO tracks (
                 folder_id, uri, file_name, media_type, title, artist, album_artist,
-                album, track_no, disc_no, duration_ms, art_hash, mtime, size_bytes, lrc_uri
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                album, track_no, disc_no, duration_ms, art_hash, mtime, size_bytes, lrc_uri,
+                series, series_index, subtitle, parent_dir, scanned_folder_kind, metadata_version
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
             ON CONFLICT(uri) DO UPDATE SET
                 folder_id = excluded.folder_id,
                 file_name = excluded.file_name,
-                media_type = excluded.media_type,
+                media_type = COALESCE(tracks.media_type_override, excluded.media_type),
                 title = excluded.title,
                 artist = excluded.artist,
                 album_artist = excluded.album_artist,
@@ -668,7 +728,13 @@ impl Database {
                 art_hash = excluded.art_hash,
                 mtime = excluded.mtime,
                 size_bytes = excluded.size_bytes,
-                lrc_uri = excluded.lrc_uri",
+                lrc_uri = excluded.lrc_uri,
+                series = excluded.series,
+                series_index = excluded.series_index,
+                subtitle = excluded.subtitle,
+                parent_dir = excluded.parent_dir,
+                scanned_folder_kind = excluded.scanned_folder_kind,
+                metadata_version = excluded.metadata_version",
             params![
                 input.folder_id,
                 input.uri,
@@ -685,6 +751,12 @@ impl Database {
                 input.mtime,
                 input.size_bytes as i64,
                 input.lrc_uri,
+                input.series,
+                input.series_index,
+                input.subtitle,
+                input.parent_dir,
+                input.scanned_folder_kind.as_str(),
+                input.metadata_version as i64,
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -891,7 +963,8 @@ impl Database {
             .prepare(
                 "SELECT t.id, t.folder_id, t.uri, t.file_name, t.media_type, t.title, t.artist,
                         t.album_artist, t.album, t.track_no, t.disc_no, t.duration_ms, t.art_hash,
-                        t.mtime, t.size_bytes, t.lrc_uri,
+                        t.mtime, t.size_bytes, t.lrc_uri, t.series, t.series_index, t.subtitle,
+                        t.parent_dir, t.media_type_override, t.metadata_version,
                         (SELECT COUNT(*) FROM chapters c WHERE c.track_id = t.id) AS chapter_count
                  FROM tracks t
                  WHERE t.media_type = 'music' AND t.last_played_at IS NOT NULL
@@ -973,7 +1046,8 @@ impl Database {
         let sql = "
             SELECT t.id, t.folder_id, t.uri, t.file_name, t.media_type, t.title, t.artist,
                    t.album_artist, t.album, t.track_no, t.disc_no, t.duration_ms, t.art_hash,
-                   t.mtime, t.size_bytes, t.lrc_uri,
+                   t.mtime, t.size_bytes, t.lrc_uri, t.series, t.series_index, t.subtitle,
+                   t.parent_dir, t.media_type_override, t.metadata_version,
                    (SELECT COUNT(*) FROM chapters c WHERE c.track_id = t.id) AS chapter_count,
                    p.position_ms, p.chapter_index, p.playback_speed, p.updated_at
             FROM audiobook_progress p
@@ -1070,7 +1144,7 @@ impl Database {
                     CAST(id AS TEXT),
                     title,
                     artist,
-                    album
+                    TRIM(COALESCE(series, '') || ' ' || COALESCE(subtitle, '') || ' ' || album)
              FROM tracks",
             [],
         )
@@ -2269,6 +2343,12 @@ mod tests {
                     mtime: 100,
                     size_bytes: 5000,
                     lrc_uri: None,
+                    series: None,
+                    series_index: None,
+                    subtitle: None,
+                    parent_dir: None,
+                    scanned_folder_kind: FolderKind::Audiobook,
+                    metadata_version: CURRENT_METADATA_VERSION,
                 },
                 &[
                     NewChapterInput {
@@ -2335,6 +2415,12 @@ mod tests {
                     mtime: 1,
                     size_bytes: 1000,
                     lrc_uri: None,
+                    series: None,
+                    series_index: None,
+                    subtitle: None,
+                    parent_dir: None,
+                    scanned_folder_kind: FolderKind::Music,
+                    metadata_version: CURRENT_METADATA_VERSION,
                 },
                 &[],
             )
@@ -2359,6 +2445,12 @@ mod tests {
                 mtime: 2,
                 size_bytes: 2048,
                 lrc_uri: None,
+                series: None,
+                series_index: None,
+                subtitle: None,
+                parent_dir: None,
+                scanned_folder_kind: FolderKind::Music,
+                metadata_version: CURRENT_METADATA_VERSION,
             },
             &[],
         )
@@ -2381,6 +2473,12 @@ mod tests {
                 mtime: 3,
                 size_bytes: 99_999,
                 lrc_uri: None,
+                series: None,
+                series_index: None,
+                subtitle: None,
+                parent_dir: None,
+                scanned_folder_kind: FolderKind::Audiobook,
+                metadata_version: CURRENT_METADATA_VERSION,
             },
             &[],
         )
@@ -2457,6 +2555,12 @@ mod tests {
                     mtime: 1,
                     size_bytes: 1000,
                     lrc_uri: None,
+                    series: None,
+                    series_index: None,
+                    subtitle: None,
+                    parent_dir: None,
+                    scanned_folder_kind: FolderKind::Music,
+                    metadata_version: CURRENT_METADATA_VERSION,
                 },
                 &[],
             )
@@ -2479,6 +2583,12 @@ mod tests {
                     mtime: 1,
                     size_bytes: 1000,
                     lrc_uri: None,
+                    series: None,
+                    series_index: None,
+                    subtitle: None,
+                    parent_dir: None,
+                    scanned_folder_kind: FolderKind::Music,
+                    metadata_version: CURRENT_METADATA_VERSION,
                 },
                 &[],
             )
@@ -2501,6 +2611,12 @@ mod tests {
                     mtime: 1,
                     size_bytes: 1000,
                     lrc_uri: None,
+                    series: None,
+                    series_index: None,
+                    subtitle: None,
+                    parent_dir: None,
+                    scanned_folder_kind: FolderKind::Music,
+                    metadata_version: CURRENT_METADATA_VERSION,
                 },
                 &[],
             )
@@ -2764,7 +2880,7 @@ mod tests {
 
         schema::initialize_schema(&conn).unwrap();
         let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(ver, 3);
+        assert_eq!(ver, 4);
 
         let db = Database {
             conn: Mutex::new(conn),
@@ -2813,6 +2929,12 @@ mod tests {
                     mtime: 1,
                     size_bytes: 1000,
                     lrc_uri: None,
+                    series: None,
+                    series_index: None,
+                    subtitle: None,
+                    parent_dir: None,
+                    scanned_folder_kind: FolderKind::Music,
+                    metadata_version: CURRENT_METADATA_VERSION,
                 },
                 &[],
             )
@@ -2835,6 +2957,12 @@ mod tests {
                 mtime: 1,
                 size_bytes: 5000,
                 lrc_uri: None,
+                series: None,
+                series_index: None,
+                subtitle: None,
+                parent_dir: None,
+                scanned_folder_kind: FolderKind::Audiobook,
+                metadata_version: CURRENT_METADATA_VERSION,
             },
             &[],
         )
@@ -2863,7 +2991,7 @@ mod tests {
 
         schema::initialize_schema(&conn).unwrap();
         let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(ver, 3);
+        assert_eq!(ver, 4);
 
         let table_count: i64 = conn
             .query_row(
@@ -2897,6 +3025,12 @@ mod tests {
                     mtime: 1,
                     size_bytes: 100,
                     lrc_uri: None,
+                    series: None,
+                    series_index: None,
+                    subtitle: None,
+                    parent_dir: None,
+                    scanned_folder_kind: FolderKind::Music,
+                    metadata_version: CURRENT_METADATA_VERSION,
                 },
                 &[],
             )
@@ -2937,6 +3071,12 @@ mod tests {
                         mtime: 1,
                         size_bytes: 100,
                         lrc_uri: None,
+                        series: None,
+                        series_index: None,
+                        subtitle: None,
+                        parent_dir: None,
+                        scanned_folder_kind: FolderKind::Music,
+                        metadata_version: CURRENT_METADATA_VERSION,
                     },
                     &[],
                 )
@@ -2983,5 +3123,354 @@ mod tests {
         db.delete_user_playlist(pl.id).unwrap();
         assert!(db.list_user_playlists().unwrap().is_empty());
         assert!(db.get_user_playlist_tracks(pl.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn schema_v3_migrates_to_v4_preserving_progress_and_bookmarks() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE folders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                uri_or_path TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK (kind IN ('music', 'audiobook')),
+                last_scanned_at INTEGER,
+                custom_art_hash TEXT
+            );
+            CREATE TABLE tracks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+                uri TEXT NOT NULL UNIQUE,
+                file_name TEXT NOT NULL,
+                media_type TEXT NOT NULL CHECK (media_type IN ('music', 'audiobook')),
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                album_artist TEXT NOT NULL,
+                album TEXT NOT NULL,
+                track_no INTEGER,
+                disc_no INTEGER,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                art_hash TEXT,
+                mtime INTEGER NOT NULL DEFAULT 0,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                lrc_uri TEXT,
+                last_played_at INTEGER
+            );
+            CREATE TABLE audiobook_progress (
+                track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+                position_ms INTEGER NOT NULL DEFAULT 0,
+                chapter_index INTEGER NOT NULL DEFAULT 0,
+                playback_speed REAL NOT NULL DEFAULT 1.0,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE bookmarks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+                position_ms INTEGER NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL
+            );
+            INSERT INTO folders (id, uri_or_path, name, kind) VALUES (1, '/books', 'Audiobooks', 'audiobook');
+            INSERT INTO tracks (id, folder_id, uri, file_name, media_type, title, artist, album_artist, album, duration_ms, mtime, size_bytes)
+                VALUES (42, 1, '/books/dune.m4b', 'dune.m4b', 'audiobook', 'Dune', 'Frank Herbert', 'Frank Herbert', 'Dune', 3600000, 100, 5000);
+            INSERT INTO audiobook_progress (track_id, position_ms, chapter_index, playback_speed, updated_at)
+                VALUES (42, 123456, 2, 1.5, 999);
+            INSERT INTO bookmarks (id, track_id, position_ms, note, created_at)
+                VALUES (7, 42, 654321, 'Fear is the mind-killer', 1000);
+            PRAGMA user_version = 3;
+            ",
+        )
+        .unwrap();
+
+        schema::initialize_schema(&conn).unwrap();
+        let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver, 4);
+
+        let cols: HashSet<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(tracks)").unwrap();
+            stmt.query_map([], |row| row.get::<_, String>(1))
+                .unwrap()
+                .collect::<rusqlite::Result<HashSet<_>>>()
+                .unwrap()
+        };
+        for required in [
+            "series",
+            "series_index",
+            "subtitle",
+            "parent_dir",
+            "media_type_override",
+            "metadata_version",
+            "scanned_folder_kind",
+        ] {
+            assert!(cols.contains(required), "Missing migrated column: {required}");
+        }
+
+        let db = Database {
+            conn: Mutex::new(conn),
+        };
+        let before = db.get_track(42).unwrap().unwrap();
+        assert_eq!(before.metadata_version, 0);
+        assert!(before.series.is_none());
+        assert!(before.series_index.is_none());
+        assert!(before.subtitle.is_none());
+        assert!(before.parent_dir.is_none());
+        assert!(before.media_type_override.is_none());
+
+        let upserted_id = db
+            .upsert_track_with_chapters(
+                &NewTrackInput {
+                    folder_id: 1,
+                    uri: "/books/dune.m4b".into(),
+                    file_name: "dune.m4b".into(),
+                    media_type: MediaType::Audiobook,
+                    title: "Dune".into(),
+                    artist: "Frank Herbert".into(),
+                    album_artist: "Frank Herbert".into(),
+                    album: "Dune".into(),
+                    track_no: None,
+                    disc_no: None,
+                    duration_ms: 3600_000,
+                    art_hash: None,
+                    mtime: 100,
+                    size_bytes: 5000,
+                    lrc_uri: None,
+                    series: Some("Dune Chronicles".into()),
+                    series_index: Some(1.0),
+                    subtitle: Some("Book 1".into()),
+                    parent_dir: Some("/books".into()),
+                    scanned_folder_kind: FolderKind::Audiobook,
+                    metadata_version: CURRENT_METADATA_VERSION,
+                },
+                &[],
+            )
+            .unwrap();
+        assert_eq!(upserted_id, 42);
+
+        let progress = db.get_audiobook_progress(42).unwrap().unwrap();
+        assert_eq!(progress.position_ms, 123_456);
+        assert_eq!(progress.chapter_index, 2);
+        assert!((progress.playback_speed - 1.5).abs() < 0.001);
+
+        let bookmarks = db.list_bookmarks(42).unwrap();
+        assert_eq!(bookmarks.len(), 1);
+        assert_eq!(bookmarks[0].id, 7);
+        assert_eq!(bookmarks[0].note, "Fear is the mind-killer");
+    }
+
+    #[test]
+    fn set_track_media_type_sets_override_surviving_reclassify_and_upsert() {
+        let db = Database::open_in_memory().unwrap();
+        let folder = db
+            .upsert_folder("/mix", "Mix", FolderKind::Music)
+            .unwrap();
+        let id = db
+            .upsert_track_with_chapters(
+                &NewTrackInput {
+                    folder_id: folder.id,
+                    uri: "/mix/story.mp3".into(),
+                    file_name: "story.mp3".into(),
+                    media_type: MediaType::Music,
+                    title: "Story".into(),
+                    artist: "Narrator".into(),
+                    album_artist: "Narrator".into(),
+                    album: "Tales".into(),
+                    track_no: None,
+                    disc_no: None,
+                    duration_ms: 300_000,
+                    art_hash: None,
+                    mtime: 1,
+                    size_bytes: 2048,
+                    lrc_uri: None,
+                    series: None,
+                    series_index: None,
+                    subtitle: None,
+                    parent_dir: Some("/mix".into()),
+                    scanned_folder_kind: FolderKind::Music,
+                    metadata_version: CURRENT_METADATA_VERSION,
+                },
+                &[],
+            )
+            .unwrap();
+
+        let updated = db.set_track_media_type(id, MediaType::Audiobook).unwrap();
+        assert_eq!(updated.media_type, MediaType::Audiobook);
+        assert_eq!(updated.media_type_override, Some(MediaType::Audiobook));
+
+        db.reclassify_folder_tracks(folder.id, FolderKind::Music)
+            .unwrap();
+        let after_reclassify = db.get_track(id).unwrap().unwrap();
+        assert_eq!(after_reclassify.media_type, MediaType::Audiobook);
+        assert_eq!(
+            after_reclassify.media_type_override,
+            Some(MediaType::Audiobook)
+        );
+
+        db.upsert_track_with_chapters(
+            &NewTrackInput {
+                folder_id: folder.id,
+                uri: "/mix/story.mp3".into(),
+                file_name: "story.mp3".into(),
+                media_type: MediaType::Music,
+                title: "Story".into(),
+                artist: "Narrator".into(),
+                album_artist: "Narrator".into(),
+                album: "Tales".into(),
+                track_no: None,
+                disc_no: None,
+                duration_ms: 300_000,
+                art_hash: None,
+                mtime: 2,
+                size_bytes: 2048,
+                lrc_uri: None,
+                series: None,
+                series_index: None,
+                subtitle: None,
+                parent_dir: Some("/mix".into()),
+                scanned_folder_kind: FolderKind::Music,
+                metadata_version: CURRENT_METADATA_VERSION,
+            },
+            &[],
+        )
+        .unwrap();
+        let after_upsert = db.get_track(id).unwrap().unwrap();
+        assert_eq!(after_upsert.media_type, MediaType::Audiobook);
+        assert_eq!(
+            after_upsert.media_type_override,
+            Some(MediaType::Audiobook)
+        );
+    }
+
+    #[test]
+    fn set_folder_kind_reclassifies_unpinned_and_resets_metadata_version() {
+        let db = Database::open_in_memory().unwrap();
+        let folder = db
+            .upsert_folder("/mixed", "Mixed", FolderKind::Music)
+            .unwrap();
+        let unpinned_id = db
+            .upsert_track_with_chapters(
+                &NewTrackInput {
+                    folder_id: folder.id,
+                    uri: "/mixed/a.mp3".into(),
+                    file_name: "a.mp3".into(),
+                    media_type: MediaType::Music,
+                    title: "A".into(),
+                    artist: "Artist".into(),
+                    album_artist: "Artist".into(),
+                    album: "Album".into(),
+                    track_no: None,
+                    disc_no: None,
+                    duration_ms: 180_000,
+                    art_hash: None,
+                    mtime: 1,
+                    size_bytes: 1000,
+                    lrc_uri: None,
+                    series: None,
+                    series_index: None,
+                    subtitle: None,
+                    parent_dir: Some("/mixed".into()),
+                    scanned_folder_kind: FolderKind::Music,
+                    metadata_version: CURRENT_METADATA_VERSION,
+                },
+                &[],
+            )
+            .unwrap();
+        let pinned_id = db
+            .upsert_track_with_chapters(
+                &NewTrackInput {
+                    folder_id: folder.id,
+                    uri: "/mixed/b.mp3".into(),
+                    file_name: "b.mp3".into(),
+                    media_type: MediaType::Music,
+                    title: "B".into(),
+                    artist: "Artist".into(),
+                    album_artist: "Artist".into(),
+                    album: "Album".into(),
+                    track_no: None,
+                    disc_no: None,
+                    duration_ms: 180_000,
+                    art_hash: None,
+                    mtime: 1,
+                    size_bytes: 1000,
+                    lrc_uri: None,
+                    series: None,
+                    series_index: None,
+                    subtitle: None,
+                    parent_dir: Some("/mixed".into()),
+                    scanned_folder_kind: FolderKind::Music,
+                    metadata_version: CURRENT_METADATA_VERSION,
+                },
+                &[],
+            )
+            .unwrap();
+        db.set_track_media_type(pinned_id, MediaType::Music)
+            .unwrap();
+
+        db.set_folder_kind(folder.id, FolderKind::Audiobook)
+            .unwrap();
+
+        let fps = db.get_folder_file_fingerprints(folder.id).unwrap();
+        let unpinned_fp = fps.get("/mixed/a.mp3").unwrap();
+        let pinned_fp = fps.get("/mixed/b.mp3").unwrap();
+        assert_eq!(unpinned_fp.5, 0);
+        assert!(unpinned_fp.4.is_none());
+        assert_eq!(pinned_fp.4, Some(MediaType::Music));
+        assert_eq!(pinned_fp.5, CURRENT_METADATA_VERSION);
+
+        assert_eq!(
+            db.get_track(unpinned_id).unwrap().unwrap().media_type,
+            MediaType::Audiobook
+        );
+        assert_eq!(
+            db.get_track(pinned_id).unwrap().unwrap().media_type,
+            MediaType::Music
+        );
+    }
+
+    #[test]
+    fn fts5_search_matches_audiobooks_by_series_and_subtitle() {
+        let db = Database::open_in_memory().unwrap();
+        let folder = db
+            .upsert_folder("/books", "Books", FolderKind::Audiobook)
+            .unwrap();
+        let id = db
+            .upsert_track_with_chapters(
+                &NewTrackInput {
+                    folder_id: folder.id,
+                    uri: "/books/dcc7.m4b".into(),
+                    file_name: "dcc7.m4b".into(),
+                    media_type: MediaType::Audiobook,
+                    title: "This Inevitable Ruin".into(),
+                    artist: "Matt Dinniman".into(),
+                    album_artist: "Matt Dinniman".into(),
+                    album: "This Inevitable Ruin".into(),
+                    track_no: None,
+                    disc_no: None,
+                    duration_ms: 90_000_000,
+                    art_hash: None,
+                    mtime: 1,
+                    size_bytes: 500_000,
+                    lrc_uri: None,
+                    series: Some("Dungeon Crawler Carl".into()),
+                    series_index: Some(7.0),
+                    subtitle: Some("Book 7".into()),
+                    parent_dir: Some("/books/DCC".into()),
+                    scanned_folder_kind: FolderKind::Audiobook,
+                    metadata_version: CURRENT_METADATA_VERSION,
+                },
+                &[],
+            )
+            .unwrap();
+        db.rebuild_search_index().unwrap();
+
+        let res = db.search_grouped("Dungeon Crawler").unwrap();
+        assert_eq!(res.audiobooks.len(), 1);
+        assert_eq!(res.audiobooks[0].id, id);
+        assert_eq!(res.audiobooks[0].title, "This Inevitable Ruin");
+
+        let by_sub = db.search_grouped("Book 7").unwrap();
+        assert_eq!(by_sub.audiobooks.len(), 1);
+        assert_eq!(by_sub.audiobooks[0].id, id);
     }
 }
