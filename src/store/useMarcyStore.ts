@@ -943,10 +943,11 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
         if (curUri) {
           void syncChaptersForUri(curUri);
         }
+        const EXPECTED_METADATA_VERSION = 2;
         if (
           !autoRescanAttempted &&
           !get().scanning &&
-          tracks.some((t) => t.metadataVersion < 1)
+          tracks.some((t) => t.metadataVersion < EXPECTED_METADATA_VERSION)
         ) {
           autoRescanAttempted = true;
           void runRescanAll("Updating audiobook library metadata…");

@@ -799,6 +799,7 @@ where
     if summary.scanned_files > 0 {
         reconcile_persisted_folder_series(db, folder_id, folder_kind)?;
     }
+    db.deduplicate_overlapping_tracks()?;
     db.touch_folder_scanned(folder_id)?;
     db.rebuild_search_index()?;
     on_batch_updated();
@@ -1018,6 +1019,7 @@ fn scan_android_saf_folder<R: Runtime>(
     if summary.scanned_files > 0 {
         reconcile_persisted_folder_series(db, folder_id, folder_kind)?;
     }
+    db.deduplicate_overlapping_tracks()?;
     db.touch_folder_scanned(folder_id)?;
     db.rebuild_search_index()?;
     let _ = app.emit("marcy://library-updated", ());
@@ -1054,6 +1056,7 @@ pub fn import_mediastore_music<R: Runtime>(
     emit_scan_progress(app, folder.id, &folder.name, FolderKind::Music, "scanning", 0, total);
 
     let existing = db.get_folder_file_fingerprints(folder.id)?;
+    let non_ms_keys = db.list_non_mediastore_file_keys()?;
     let mut sibling_audiobook_count_by_dir: HashMap<String, usize> = HashMap::new();
     for entry in &entries {
         let Some(dir_key) = normalized_parent_dir_key(entry.parent_dir.as_deref()) else {
@@ -1077,9 +1080,39 @@ pub fn import_mediastore_music<R: Runtime>(
     let mut last_emit = Instant::now();
 
     for (idx, entry) in entries.into_iter().enumerate() {
+        let processed = idx + 1;
+        if entry.size_bytes > 0 {
+            let ms_name = entry.file_name.to_ascii_lowercase();
+            let ms_dir = normalized_parent_dir_key(entry.parent_dir.as_deref())
+                .map(|s| s.to_ascii_lowercase());
+            let dup_of_non_ms = non_ms_keys.iter().any(|(name, size, dir, dur)| {
+                *size == entry.size_bytes
+                    && *name == ms_name
+                    && match (ms_dir.as_deref(), dir.as_deref()) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => true,
+                    }
+                    && (*dur == 0 || entry.duration_ms == 0 || dur.abs_diff(entry.duration_ms) <= 2_000)
+            });
+            if dup_of_non_ms {
+                summary.skipped_unchanged += 1;
+                if idx == 0 || processed == total || last_emit.elapsed() >= Duration::from_millis(200) {
+                    emit_scan_progress(
+                        app,
+                        folder.id,
+                        &folder.name,
+                        FolderKind::Music,
+                        "scanning",
+                        processed,
+                        total,
+                    );
+                    last_emit = Instant::now();
+                }
+                continue;
+            }
+        }
         active_uris.insert(entry.uri.clone());
         let expected_media_type = classify_media_type(&entry.file_name, FolderKind::Music);
-        let processed = idx + 1;
         let sibling_audiobook_count = normalized_parent_dir_key(entry.parent_dir.as_deref())
             .and_then(|dir_key| sibling_audiobook_count_by_dir.get(dir_key).copied())
             .unwrap_or(0);
@@ -1196,6 +1229,7 @@ pub fn import_mediastore_music<R: Runtime>(
     if summary.scanned_files > 0 {
         reconcile_persisted_folder_series(db, folder.id, FolderKind::Music)?;
     }
+    db.deduplicate_overlapping_tracks()?;
     db.touch_folder_scanned(folder.id)?;
     db.rebuild_search_index()?;
     let _ = app.emit("marcy://library-updated", ());

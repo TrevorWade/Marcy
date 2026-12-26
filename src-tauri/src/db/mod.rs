@@ -383,6 +383,37 @@ const TRACK_SELECT_SQL: &str = "
     FROM tracks t
 ";
 
+/// Extracts `(authority, document_id)` from an Android SAF document URI of the form
+/// `content://<authority>/tree/<tree_id>/document/<doc_id>`.
+fn extract_saf_authority_and_doc_id(uri: &str) -> Option<(&str, &str)> {
+    let without_query = uri.split(['?', '#']).next()?;
+    let rest = without_query.strip_prefix("content://")?;
+    let (authority, after_authority) = rest.split_once("/tree/")?;
+    if authority.is_empty() || authority.contains('/') {
+        return None;
+    }
+    let (tree_id, doc_id) = after_authority.split_once("/document/")?;
+    if tree_id.is_empty() || doc_id.is_empty() {
+        return None;
+    }
+    Some((authority, doc_id))
+}
+
+fn normalized_opt_dir(dir: Option<&str>) -> Option<&str> {
+    dir.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn compatible_parent_dir(a: Option<&str>, b: Option<&str>) -> bool {
+    match (normalized_opt_dir(a), normalized_opt_dir(b)) {
+        (Some(da), Some(db)) => da.eq_ignore_ascii_case(db),
+        _ => true,
+    }
+}
+
+fn compatible_duration(a: u64, b: u64) -> bool {
+    a == 0 || b == 0 || a.abs_diff(b) <= 2_000
+}
+
 impl Database {
     /// Opens (or creates) the SQLite database file at `path`, creates missing parent
     /// directories, applies PRAGMAs, and runs pending v0 -> v4 schema migrations.
@@ -394,9 +425,201 @@ impl Database {
         let conn = Connection::open(path).map_err(|e| format!("Failed to open SQLite: {e}"))?;
         schema::initialize_schema(&conn)
             .map_err(|e| format!("Failed to initialize SQLite schema: {e}"))?;
-        Ok(Self {
+        let db = Self {
             conn: Mutex::new(conn),
-        })
+        };
+        let _ = db.deduplicate_overlapping_tracks();
+        Ok(db)
+    }
+
+    /// Returns `(lower_file_name, size_bytes, lower_parent_dir, duration_ms)` for every track
+    /// outside the virtual `mediastore://audio` folder so MediaStore scans can skip duplicates
+    /// already indexed via SAF or local folders.
+    pub fn list_non_mediastore_file_keys(
+        &self,
+    ) -> Result<Vec<(String, u64, Option<String>, u64)>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT t.file_name, t.size_bytes, t.parent_dir, t.duration_ms
+                 FROM tracks t
+                 JOIN folders f ON f.id = t.folder_id
+                 WHERE f.uri_or_path != 'mediastore://audio'",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                let file_name: String = row.get(0)?;
+                let size_bytes = row.get::<_, i64>(1)?.max(0) as u64;
+                let parent_dir: Option<String> = row.get(2)?;
+                let duration_ms = row.get::<_, i64>(3)?.max(0) as u64;
+                Ok((
+                    file_name.to_ascii_lowercase(),
+                    size_bytes,
+                    normalized_opt_dir(parent_dir.as_deref()).map(|s| s.to_ascii_lowercase()),
+                    duration_ms,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    /// Losslessly removes duplicate tracks produced by overlapping Android SAF parent/child tree
+    /// grants or by having both `mediastore://audio` and SAF/local folders index the same file.
+    ///
+    /// Migrates favorites, playlist memberships, audiobook progress (keeping the newest
+    /// `updated_at`), and bookmarks from each deleted duplicate onto the surviving row before
+    /// deleting the duplicate. Rebuilds FTS5 if any rows were removed.
+    pub fn deduplicate_overlapping_tracks(&self) -> Result<usize, String> {
+        struct DedupRow {
+            id: i64,
+            uri: String,
+            file_name: String,
+            size_bytes: u64,
+            duration_ms: u64,
+            parent_dir: Option<String>,
+            folder_uri: String,
+        }
+
+        let removed = {
+            let mut conn = self.conn.lock().unwrap();
+            let rows: Vec<DedupRow> = {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT t.id, t.uri, t.file_name, t.size_bytes, t.duration_ms, t.parent_dir, f.uri_or_path
+                         FROM tracks t
+                         JOIN folders f ON f.id = t.folder_id
+                         ORDER BY t.id ASC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let mapped = stmt
+                    .query_map([], |row| {
+                        Ok(DedupRow {
+                            id: row.get(0)?,
+                            uri: row.get(1)?,
+                            file_name: row.get(2)?,
+                            size_bytes: row.get::<_, i64>(3)?.max(0) as u64,
+                            duration_ms: row.get::<_, i64>(4)?.max(0) as u64,
+                            parent_dir: row.get(5)?,
+                            folder_uri: row.get(6)?,
+                        })
+                    })
+                    .map_err(|e| e.to_string())?;
+                mapped
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?
+            };
+
+            let mut dup_to_keep: Vec<(i64, i64)> = Vec::new();
+            let mut removed_ids: HashSet<i64> = HashSet::new();
+
+            // Pass 1: overlapping SAF tree grants pointing at the exact same (authority, doc_id).
+            let mut saf_groups: HashMap<(String, String), Vec<usize>> = HashMap::new();
+            for (idx, row) in rows.iter().enumerate() {
+                if row.folder_uri == "mediastore://audio" {
+                    continue;
+                }
+                if let Some((auth, doc_id)) = extract_saf_authority_and_doc_id(&row.uri) {
+                    saf_groups
+                        .entry((auth.to_string(), doc_id.to_string()))
+                        .or_default()
+                        .push(idx);
+                }
+            }
+            for indices in saf_groups.into_values() {
+                if indices.len() < 2 {
+                    continue;
+                }
+                // Keep the row in the more specific folder (longest folder_uri), tie-break lowest id.
+                let keep_idx = *indices
+                    .iter()
+                    .max_by_key(|&&i| (rows[i].folder_uri.len(), std::cmp::Reverse(rows[i].id)))
+                    .unwrap();
+                let keep_id = rows[keep_idx].id;
+                for i in indices {
+                    if i != keep_idx {
+                        let dup_id = rows[i].id;
+                        if removed_ids.insert(dup_id) {
+                            dup_to_keep.push((dup_id, keep_id));
+                        }
+                    }
+                }
+            }
+
+            // Pass 2: `mediastore://audio` entries duplicating a surviving non-MediaStore track.
+            let kept_non_ms: Vec<&DedupRow> = rows
+                .iter()
+                .filter(|r| r.folder_uri != "mediastore://audio" && !removed_ids.contains(&r.id))
+                .collect();
+            for row in &rows {
+                if row.folder_uri != "mediastore://audio" || row.size_bytes == 0 {
+                    continue;
+                }
+                if let Some(target) = kept_non_ms.iter().find(|saf| {
+                    saf.file_name.eq_ignore_ascii_case(&row.file_name)
+                        && saf.size_bytes == row.size_bytes
+                        && compatible_parent_dir(
+                            row.parent_dir.as_deref(),
+                            saf.parent_dir.as_deref(),
+                        )
+                        && compatible_duration(row.duration_ms, saf.duration_ms)
+                }) {
+                    if removed_ids.insert(row.id) {
+                        dup_to_keep.push((row.id, target.id));
+                    }
+                }
+            }
+
+            if !dup_to_keep.is_empty() {
+                let tx = conn.transaction().map_err(|e| e.to_string())?;
+                for &(dup_id, keep_id) in &dup_to_keep {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO favorites (track_id, created_at)
+                         SELECT ?1, created_at FROM favorites WHERE track_id = ?2",
+                        params![keep_id, dup_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+
+                    tx.execute(
+                        "INSERT OR IGNORE INTO user_playlist_tracks (playlist_id, track_id, position, added_at)
+                         SELECT playlist_id, ?1, position, added_at FROM user_playlist_tracks WHERE track_id = ?2",
+                        params![keep_id, dup_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+
+                    tx.execute(
+                        "INSERT INTO audiobook_progress (track_id, position_ms, chapter_index, playback_speed, updated_at)
+                         SELECT ?1, position_ms, chapter_index, playback_speed, updated_at
+                         FROM audiobook_progress WHERE track_id = ?2
+                         ON CONFLICT(track_id) DO UPDATE SET
+                             position_ms = CASE WHEN excluded.updated_at > audiobook_progress.updated_at THEN excluded.position_ms ELSE audiobook_progress.position_ms END,
+                             chapter_index = CASE WHEN excluded.updated_at > audiobook_progress.updated_at THEN excluded.chapter_index ELSE audiobook_progress.chapter_index END,
+                             playback_speed = CASE WHEN excluded.updated_at > audiobook_progress.updated_at THEN excluded.playback_speed ELSE audiobook_progress.playback_speed END,
+                             updated_at = CASE WHEN excluded.updated_at > audiobook_progress.updated_at THEN excluded.updated_at ELSE audiobook_progress.updated_at END",
+                        params![keep_id, dup_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+
+                    tx.execute(
+                        "UPDATE bookmarks SET track_id = ?1 WHERE track_id = ?2",
+                        params![keep_id, dup_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+
+                    tx.execute("DELETE FROM tracks WHERE id = ?1", params![dup_id])
+                        .map_err(|e| e.to_string())?;
+                }
+                tx.commit().map_err(|e| e.to_string())?;
+            }
+
+            dup_to_keep.len()
+        };
+
+        if removed > 0 {
+            self.rebuild_search_index()?;
+        }
+        Ok(removed)
     }
 
     /// Opens an isolated in-memory SQLite database initialized to schema v4 (used by tests).
@@ -3472,5 +3695,256 @@ mod tests {
         let by_sub = db.search_grouped("Book 7").unwrap();
         assert_eq!(by_sub.audiobooks.len(), 1);
         assert_eq!(by_sub.audiobooks[0].id, id);
+    }
+
+    #[test]
+    fn deduplicate_overlapping_tracks_removes_mediastore_duplicates_and_migrates_state() {
+        let db = Database::open_in_memory().unwrap();
+        let saf_folder = db
+            .upsert_folder(
+                "content://com.android.externalstorage.documents/tree/primary%3AMusic%2FChill",
+                "Chill",
+                FolderKind::Music,
+            )
+            .unwrap();
+        let ms_folder = db
+            .upsert_folder("mediastore://audio", "Android MediaStore", FolderKind::Music)
+            .unwrap();
+
+        let saf_id = db
+            .upsert_track_with_chapters(
+                &NewTrackInput {
+                    folder_id: saf_folder.id,
+                    uri: "content://com.android.externalstorage.documents/tree/primary%3AMusic%2FChill/document/primary%3AMusic%2FChill%2F1985.mp3".into(),
+                    file_name: "1985.mp3".into(),
+                    media_type: MediaType::Music,
+                    title: "1985".into(),
+                    artist: "Bowling For Soup".into(),
+                    album_artist: "Bowling For Soup".into(),
+                    album: "A Hangover You Don't Deserve".into(),
+                    track_no: None,
+                    disc_no: None,
+                    duration_ms: 193_000,
+                    art_hash: None,
+                    mtime: 100,
+                    size_bytes: 4_500_000,
+                    lrc_uri: None,
+                    series: None,
+                    series_index: None,
+                    subtitle: None,
+                    parent_dir: Some("Chill".into()),
+                    scanned_folder_kind: FolderKind::Music,
+                    metadata_version: CURRENT_METADATA_VERSION,
+                },
+                &[],
+            )
+            .unwrap();
+        let ms_dup_id = db
+            .upsert_track_with_chapters(
+                &NewTrackInput {
+                    folder_id: ms_folder.id,
+                    uri: "content://media/external/audio/media/901".into(),
+                    file_name: "1985.mp3".into(),
+                    media_type: MediaType::Music,
+                    title: "1985".into(),
+                    artist: "Bowling For Soup".into(),
+                    album_artist: "Bowling For Soup".into(),
+                    album: "A Hangover You Don't Deserve".into(),
+                    track_no: None,
+                    disc_no: None,
+                    duration_ms: 193_500,
+                    art_hash: None,
+                    mtime: 100,
+                    size_bytes: 4_500_000,
+                    lrc_uri: None,
+                    series: None,
+                    series_index: None,
+                    subtitle: None,
+                    parent_dir: Some("Chill".into()),
+                    scanned_folder_kind: FolderKind::Music,
+                    metadata_version: CURRENT_METADATA_VERSION,
+                },
+                &[],
+            )
+            .unwrap();
+        let ms_unique_id = db
+            .upsert_track_with_chapters(
+                &NewTrackInput {
+                    folder_id: ms_folder.id,
+                    uri: "content://media/external/audio/media/187".into(),
+                    file_name: "187.mp3".into(),
+                    media_type: MediaType::Music,
+                    title: "187".into(),
+                    artist: "Unknown Artist".into(),
+                    album_artist: "Unknown Artist".into(),
+                    album: "Unknown Album".into(),
+                    track_no: None,
+                    disc_no: None,
+                    duration_ms: 120_000,
+                    art_hash: None,
+                    mtime: 100,
+                    size_bytes: 2_000_000,
+                    lrc_uri: None,
+                    series: None,
+                    series_index: None,
+                    subtitle: None,
+                    parent_dir: Some("Downloads".into()),
+                    scanned_folder_kind: FolderKind::Music,
+                    metadata_version: CURRENT_METADATA_VERSION,
+                },
+                &[],
+            )
+            .unwrap();
+
+        // Attach state onto the MediaStore duplicate (and older progress on SAF).
+        db.toggle_favorite(ms_dup_id).unwrap();
+        let pl = db.create_user_playlist("Road Trip", "").unwrap();
+        db.add_track_to_playlist(pl.id, ms_dup_id).unwrap();
+        db.save_audiobook_progress(saf_id, 10_000, 0, 1.0).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO audiobook_progress (track_id, position_ms, chapter_index, playback_speed, updated_at)
+                 VALUES (?1, 55_000, 1, 1.25, 9999999999)",
+                params![ms_dup_id],
+            )
+            .unwrap();
+        }
+        db.add_bookmark(ms_dup_id, 42_000, "Best part").unwrap();
+
+        let removed = db.deduplicate_overlapping_tracks().unwrap();
+        assert_eq!(removed, 1);
+        assert!(db.get_track(saf_id).unwrap().is_some());
+        assert!(db.get_track(ms_dup_id).unwrap().is_none());
+        assert!(db.get_track(ms_unique_id).unwrap().is_some());
+
+        // Verify state migrated losslessly onto SAF row.
+        assert!(db.list_favorite_track_ids().unwrap().contains(&saf_id));
+        let pl_tracks = db.get_user_playlist_tracks(pl.id).unwrap();
+        assert_eq!(pl_tracks.len(), 1);
+        assert_eq!(pl_tracks[0].id, saf_id);
+        let prog = db.get_audiobook_progress(saf_id).unwrap().unwrap();
+        assert_eq!(prog.position_ms, 55_000);
+        assert_eq!(prog.chapter_index, 1);
+        let bms = db.list_bookmarks(saf_id).unwrap();
+        assert_eq!(bms.len(), 1);
+        assert_eq!(bms[0].note, "Best part");
+    }
+
+    #[test]
+    fn deduplicate_overlapping_tracks_removes_overlapping_saf_parent_tree_duplicates() {
+        let db = Database::open_in_memory().unwrap();
+        let parent_folder = db
+            .upsert_folder(
+                "content://com.android.externalstorage.documents/tree/primary%3AMusic",
+                "Music",
+                FolderKind::Music,
+            )
+            .unwrap();
+        let child_folder = db
+            .upsert_folder(
+                "content://com.android.externalstorage.documents/tree/primary%3AMusic%2FEverything%20Burrito",
+                "Everything Burrito",
+                FolderKind::Music,
+            )
+            .unwrap();
+        let gym_folder = db
+            .upsert_folder(
+                "content://com.android.externalstorage.documents/tree/primary%3AMusic%2FGym",
+                "Gym",
+                FolderKind::Music,
+            )
+            .unwrap();
+
+        let parent_id = db
+            .upsert_track_with_chapters(
+                &NewTrackInput {
+                    folder_id: parent_folder.id,
+                    uri: "content://com.android.externalstorage.documents/tree/primary%3AMusic/document/primary%3AMusic%2FEverything%20Burrito%2FWatsky.mp3".into(),
+                    file_name: "Watsky.mp3".into(),
+                    media_type: MediaType::Music,
+                    title: "Watsky".into(),
+                    artist: "Watsky".into(),
+                    album_artist: "Watsky".into(),
+                    album: "Complaint".into(),
+                    track_no: None,
+                    disc_no: None,
+                    duration_ms: 210_000,
+                    art_hash: None,
+                    mtime: 100,
+                    size_bytes: 5_000_000,
+                    lrc_uri: None,
+                    series: None,
+                    series_index: None,
+                    subtitle: None,
+                    parent_dir: Some("Everything Burrito".into()),
+                    scanned_folder_kind: FolderKind::Music,
+                    metadata_version: CURRENT_METADATA_VERSION,
+                },
+                &[],
+            )
+            .unwrap();
+        let child_id = db
+            .upsert_track_with_chapters(
+                &NewTrackInput {
+                    folder_id: child_folder.id,
+                    uri: "content://com.android.externalstorage.documents/tree/primary%3AMusic%2FEverything%20Burrito/document/primary%3AMusic%2FEverything%20Burrito%2FWatsky.mp3".into(),
+                    file_name: "Watsky.mp3".into(),
+                    media_type: MediaType::Music,
+                    title: "Watsky".into(),
+                    artist: "Watsky".into(),
+                    album_artist: "Watsky".into(),
+                    album: "Complaint".into(),
+                    track_no: None,
+                    disc_no: None,
+                    duration_ms: 210_000,
+                    art_hash: None,
+                    mtime: 100,
+                    size_bytes: 5_000_000,
+                    lrc_uri: None,
+                    series: None,
+                    series_index: None,
+                    subtitle: None,
+                    parent_dir: Some("Everything Burrito".into()),
+                    scanned_folder_kind: FolderKind::Music,
+                    metadata_version: CURRENT_METADATA_VERSION,
+                },
+                &[],
+            )
+            .unwrap();
+        let distinct_copy_id = db
+            .upsert_track_with_chapters(
+                &NewTrackInput {
+                    folder_id: gym_folder.id,
+                    uri: "content://com.android.externalstorage.documents/tree/primary%3AMusic%2FGym/document/primary%3AMusic%2FGym%2FWatsky.mp3".into(),
+                    file_name: "Watsky.mp3".into(),
+                    media_type: MediaType::Music,
+                    title: "Watsky".into(),
+                    artist: "Watsky".into(),
+                    album_artist: "Watsky".into(),
+                    album: "Complaint".into(),
+                    track_no: None,
+                    disc_no: None,
+                    duration_ms: 210_000,
+                    art_hash: None,
+                    mtime: 100,
+                    size_bytes: 5_000_000,
+                    lrc_uri: None,
+                    series: None,
+                    series_index: None,
+                    subtitle: None,
+                    parent_dir: Some("Gym".into()),
+                    scanned_folder_kind: FolderKind::Music,
+                    metadata_version: CURRENT_METADATA_VERSION,
+                },
+                &[],
+            )
+            .unwrap();
+
+        let removed = db.deduplicate_overlapping_tracks().unwrap();
+        assert_eq!(removed, 1);
+        assert!(db.get_track(parent_id).unwrap().is_none());
+        assert!(db.get_track(child_id).unwrap().is_some());
+        assert!(db.get_track(distinct_copy_id).unwrap().is_some());
     }
 }

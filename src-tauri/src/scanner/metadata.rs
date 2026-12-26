@@ -12,6 +12,10 @@ use crate::db::{FolderKind, NewChapterInput, NewTrackInput};
 /// as `MediaType::Audiobook` inside a `FolderKind::Music` directory.
 const LONG_SIBLING_AUDIOBOOK_MS: u64 = 2_700_000;
 
+/// Minimum duration (20 minutes in ms) for a `"Spoken Word"` genre tag to classify as an
+/// audiobook so short spoken-word music/poetry tracks stay in Music.
+const SPOKEN_WORD_AUDIOBOOK_MS: u64 = 1_200_000;
+
 /// Known audio extensions stripped from filenames (`.m4b.mp4` handled before single exts).
 const AUDIO_EXTS: &[&str] = &[
     ".m4b.mp4", ".m4b", ".m4a", ".mp4", ".mp3", ".flac", ".ogg", ".wav", ".aac", ".opus",
@@ -80,7 +84,10 @@ pub fn resolve_audiobook_media_type(signals: &AudioSignals) -> MediaType {
 
     if let Some(genre) = signals.genre.as_deref() {
         let g = genre.to_ascii_lowercase();
-        if g.contains("audiobook") || g.contains("spoken word") {
+        if g.contains("audiobook")
+            || g.contains("audio book")
+            || (g.contains("spoken word") && signals.duration_ms >= SPOKEN_WORD_AUDIOBOOK_MS)
+        {
             return MediaType::Audiobook;
         }
     }
@@ -976,7 +983,21 @@ mod tests {
         assert_eq!(resolve_audiobook_media_type(&s), MediaType::Audiobook);
 
         let mut s = base_signals();
+        s.genre = Some("Audio Book".to_string());
+        s.duration_ms = 300_000;
+        assert_eq!(resolve_audiobook_media_type(&s), MediaType::Audiobook);
+
+        // Short spoken-word music tracks (e.g., 4-min Watsky MP3s) stay Music.
+        let mut s = base_signals();
+        s.file_name = "Welcome To The Family.mp3".to_string();
         s.genre = Some("Spoken Word".to_string());
+        s.duration_ms = 240_000;
+        assert_eq!(resolve_audiobook_media_type(&s), MediaType::Music);
+
+        // Long spoken-word recordings (>= 20 min) classify as Audiobook.
+        let mut s = base_signals();
+        s.genre = Some("Spoken Word".to_string());
+        s.duration_ms = 1_800_000;
         assert_eq!(resolve_audiobook_media_type(&s), MediaType::Audiobook);
 
         let mut s = base_signals();

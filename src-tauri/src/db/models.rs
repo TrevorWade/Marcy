@@ -17,7 +17,7 @@ use crate::audio::{AudioTrackItem, MediaType};
 /// Version tag stamped onto tracks indexed by the current scanner metadata extractor.
 /// Bump when metadata extraction or multi-signal classification rules change so
 /// existing rows are automatically re-scanned on the next pass.
-pub const CURRENT_METADATA_VERSION: i32 = 1;
+pub const CURRENT_METADATA_VERSION: i32 = 2;
 
 /// Classification assigned to a watched library folder in the `folders` table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
