@@ -477,8 +477,16 @@ fn split_last_major_delimiter(s: &str) -> Option<(String, String)> {
     }
 }
 
+fn is_only_trailing_bracket_tag(s: &str) -> bool {
+    let t = s.trim();
+    (t.starts_with('[') && t.ends_with(']') && !t[1..t.len() - 1].contains(']'))
+        || (t.starts_with('(') && t.ends_with(')') && !t[1..t.len() - 1].contains(')'))
+}
+
 /// Extracts inline series metadata from forms like:
 /// - `"This Inevitable Ruin: Dungeon Crawler Carl, Book 7"`
+/// - `"This Inevitable Ruin: Dungeon Crawler Carl, Book 7 [B0DJ2P6R9G]"`
+/// - `"This Inevitable Ruin: Dungeon Crawler Carl, Book 7 - A LitRPG Adventure"`
 /// - `"This Inevitable Ruin (Dungeon Crawler Carl, Book 7)"`
 /// - `"Dungeon Crawler Carl, Book 7: This Inevitable Ruin"`
 /// - `"Dungeon Crawler Carl #2.5"`
@@ -515,10 +523,15 @@ fn extract_inline_series(input: &str) -> Option<InlineSeriesMatch> {
     // Pass 2: unbracketed inline marker.
     let (m_start, m_end, num) = find_inline_marker(input)?;
     let before = clean_segment(&input[..m_start]);
-    let after = clean_segment(&input[m_end..]);
+    let after_raw = clean_segment(&input[m_end..]);
+    let after = if is_only_trailing_bracket_tag(&after_raw) {
+        String::new()
+    } else {
+        after_raw
+    };
 
-    if !before.is_empty() && after.is_empty() {
-        // e.g. "This Inevitable Ruin: Dungeon Crawler Carl, Book 7"
+    if !before.is_empty() {
+        // e.g. "This Inevitable Ruin: Dungeon Crawler Carl, Book 7" (with optional trailing tag)
         if let Some((left, right)) = split_last_major_delimiter(&before) {
             return Some(InlineSeriesMatch {
                 series: Some(right),
@@ -526,11 +539,13 @@ fn extract_inline_series(input: &str) -> Option<InlineSeriesMatch> {
                 title_remainder: Some(left),
             });
         }
-        return Some(InlineSeriesMatch {
-            series: Some(before),
-            series_index: Some(num),
-            title_remainder: None,
-        });
+        if after.is_empty() {
+            return Some(InlineSeriesMatch {
+                series: Some(before),
+                series_index: Some(num),
+                title_remainder: None,
+            });
+        }
     }
 
     if !before.is_empty() && !after.is_empty() {
@@ -905,6 +920,12 @@ pub fn reconcile_folder_series(tracks: &mut [NewTrackInput]) {
                         curr_lower == dir_lower || curr_lower == dir_base_lower;
                     let (_, rest_tagline) = split_tagline(curr_trimmed);
                     if has_boundary && (is_folder_derived || rest_tagline.is_some()) {
+                        tracks[i].series = Some(canon.clone());
+                        continue;
+                    }
+                }
+                if let Some((_left, right)) = split_last_major_delimiter(curr_trimmed) {
+                    if right.eq_ignore_ascii_case(canon) {
                         tracks[i].series = Some(canon.clone());
                     }
                 }
@@ -1356,5 +1377,79 @@ mod tests {
         assert_eq!(tracks[2].series, None);
         assert_eq!(tracks[3].series, None);
         assert_eq!(tracks[4].series, None);
+    }
+
+    #[test]
+    fn inline_series_handles_trailing_asin_or_tagline_after_book_n() {
+        let chapters = vec![NewChapterInput {
+            index: 0,
+            title: "Opening Credits".to_string(),
+            start_ms: 0,
+            end_ms: 15_000,
+        }];
+
+        let m_asin = clean_audiobook_metadata(
+            "Opening Credits",
+            "Unknown Album",
+            "Matt Dinniman",
+            "Matt Dinniman",
+            "This Inevitable Ruin: Dungeon Crawler Carl, Book 7 [B0DJ2P6R9G].m4b",
+            Some("Dungeon Crawler Carl A LitRPGG..."),
+            &chapters,
+            None,
+            None,
+            None,
+            6,
+        );
+        assert_eq!(m_asin.title, "This Inevitable Ruin");
+        assert_eq!(m_asin.series.as_deref(), Some("Dungeon Crawler Carl"));
+        assert_eq!(m_asin.series_index, Some(7.0));
+
+        let m_tag = clean_audiobook_metadata(
+            "Opening Credits",
+            "Unknown Album",
+            "Matt Dinniman",
+            "Matt Dinniman",
+            "This Inevitable Ruin: Dungeon Crawler Carl, Book 7 - A LitRPG Adventure.m4b",
+            Some("Dungeon Crawler Carl A LitRPGG..."),
+            &chapters,
+            None,
+            None,
+            None,
+            6,
+        );
+        assert_eq!(m_tag.title, "This Inevitable Ruin");
+        assert_eq!(m_tag.series.as_deref(), Some("Dungeon Crawler Carl"));
+        assert_eq!(m_tag.series_index, Some(7.0));
+    }
+
+    #[test]
+    fn reconcile_folder_series_normalizes_title_colon_series_suffix() {
+        let mut tracks = vec![
+            make_track_input(
+                "1 Dungeon Crawler Carl.m4b",
+                Some("DCC"),
+                &CleanedBookMeta {
+                    title: "Dungeon Crawler Carl".to_string(),
+                    subtitle: None,
+                    series: Some("Dungeon Crawler Carl".to_string()),
+                    series_index: Some(1.0),
+                },
+            ),
+            make_track_input(
+                "This Inevitable Ruin.m4b",
+                Some("DCC"),
+                &CleanedBookMeta {
+                    title: "This Inevitable Ruin".to_string(),
+                    subtitle: None,
+                    series: Some("This Inevitable Ruin: Dungeon Crawler Carl".to_string()),
+                    series_index: Some(7.0),
+                },
+            ),
+        ];
+
+        reconcile_folder_series(&mut tracks);
+        assert_eq!(tracks[0].series.as_deref(), Some("Dungeon Crawler Carl"));
+        assert_eq!(tracks[1].series.as_deref(), Some("Dungeon Crawler Carl"));
     }
 }

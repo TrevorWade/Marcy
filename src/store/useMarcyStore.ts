@@ -943,7 +943,7 @@ export const useMarcyStore = create<MarcyState>((set, get) => {
         if (curUri) {
           void syncChaptersForUri(curUri);
         }
-        const EXPECTED_METADATA_VERSION = 2;
+        const EXPECTED_METADATA_VERSION = 3;
         if (
           !autoRescanAttempted &&
           !get().scanning &&
